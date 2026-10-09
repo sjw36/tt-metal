@@ -16,6 +16,10 @@ reference cannot run: checkpoint Engram layers) the device decodes alone, teache
 (``book_top1``: the depth test's next-token accuracy, through the decode step), or free-running on its greedy token
 with ``V41_DECODE_FREE=1``; both report the text.
 
+With ``V41_DECODE_PROFILE=1`` (under ``python -m tracy -r -p -v -m pytest ...`` with ``TT_METAL_DEVICE_PROFILER=1``) the
+device profiler is read after the prefill and after every block of every step, so no step overflows the device's
+marker buffers, and the last step runs between the ``start`` / ``stop`` signposts (its ops are the measurement).
+
 Results go to the log as ``V41_DECODE_RESULT {json}`` and to ``V41_DECODE_OUT`` when set.
 Reported, not gated here: a NaN or a crash fails the test, a low PCC does not.
 """
@@ -39,6 +43,14 @@ from models.demos.deepseek_v3_d_p.tt.v41.decode import TtV41Decoder
 from models.demos.deepseek_v3_d_p.tt.v41.engram_checkpoint import build_engram_modules
 from models.demos.deepseek_v3_d_p.tt.v41.transformer import TtV41Transformer
 from models.demos.deepseek_v3_d_p.tt.v41.weights import load_layer, load_layer_dense, resolve_checkpoint
+
+try:
+    from tracy import signpost
+except ModuleNotFoundError:  # not under the tracy wrapper
+
+    def signpost(_name: str) -> None:
+        pass
+
 
 DEFAULT_LAYERS = "0,2,3,20,21,24"
 TRACE_REGION = 512 * 1024 * 1024  # as test_v41_trace.py; two captures of the step
@@ -77,6 +89,7 @@ def test_v41_decode(mesh_device, device_params):
     free_run = os.environ.get("V41_DECODE_FREE", "0") == "1"
     trace = os.environ.get("V41_DECODE_TRACE", "1") == "1"
     warmup = int(os.environ.get("V41_DECODE_WARMUP", 4))
+    profile = os.environ.get("V41_DECODE_PROFILE", "0") == "1"
     ckpt = resolve_checkpoint()
     if ckpt is None:
         pytest.skip("V4.1 checkpoint shards not downloaded")
@@ -94,6 +107,7 @@ def test_v41_decode(mesh_device, device_params):
         "free_run": free_run,
         "trace": trace,
         "warmup": warmup,
+        "profile": profile,
         "mesh": list(mesh_device.shape),
         "fabric": str(device_params.get("fabric_config")),
     }
@@ -140,6 +154,8 @@ def test_v41_decode(mesh_device, device_params):
     result["prefill_s"] = round(time.time() - t0, 3)
     dev_logits = logits[-1]
     assert not torch.isnan(dev_logits).any(), "NaN in the device prefill logits"
+    if profile:
+        ttnn.ReadDeviceProfiler(mesh_device)
     decoder.begin(tokens, state)
     if ref is not None:
         t0 = time.time()
@@ -173,6 +189,15 @@ def test_v41_decode(mesh_device, device_params):
                     lambda mod, args, out, layer=layer: ref_blocks.__setitem__(layer, out[0][0, 0].float())
                 )
             )
+    if profile:
+        previous = decoder.on_block
+
+        def drain(layer, x):
+            if previous is not None:
+                previous(layer, x)
+            ttnn.ReadDeviceProfiler(mesh_device)
+
+        decoder.on_block = drain
     token = int((ref_logits if ref is not None else dev_logits).argmax())
     if ref is None and not free_run:
         token = int(book[0])  # teacher forcing on the text
@@ -181,9 +206,15 @@ def test_v41_decode(mesh_device, device_params):
         for i in range(steps):
             p = state.start
             captured.clear()
+            if profile and i == steps - 1:
+                signpost("start")
             t0 = time.time()
             dev_logits = decoder.decode(token, state)
             wall = time.time() - t0
+            if profile:
+                ttnn.ReadDeviceProfiler(mesh_device)
+                if i == steps - 1:
+                    signpost("stop")
             assert not torch.isnan(dev_logits).any(), f"NaN in the device logits at position {p}"
             entry = {"pos": p, "token": token, "dev_argmax": int(dev_logits.argmax()), "wall_s": round(wall, 3)}
             entry.update(decoder.last)
