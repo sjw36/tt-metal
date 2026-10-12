@@ -133,9 +133,22 @@ def source_key(spec: OracleSpec) -> str:
     return checkpoint
 
 
-def weight_cache_dir(spec: OracleSpec, mesh_shape, routed_expert_weights_dtype=ttnn.bfloat8_b) -> Path:
-    """The device-weight cache directory for the layers of ``spec`` on a mesh of ``mesh_shape`` (sp, tp)."""
+EXPERT_DTYPES = {"bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b}
+
+
+def routed_expert_dtype():
+    """The routed experts' device dtype of the V4.1 tests and the served model: ``TT_V41_EXPERT_DTYPE`` (``bfp8``,
+    the default, or ``bfp4``: half the expert weight bytes, the bulk of each chip's DRAM and of the decode step's
+    busiest-chip weight reads)."""
+    return EXPERT_DTYPES[os.environ.get("TT_V41_EXPERT_DTYPE", "bfp8")]
+
+
+def weight_cache_dir(spec: OracleSpec, mesh_shape, routed_expert_weights_dtype=None) -> Path:
+    """The device-weight cache directory for the layers of ``spec`` on a mesh of ``mesh_shape`` (sp, tp); the
+    dtype defaults to ``routed_expert_dtype()``."""
     _check_roles(spec)
+    if routed_expert_weights_dtype is None:
+        routed_expert_weights_dtype = routed_expert_dtype()
     sp, tp = tuple(mesh_shape)
     kind = source_key(spec).split(":", 1)[0].replace("hf", "real")
     key = orc._digest(source_key(spec), routed_expert_weights_dtype.name, conversion_digest(), [sp, tp])
