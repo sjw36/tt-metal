@@ -38,9 +38,9 @@ from models.demos.deepseek_v3_d_p.tt.v41.layout import SP_AXIS
 
 _KERNELS = "models/demos/deepseek_v3_d_p/tt/v41/kernels"
 _TILE = 32
-# the index tile is gathered repeated: ``ttnn.all_gather`` of one or two pages a chip hangs the traced step now and
-# then; four pages (two a link) have not. The knobs are for bisecting it.
-_GATHER_TILES = int(os.environ.get("V41_DECODE_ROUTING_GATHER_TILES", 4))
+# the index tile is gathered once; repeating it (``V41_DECODE_ROUTING_GATHER_TILES``) and pinning the links were knobs
+# for bisecting the traced step's hang, which was a NoC-counter race in another kernel
+_GATHER_TILES = int(os.environ.get("V41_DECODE_ROUTING_GATHER_TILES", 1))
 _GATHER_LINKS = int(os.environ.get("V41_DECODE_ROUTING_GATHER_LINKS", 0))  # 0: the fabric's links
 
 
