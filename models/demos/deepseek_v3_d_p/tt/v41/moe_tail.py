@@ -119,10 +119,13 @@ def moe_tail(combine, scores, indices, table, n_cores: int = 80):
     return out
 
 
-# the tail's TP reduce-scatter: ``legacy`` is ``ttnn.reduce_scatter`` (which leaves a 512-byte L1 block that a routed
-# expert FFN program compiled after it trips over); ``minimal`` is ``V41Collectives``'
-# ``reduce_scatter_minimal_async``, the step's other TP reduce-scatters
-_TAIL_RS = os.environ.get("V41_DECODE_TAIL_RS", "legacy")
+# the tail's TP reduce-scatter: ``minimal`` (the default) is ``V41Collectives``' ``reduce_scatter_minimal_async`` on
+# the model's resident semaphores, the step's other TP reduce-scatters; ``legacy`` is ``ttnn.reduce_scatter``, whose
+# program-cache entry is first built inside the first decode step and keeps its global semaphores (8 x 64 B) where
+# the step's transients left room, far under the top-of-L1 stack of the warm-up's entries: the routed expert FFN's
+# static CBs (to 1,197,376) then clash with them at the next block ("L1 buffer allocated at 911104",
+# the served step; a decode-only unit test met the same block at 914,176)
+_TAIL_RS = os.environ.get("V41_DECODE_TAIL_RS", "minimal")
 assert _TAIL_RS in ("legacy", "minimal"), _TAIL_RS
 
 
