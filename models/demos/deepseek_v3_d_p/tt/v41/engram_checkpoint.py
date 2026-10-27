@@ -160,6 +160,77 @@ def read_direct(path: Path, threads: int | None = None) -> torch.Tensor:
     return out
 
 
+UNSWAP = "TT_V41_UNSWAP"  # 1: release the weight cache's page cache and swap the resident tables back in
+
+
+def vm_swap_kb() -> int:
+    """This process's swapped-out memory (``VmSwap`` of ``/proc/self/status``), kB."""
+    with open("/proc/self/status") as f:
+        for line in f:
+            if line.startswith("VmSwap:"):
+                return int(line.split()[1])
+    return 0
+
+
+def release_page_cache(root: Path) -> tuple[int, int]:
+    """``posix_fadvise(POSIX_FADV_DONTNEED)`` on every regular file under ``root``: the weight cache this process
+    read through the page cache, whose pages otherwise stay and have the kernel swap this process's anonymous
+    memory out instead (the resident Engram tables: 7 GB of one in swap during a served run).
+    Returns (files, bytes advised)."""
+    files = size = 0
+    for dirpath, _, names in os.walk(root):
+        for name in names:
+            path = os.path.join(dirpath, name)
+            try:
+                fd = os.open(path, os.O_RDONLY)
+            except OSError:
+                continue
+            try:
+                size += os.fstat(fd).st_size
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                files += 1
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+    return files, size
+
+
+def swap_in(tensors: list[torch.Tensor]) -> float:
+    """Bring the host tensors' pages back from swap: ``madvise(MADV_WILLNEED)`` over each (the kernel reads the
+    swapped pages ahead), then one touch per 4 KB page so the call returns with them resident. Seconds taken."""
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    t0 = time.time()
+    for t in tensors:
+        ptr, nbytes = t.data_ptr(), t.numel() * t.element_size()
+        start = ptr & ~4095
+        libc.madvise(ctypes.c_void_p(start), ctypes.c_size_t(nbytes + (ptr - start)), 3)  # MADV_WILLNEED
+    for t in tensors:
+        flat = t.view(torch.uint8).view(-1) if t.dtype != torch.uint8 else t.view(-1)
+        for start in range(0, flat.numel(), 1 << 30):
+            flat[start : start + (1 << 30) : 4096].sum()  # one byte a page, 1 GB at a time
+    return time.time() - t0
+
+
+def unswap(tables: list[torch.Tensor], root: Path | None, where: str) -> None:
+    """With ``TT_V41_UNSWAP=1``: release ``root``'s page cache (when given) and swap the tables back in, logging
+    ``VmSwap`` before and after."""
+    if os.environ.get(UNSWAP, "0") != "1" or os.environ.get("TT_V41_ENGRAM_MMAP", "0") == "1":
+        return  # a mapped table is page cache: nothing to swap in, and a touch would read the file whole
+    before = vm_swap_kb()
+    t0 = time.time()
+    files, size = release_page_cache(root) if root is not None else (0, 0)
+    t1 = time.time()
+    took = swap_in(tables)
+    logger.info(
+        f"DeepSeek-V4.1-Flash {where}: page cache of {files} files ({size / 1e9:.0f} GB) released in {t1 - t0:.1f} s, "
+        f"{len(tables)} tables swapped in ({took:.1f} s): VmSwap {before / 2**10:.0f} -> {vm_swap_kb() / 2**10:.0f} MB"
+    )
+
+
 def load_packed_table(path: Path, rows: int, resident: bool | None = None) -> torch.Tensor:
     """uint16 ``[rows, PACKED_WIDTH]`` from a packed table file: read into RAM (``resident``, the default; O_DIRECT
     unless ``TT_V41_ENGRAM_READ_THREADS=0``), or mapped (``TT_V41_ENGRAM_MMAP=1``)."""
