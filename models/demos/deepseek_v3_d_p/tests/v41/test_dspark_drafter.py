@@ -31,7 +31,7 @@ from models.demos.deepseek_v3_d_p.reference.deepseek_v41 import oracle as orc
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41_flash_config import DeepSeekV41FlashConfig as C
 from models.demos.deepseek_v3_d_p.tests.v41.galaxy_meshes import galaxy_meshes
 from models.demos.deepseek_v3_d_p.tests.v41.weight_cache import WEIGHT_CACHE, routed_expert_dtype
-from models.demos.deepseek_v3_d_p.tt.v41.dspark_drafter import RING, ROWS, TtDSparkDrafter
+from models.demos.deepseek_v3_d_p.tt.v41.dspark_drafter import DSPARK_MARKOV, RING, ROWS, TtDSparkDrafter
 from models.demos.deepseek_v3_d_p.tt.v41.head import TtV41Embedding
 from models.demos.deepseek_v3_d_p.tt.v41.weights import resolve_checkpoint
 from tests.ttnn.utils_for_testing import comp_pcc
@@ -185,7 +185,12 @@ def test_dspark_drafter(mesh_device, device_params):
 
         ttnn.synchronize_device(mesh_device)
         t0 = time.time()
-        logits_dev, main_x = drafter.draft(inputs, on_stage=on_stage)
+        if DSPARK_MARKOV == "device":
+            ids_dev, logits_dev, main_x = drafter.draft_ids(inputs, on_stage=on_stage)
+            device_ids = [int(v) for v in ttnn.to_torch(ttnn.get_device_tensors(ids_dev)[0]).flatten()[:5]]
+        else:
+            logits_dev, main_x = drafter.draft(inputs, on_stage=on_stage)
+            device_ids = None
         rows = drafter.logits_rows(logits_dev)
         wall = time.time() - t0
         t0 = time.time()
@@ -208,6 +213,8 @@ def test_dspark_drafter(mesh_device, device_params):
             dev_ids = out[1:].tolist()
             exact[f"{tag}_ids"] = sum(a == b for a, b in zip(ref_ids, dev_ids)) / len(ref_ids)
             exact[f"{tag}_first_id"] = float(ref_ids[0] == dev_ids[0])
+            if device_ids is not None:  # the in-graph Markov loop against the host one (bf16 candidates: ties)
+                exact[f"{tag}_device_loop_ids"] = sum(a == b for a, b in zip(device_ids, dev_ids)) / len(dev_ids)
         else:
             ref_ids, dev_ids = [], []
         entry = {
@@ -218,6 +225,7 @@ def test_dspark_drafter(mesh_device, device_params):
             "markov_host_s": round(markov_s, 4),
             "ref_ids": ref_ids,
             "dev_ids": dev_ids,
+            "device_loop_ids": device_ids,
         }
         per_step.append(entry)
         logger.info(f"drafter step {json.dumps(entry)}")
@@ -245,7 +253,18 @@ def test_dspark_drafter(mesh_device, device_params):
         t2 = time.time()
         drafter.markov_loop(tok, rows)
         t3 = time.time()
-        walls.append({"device_wall_ms": (t1 - t0) * 1e3, "readback_ms": (t2 - t1) * 1e3, "markov_ms": (t3 - t2) * 1e3})
+        entry = {"device_wall_ms": (t1 - t0) * 1e3, "readback_ms": (t2 - t1) * 1e3, "markov_ms": (t3 - t2) * 1e3}
+        if DSPARK_MARKOV == "device":
+            ttnn.synchronize_device(mesh_device)
+            t0 = time.time()
+            ids_dev, logits_dev, _ = drafter.draft_ids(inputs)
+            ttnn.synchronize_device(mesh_device)
+            t1 = time.time()
+            ttnn.to_torch(ttnn.get_device_tensors(ids_dev)[0])
+            t2 = time.time()
+            ttnn.deallocate(logits_dev)
+            entry["device_loop_wall_ms"], entry["device_loop_readback_ms"] = (t1 - t0) * 1e3, (t2 - t1) * 1e3
+        walls.append(entry)
     record["timed"] = [{k: round(v, 3) for k, v in w.items()} for w in walls]
     record["draft_device_wall_ms_min"] = round(min(w["device_wall_ms"] for w in walls), 3)
     record["draft_device_wall_ms_median"] = round(sorted(w["device_wall_ms"] for w in walls)[len(walls) // 2], 3)
