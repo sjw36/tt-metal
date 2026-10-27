@@ -72,9 +72,10 @@ _FP4_E2M1_UE8M0 = 1
 _FP4_E2M1_E4M3 = 2
 
 
-def fp8_qdq(x: ttnn.Tensor) -> ttnn.Tensor:
-    """``act_quant(x, 32, "ue8m0", inplace=True)``: FP8 e4m3 QDQ, group 32, power-of-two scale."""
-    return _qdq(x, _FP8_E4M3_UE8M0, FP8_GROUP)
+def fp8_qdq(x: ttnn.Tensor, out_shape=None) -> ttnn.Tensor:
+    """``act_quant(x, 32, "ue8m0", inplace=True)``: FP8 e4m3 QDQ, group 32, power-of-two scale. ``out_shape``: the
+    output's shape when it is not ``x``'s (``_qdq``)."""
+    return _qdq(x, _FP8_E4M3_UE8M0, FP8_GROUP, out_shape)
 
 
 def fp4_ue8m0_qdq(x: ttnn.Tensor) -> ttnn.Tensor:
@@ -88,8 +89,13 @@ def fp4_e4m3_qdq(x: ttnn.Tensor) -> ttnn.Tensor:
     return _qdq(x, _FP4_E2M1_E4M3, FP4_E4M3_GROUP)
 
 
-def _qdq(x: ttnn.Tensor, fmt: int, group: int) -> ttnn.Tensor:
-    """bf16 TILE interleaved ``x`` [..., W] -> a new tensor of its shape and memory config (one fused op)."""
+def _qdq(x: ttnn.Tensor, fmt: int, group: int, out_shape=None) -> ttnn.Tensor:
+    """bf16 TILE interleaved ``x`` [..., W] -> a new tensor of its shape and memory config (one fused op).
+
+    ``out_shape``: a different shape of the same tile count for the output; the op maps tile page ``i`` of ``x`` to
+    tile page ``i`` of the output, so a shape whose tile pages are ``x``'s in the same order is a free relayout:
+    ``[1, g, 32, r]`` (one tile row a batch) to ``[1, 1, 32, g * r]`` is ``nlp_concat_heads``.
+    The caller is responsible for that equivalence; only the tile count and the group alignment are checked."""
     assert x.dtype == ttnn.bfloat16, f"QDQ input must be bf16 (the reference kernels' input dtype), got {x.dtype}"
     assert x.layout == ttnn.TILE_LAYOUT, "QDQ input must be TILE layout"
     width = x.shape[-1]
@@ -99,8 +105,13 @@ def _qdq(x: ttnn.Tensor, fmt: int, group: int) -> ttnn.Tensor:
     halves = 2 if group == 16 else 1
     device = x.device()
     out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(list(x.shape)), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, memory_config
+        ttnn.Shape(list(x.shape if out_shape is None else out_shape)),
+        ttnn.bfloat16,
+        ttnn.TILE_LAYOUT,
+        device,
+        memory_config,
     )
+    assert out.buffer_num_pages() == x.buffer_num_pages(), (tuple(x.shape), tuple(out.shape))
 
     # contiguous runs of tiles, one per core (tile padding is quantized too: groups never straddle tiles)
     num_tiles = x.buffer_num_pages()
