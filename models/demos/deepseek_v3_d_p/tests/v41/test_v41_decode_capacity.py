@@ -23,8 +23,9 @@ idle (a zero row that writes nothing). Each phase records the replays' device ti
 split (``inputs_s``, ``stage_s``, ``read_s``) as medians, and the capture replayed back to back without host work
 (``replay_device_only_s``), under ``phases``; the first phase's position and live count are the top-level fields.
 ``V41_CAP_PROFILE=1``: under ``TT_METAL_DEVICE_PROFILER=1`` with the C++ post-process and
-mid-run dumps, the profiler is read after every join, the fill and every step, so a 40-layer session's device
-buffers never overflow and the replays' per-op rows land in ``cpp_device_perf_report.csv`` by trace id.
+mid-run dumps, the profiler is read once after the joins (whose markers overflow the buffer and are dropped),
+after the fill and after every step, so a step's device buffers never overflow and the replays' per-op rows land
+in ``cpp_device_perf_report.csv`` by trace id.
 
 A production session is ``V41_CAP_SEQ=1054720 V41_CAP_CHUNK=5120`` (the served ``max_seq_len`` and chunk) with
 the catalog's flags; the prefill traces the server captures at warm-up are not captured here (eager prefills of
@@ -103,9 +104,11 @@ def test_v41_decode_capacity(mesh_device, device_params):
     graph_mb = int(os.environ.get("V41_CAP_GRAPH_MB", 64))
     live_counts = [int(b) for b in os.environ.get("V41_CAP_LIVE", "").split(",") if b]  # per phase; [] = all slots
     position_list = [int(p) for p in os.environ.get("V41_CAP_POSITIONS", "").split(",") if p]  # [] = cap - margin
-    # V41_CAP_PROFILE=1: under the device profiler, read the profiler after every join, the
-    # fill and every step, so the device buffers never overflow and (with TT_METAL_PROFILER_MID_RUN_DUMP=1) the
-    # host's marker set stays bounded; the replays are told apart in the C++ report by their trace columns
+    # V41_CAP_PROFILE=1: under the device profiler, read the profiler once after the joins
+    # (their markers overflow the buffer and are dropped: a drain processes ~5 minutes of markers a join), after
+    # the fill and after every step, so a step's buffers never overflow and (with
+    # TT_METAL_PROFILER_MID_RUN_DUMP=1) the host's marker set stays bounded; the replays are told apart in the
+    # C++ report by their trace columns
     profile = os.environ.get("V41_CAP_PROFILE", "0") == "1"
 
     def drain() -> None:
@@ -192,7 +195,7 @@ def test_v41_decode_capacity(mesh_device, device_params):
         for carry in state.carry_buffers.values():
             for t in carry:
                 ttnn.deallocate(t)
-        drain()
+    drain()  # once: a join overflows the buffer and drops its own markers, and a drain costs minutes of processing
     result["prefill_join_s"] = round(time.time() - t0, 1)
     result["dram_after_join_bytes"] = _dram_bytes(mesh_device)
 
