@@ -450,14 +450,15 @@ def fused_rms_project(
     ``weight_in_l1`` / ``fused_rsqrt`` (None: ``V41_MHC_PROJ_W`` / ``V41_MHC_RSQRT``): the module comment."""
     weight_in_l1 = _PROJ_W == "l1" if weight_in_l1 is None else weight_in_l1
     fused_rsqrt = _RSQRT == "fused" if fused_rsqrt is None else fused_rsqrt
-    grid = x.device().compute_with_storage_grid_size()
-    if weight_in_l1 or x.shape[-2] // 32 >= grid.x * grid.y:
-        # every core reads all of the (small) weight (the prefill's one split): from L1, not 80x from DRAM
+    if weight_in_l1 or int(x.shape[-2]) > 32:
+        # every core reads the weight once per tile row it owns (the prefill's rows: several a core, or one split
+        # with every core reading all of it): from L1, not from DRAM once a row (the prefill
+        # chunk +0.8 % with the DRAM read on its 8 to 20 tile rows)
         w = ttnn.to_memory_config(fn_T, ttnn.L1_MEMORY_CONFIG)
         r = fused_project(x, w, mix_col, x.shape[-1] * tp_factor, norm_eps / tp_factor)
         ttnn.deallocate(w)
     else:
-        # the decode tile: K split over the cores, each reading its own blocks of the weight once (from DRAM)
+        # the decode tile (one tile row): K split over the cores, each reading its own blocks of the weight once
         r = fused_project(x, fn_T, mix_col, x.shape[-1] * tp_factor, norm_eps / tp_factor)
     if tp_sum is not None:
         r = tp_sum(r)
