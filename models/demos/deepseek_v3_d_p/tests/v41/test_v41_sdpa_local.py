@@ -206,6 +206,39 @@ def test_v41_sdpa_local(mesh_device, device_params):
                 mesh_device, lambda: fn(q, cos, sin, caches[fmt.name], rows, fmt), calls, replays
             )
             logger.info(f"sdpa local traced {name} {pattern}: {timing[f'{name}_{pattern}']} us a layer")
+        if pattern == "c1" and os.environ.get("V41_SL_SPLIT", "0") == "1":
+            # the local chain's pieces alone: the SDPA kernel on the chip's 16 + 16 zero
+            # heads over the live row's rows, the two head ops, each under its own trace
+            qh = q_heads(q, cos, sin, trans, local_heads, rope_dim, out_heads=sdpa_heads)
+            sdpa = lambda: ttnn.transformer.sparse_sdpa(
+                qh,
+                caches[fmt.name],
+                rows,
+                head_dim,
+                kv_format=fmt.sparse_sdpa_format,
+                scale=scale,
+                k_chunk_size=next(c for c in (128, 64, 32) if width % c == 0),
+                attention_sink=sink_local,
+            )
+            timing["local_c1_sdpa"] = _trace_us(mesh_device, sdpa, calls, replays)
+            timing["local_c1_q_heads"] = _trace_us(
+                mesh_device,
+                lambda: q_heads(q, cos, sin, trans, local_heads, rope_dim, out_heads=sdpa_heads),
+                calls,
+                replays,
+            )
+            o = sdpa()
+            timing["local_c1_o_heads"] = _trace_us(
+                mesh_device,
+                lambda: o_heads(o, cos, ttnn.neg(sin), trans, groups // tp, rope_dim, heads=local_heads),
+                calls,
+                replays,
+            )
+            timing["local_c1_neg_sin"] = _trace_us(mesh_device, lambda: ttnn.neg(sin), calls, replays)
+            for k in ("local_c1_sdpa", "local_c1_q_heads", "local_c1_o_heads", "local_c1_neg_sin"):
+                logger.info(f"sdpa local traced {k}: {timing[k]} us a layer")
+            for t in (qh, o):
+                ttnn.deallocate(t)
         ttnn.deallocate(rows)
     result["layer_us"] = timing
     logger.info(f"V41_SL_RESULT {json.dumps(result)}")
