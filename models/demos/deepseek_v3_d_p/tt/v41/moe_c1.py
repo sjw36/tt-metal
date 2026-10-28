@@ -101,8 +101,8 @@ def c1_select(indices, weights, table, num_experts: int, w=None, rows: int = 1):
     """``indices``: uint16 TILE ``[T, K]`` (``T <= 32``; rows ``0 .. rows - 1`` the live rows), ``weights``: bf16
     row-major ``[T, K]``, ``table``: this chip's ``global_expert_idx_table`` (uint32 row-major, ``EPC`` words).
     Returns ``(counts, w)``: uint32 row-major ``[1, E]`` (``rows`` at the experts some live row selected that are
-    this chip's) and bf16 TILE ``[32, 32 * EPC]`` (row ``t``, column ``32 l`` = row ``t``'s weight of local expert
-    ``l``, else 0). ``w``: a persistent, zeroed tensor of that shape to write the head words into (rows
+    this chip's) and bf16 TILE ``[32, 32 * EPC]`` (row ``t``, column ``32 l + t`` = row ``t``'s weight of local
+    expert ``l``, else 0: it multiplies row ``t`` of expert ``l``'s region of the FFN output). ``w``: a persistent, zeroed tensor of that shape to write the head words into (rows
     ``0 .. C1_SELECT_ROWS - 1`` of column ``32 l``; the kernel's ``PERSIST``), instead of a fresh tensor zeroed by
     the kernel."""
     E = num_experts
