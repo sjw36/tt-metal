@@ -332,6 +332,46 @@ def test_v41_moe_c1(mesh_device, device_params):
                     sm.append(round(_pcc(want_sum, summeds[chip][t]), 4))
                 pieces["rs_pcc"].append([min(rs), max(rs)])
                 pieces["sum_pcc"].append([min(sm), max(sm)])
+            # every chip's total against the host's: the row's experts on the chip (weights and FFN from the
+            # device weights) plus the chip's shared piece; the chips whose row is off are listed
+            tables = [ttnn.to_torch(t).flatten().tolist() for t in ttnn.get_device_tensors(c1.table)]
+            W_all = [ttnn.to_torch(t)[0, 0].float() for t in ttnn.get_device_tensors(c1.debug["W"])]
+            pieces["bad_chips"] = []
+            if c1.shared_split is not None:
+                sp_ = c1.shared_split
+                for t in range(n_rows):
+                    bad = []
+                    for chip, tab in enumerate(tables):
+                        want = torch.zeros(x_rows[t].shape[0], dtype=torch.float64)
+                        for l, e in enumerate(tab):
+                            if e in all_idx[t]:
+                                k_ = all_idx[t].index(e)
+                                g = two_d(ttnn.to_torch(ttnn.get_device_tensors(routed.gate_projs[l])[chip]))
+                                u_ = two_d(ttnn.to_torch(ttnn.get_device_tensors(routed.up_projs[l])[chip]))
+                                d = two_d(ttnn.to_torch(ttnn.get_device_tensors(routed.down_projs[l])[chip]))
+                                x = x_rows[t]
+                                inter = d.shape[0]
+                                act = torch.nn.functional.silu(torch.clamp(x @ g[:, :inter], max=limit)) * torch.clamp(
+                                    x @ u_[:, :inter], -limit, limit
+                                )
+                                want += float(all_w[t][k_]) * (act @ d[:, : x.shape[0]])
+                        g0 = two_d(ttnn.to_torch(ttnn.get_device_tensors(sp_.gate)[chip]))
+                        u0 = two_d(ttnn.to_torch(ttnn.get_device_tensors(sp_.up)[chip]))
+                        d0 = two_d(ttnn.to_torch(ttnn.get_device_tensors(sp_.down)[chip]))
+                        x = x_rows[t]
+                        act = torch.nn.functional.silu(torch.clamp(x @ g0, max=limit)) * torch.clamp(
+                            x @ u0, -limit, limit
+                        )
+                        want += act @ d0
+                        p_ = _pcc(want.float(), totals[chip][t])
+                        if p_ < 0.999:
+                            w_nz = [
+                                (int(i), round(float(W_all[chip][t, i]), 4))
+                                for i in torch.nonzero(W_all[chip][t]).flatten().tolist()
+                            ]
+                            mine = [(l, e) for l, e in enumerate(tab) if e in all_idx[t]]
+                            bad.append({"chip": chip, "pcc": round(p_, 4), "experts": mine, "W": w_nz})
+                    pieces["bad_chips"].append(bad)
             per_row["chip0"] = pieces
             for k in ("W", "y", "part", "shared", "total", "tp_part", "summed"):
                 ttnn.deallocate(c1.debug[k])
