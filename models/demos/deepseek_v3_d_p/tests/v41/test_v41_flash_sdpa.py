@@ -196,7 +196,12 @@ def test_v41_flash_sdpa(mesh_device, device_params):
                 p_ref = torch.exp((s_j - m_ref[:, None]) * scale)
                 a_ref = p_ref @ keys[j * fs.kpu : (j + 1) * fs.kpu]
                 pm.append(_pcc(m_ref[:local_heads], tile(0)[:local_heads, 0]))
-                ps.append(_pcc(p_ref[:local_heads], tile(1)[:local_heads, : s_j.shape[1]]))
+                p_dev = tile(1)[:local_heads, : s_j.shape[1]]
+                ps.append(
+                    _pcc(p_ref[:local_heads], p_dev)
+                    if s_j.shape[1] > 1
+                    else float((p_ref[:local_heads] - p_dev).abs().max() < 0.02)  # one key: exp(0) = 1 exactly
+                )
                 acc = torch.cat([tile(2 + v) for v in range(fs.vt)], 1)
                 pa.append(_pcc(a_ref[:local_heads], acc[:local_heads]))
                 ms.append(tile(0)[:, 0])
@@ -228,7 +233,7 @@ def test_v41_flash_sdpa(mesh_device, device_params):
         sin = tiled(angle.sin().view(1, 1, sp * ROWS, rope_dim).to(torch.bfloat16), (2, None))
         return tiled(q.to(torch.bfloat16), (2, 3)), cos, sin
 
-    def sparse(qh, kv, rows, fmt, w):
+    def sparse(qh, kv, rows, fmt, w, live=None):  # ``live`` is the flash program's; the timing calls pass it to both
         return ttnn.transformer.sparse_sdpa(
             qh,
             kv,
