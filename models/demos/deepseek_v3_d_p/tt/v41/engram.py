@@ -324,15 +324,18 @@ class EngramChunkInputs:
             pairs.append((self.mask, buffers.mask))
         return pairs
 
+    def device_inputs(self, buffers: "EngramChunkInputs") -> "EngramChunkInputs":
+        """The device inputs of this chunk once ``buffers`` hold it (what ``copy_into`` returns; no mask where
+        these have none), for a caller that uploads ``copy_pairs`` itself."""
+        assert self.mask is None or buffers.mask is not None, "the buffers were allocated without a token mask"
+        return buffers if self.mask is not None else EngramChunkInputs(buffers.lookup, None)
+
     def copy_into(self, buffers: "EngramChunkInputs") -> "EngramChunkInputs":
         """Write these host inputs into device ``buffers`` of the same shapes (fixed device addresses, as a traced
         forward reads them) and return the device inputs of this chunk (no mask where these have none)."""
-        assert self.mask is None or buffers.mask is not None, "the buffers were allocated without a token mask"
-        ttnn.copy_host_to_device_tensor(self.lookup, buffers.lookup)
-        if self.mask is None:
-            return EngramChunkInputs(buffers.lookup, None)
-        ttnn.copy_host_to_device_tensor(self.mask, buffers.mask)
-        return buffers
+        for host, dev in self.copy_pairs(buffers):
+            ttnn.copy_host_to_device_tensor(host, dev)
+        return self.device_inputs(buffers)
 
 
 class TtV41Engram(LightweightModule):
