@@ -95,6 +95,12 @@ PRODUCTION_CASES = {
     **{f"{n}x{LONG_CHUNK}": (n * LONG_CHUNK, LONG_CHUNK, None) for n in (2, 4, 11)},
     "padded_8120": (LONG_CHUNK + 3000, LONG_CHUNK, None),
     "4x5120_scaled_fp8": (4 * LONG_CHUNK, LONG_CHUNK, None),
+    # the 10,240-row chunk (TT_V41_CHUNK=10240) on the 2x5120 and 11x5120
+    # prompts: one full chunk; five full chunks and a partial one (5,120 of 10,240 rows, the same last-chunk window
+    # [51200, 56320) as 11x5120). The same oracle, drifts and bars as the 5,120-row cases (the drift's "chunk"
+    # window stays the last LONG_CHUNK rows, so the cached references serve).
+    "1x10240": (2 * LONG_CHUNK, 2 * LONG_CHUNK, None),
+    "6x10240": (11 * LONG_CHUNK, 2 * LONG_CHUNK, None),
 }
 # cases whose compressed KV uses another format (test_block_v41 KV_FORMATS): the transformer's free-running prefill
 # has no format choice, so these gate only the teacher-forced block acceptance at the last chunk, in that format
@@ -121,7 +127,8 @@ def last_chunk_rows(case: str) -> int | None:
     """The valid rows of the last chunk of a long production ``case`` (the rows its ``chunk`` gate window covers);
     None for the short cases (no chunk window)."""
     seq, chunk, _ = PRODUCTION_CASES[case]
-    return seq - (seq - 1) // chunk * chunk if chunk == LONG_CHUNK else None
+    # a chunk that is a multiple of LONG_CHUNK keeps LONG_CHUNK's window: the cached drifts are per window
+    return seq - (seq - 1) // LONG_CHUNK * LONG_CHUNK if chunk % LONG_CHUNK == 0 else None
 
 
 def setup_small(mesh_device, case, schedule):
