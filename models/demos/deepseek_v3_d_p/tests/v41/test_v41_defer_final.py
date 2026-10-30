@@ -348,6 +348,7 @@ def test_v41_defer_final(mesh_device, device_params, monkeypatch):
     failures = []
     offset = 0
     control = os.environ.get("V41_DF_CONTROL", "1") == "1"  # the serial order twice per cohort: its own variation
+    slots_probe = os.environ.get("V41_DF_SLOTS", "0") == "1"  # the serial order in other slots
     for cohort in range(2):
         prompts = []
         for i, n in enumerate(lengths):
@@ -362,6 +363,30 @@ def test_v41_defer_final(mesh_device, device_params, monkeypatch):
             rec["serial2"] = summary(serial2)
             own = rec["compare_serial2"] = compare(cohort, "serial2", serial, serial2, prompts, None)
             del serial2
+        if slots_probe and cohort == 0:
+            # V41_DF_SLOTS=1 (the served serial path gave other outputs for the same prompts after a
+            # different first point, i.e. in other slots): the serial order on the same prompts under new keys
+            # pinned to the slots of the next prompt (another rank, another previous occupant), then under new
+            # keys pinned to each prompt's original slot (the same rank, the previous occupant now the prompt
+            # before it). serial3 != serial says the output depends on the slot; serial4 == serial then says it
+            # is the rank's arithmetic, serial4 != serial that the slot's previous occupant leaks into it.
+            n = len(prompts)
+            for name, shift, base in (("serial3", 1, 1000), ("serial4", 0, 2000)):
+                pinned = [(base + b, t) for b, t in prompts]
+                for i, (nb, _) in enumerate(pinned):
+                    model.slots[nb] = serial["slot_of"][prompts[(i + shift) % n][0]]
+                r = run_order(name, pinned)
+                r = {
+                    k: (
+                        {(b - base): v for b, v in val.items()}
+                        if k in ("finals", "slots", "bounds", "slot_of", "first", "tokens")
+                        else val
+                    )
+                    for k, val in r.items()
+                }
+                rec[name] = summary(r)
+                rec[f"compare_{name}"] = compare(cohort, name, serial, r, prompts, None)
+                del r
         deferred = run_order("defer", prompts)
         rec["defer"] = summary(deferred)
         rec["compare"] = compare(cohort, "defer", serial, deferred, prompts, own)
