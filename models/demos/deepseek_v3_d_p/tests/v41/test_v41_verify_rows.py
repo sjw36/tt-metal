@@ -97,6 +97,9 @@ def test_v41_verify_rows(mesh_device, device_params):
     # V41_VR_READ_RANKS=1: the standalone call read as the served round reads it (``run_blocks(read=False)`` then
     # ``read_ranks``: every rank's blocks)
     read_ranks = os.environ.get("V41_VR_READ_RANKS", "0") == "1" and not fused
+    # V41_VR_PREPARE_NEXT=1 (with V41_VR_READ_RANKS=1): the next step's position-dependent inputs built while the
+    # draft replay runs, as the served round does
+    prepare_next = read_ranks and os.environ.get("V41_VR_PREPARE_NEXT", "1") == "1"
     temperature = float(os.environ.get("V41_VR_TEMP", 0))
     sampling = (
         {"k": int(os.environ.get("V41_VR_TOPK", 0)), "p": float(os.environ.get("V41_VR_TOPP", 1.0)), "t": temperature}
@@ -331,7 +334,14 @@ def test_v41_verify_rows(mesh_device, device_params):
                     drafter.stage(inputs, tap32=decoder.taps if tap is not None else None)
                 t1 = time.time()
                 if read_ranks:  # the served round's readback: no read in the call, every rank read after it
-                    drafter.run_blocks([tok] * len(draft_users), read=False)
+                    if prepare_next and len(draft_users) in drafter.captures:
+                        # the served round's overlap: the next step's position half while
+                        # the draft replay runs
+                        drafter.run_blocks([tok] * len(draft_users), read=False, wait=False)
+                        decoder.prepare_next({slot: [0] * (1 + k) for slot in slots})
+                        drafter.wait()
+                    else:
+                        drafter.run_blocks([tok] * len(draft_users), read=False)
                     by_block = drafter.read_ranks(drafter.out)[0]
                 else:
                     by_block = drafter.run_blocks([tok] * len(draft_users))

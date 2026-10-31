@@ -295,16 +295,17 @@ class TtV41Decoder:
             self.probe = (host, ttnn.to_device(host, self.mesh_device))
         ttnn.copy_host_to_device_tensor(*self.probe)
 
-    def _tick(self, prefix: str):
-        """A timer: ``tick(name)`` adds the time since the last tick to ``items[prefix.name]`` (ms) when
-        ``V41_DECODE_INPUT_TIMING`` is set; a no-op otherwise."""
+    def _tick(self, prefix: str, items: dict | None = None):
+        """A timer: ``tick(name)`` adds the time since the last tick to ``items[prefix.name]`` (ms; ``items``
+        default ``self.items``) when ``V41_DECODE_INPUT_TIMING`` is set; a no-op otherwise."""
         if not self.input_timing:
             return lambda name: None
         last = [time.perf_counter()]
 
         def tick(name):
             now = time.perf_counter()
-            self.items[f"{prefix}.{name}"] = round(self.items.get(f"{prefix}.{name}", 0.0) + 1e3 * (now - last[0]), 3)
+            d = self.items if items is None else items
+            d[f"{prefix}.{name}"] = round(d.get(f"{prefix}.{name}", 0.0) + 1e3 * (now - last[0]), 3)
             last[0] = now
 
         return tick
