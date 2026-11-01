@@ -543,6 +543,9 @@ class TtDSparkDrafter:
         tick("rope")
         if packed:
             inputs[ONE] = self._pack_one(t, main, block)
+            inputs["rope_main"] = tuple(
+                self._per_rank(r.view(sp, 1, ROWS, -1), ttnn.float32, ttnn.TILE_LAYOUT) for r in main
+            )
             tick("pack")
             return inputs
         inputs["sel"] = self._per_rank(t["sel"].view(sp, 1, ROWS, ROWS), ttnn.bfloat16, ttnn.TILE_LAYOUT)
@@ -560,8 +563,9 @@ class TtDSparkDrafter:
         return inputs
 
     # the packed page's columns (uint32 each): token [ROWS], ring_idx [ROWS], sel [ROWS * ROWS] (bf16 bits << 16),
-    # index [ROWS * INDEX_WIDTH], rope_main cos, sin [ROWS * rope_dim] each (fp32 bits), rope_block cos, sin
-    # [ROWS * rope_dim] each (bf16 bits << 16)
+    # index [ROWS * INDEX_WIDTH], rope_block cos, sin [ROWS * rope_dim] each (bf16 bits << 16). The fp32 main RoPE
+    # pair stays two host-tiled tensors: tilized on device from fp32 bits it was not bit-exact (a draft differed
+    # and the served acceptance fell 2 to 4 %)
     def _one_layout(self) -> dict[str, tuple[int, int]]:
         if not hasattr(self, "_one_cols"):
             rope = self.config.QK_ROPE_HEAD_DIM
@@ -570,8 +574,6 @@ class TtDSparkDrafter:
                 ("ring_idx", ROWS),
                 ("sel", ROWS * ROWS),
                 ("index_rows", ROWS * INDEX_WIDTH),
-                ("main_cos", ROWS * rope),
-                ("main_sin", ROWS * rope),
                 ("block_cos", ROWS * rope),
                 ("block_sin", ROWS * rope),
             ]
@@ -588,7 +590,7 @@ class TtDSparkDrafter:
 
     def _pack_one(self, t: dict, main: tuple, block: tuple):
         """The ranks' inputs (``dspark_blocks.mesh_inputs``'s tensors, the RoPE pairs ``[1, 1, sp * ROWS, rope_dim]``
-        fp32) -> the one host page per rank, ``[1, 1, 1, width]`` uint32 on every chip of the rank
+        fp32; the main pair is not packed, ``host_inputs_blocks``) -> the one host page per rank, ``[1, 1, 1, width]`` uint32 on every chip of the rank
         (``from_host_shards``; the host rows reused)."""
         sp, tp = self.sp, self.tp
         cols = self._one_layout()
@@ -603,9 +605,6 @@ class TtDSparkDrafter:
         host[:, 0, 0, lo:hi] = self._bf16_bits(t["sel"]).view(sp, ROWS * ROWS)
         lo, hi = cols["index_rows"]
         host[:, 0, 0, lo:hi] = t["index"].view(sp, ROWS * INDEX_WIDTH)
-        for name, r in zip(("main_cos", "main_sin"), main):
-            lo, hi = cols[name]
-            host[:, 0, 0, lo:hi] = r.contiguous().view(torch.int32).view(sp, -1)
         for name, r in zip(("block_cos", "block_sin"), block):
             lo, hi = cols[name]
             host[:, 0, 0, lo:hi] = self._bf16_bits(r).view(sp, -1)
@@ -618,7 +617,7 @@ class TtDSparkDrafter:
     def _unpack_one(self, one) -> dict:
         """The page on device -> the graph's tensors as the split path keys them (a dozen tiny ops inside the
         capture): the integer rows sliced, ``sel`` and the block RoPE bitcast to fp32, typecast to bf16 (exact: the
-        low half is zero) and tilized, the main RoPE bitcast to fp32 and tilized, the index rows reshaped."""
+        low half is zero) and tilized, the index rows reshaped."""
         cols = self._one_layout()
         rope = self.config.QK_ROPE_HEAD_DIM
 
@@ -633,10 +632,6 @@ class TtDSparkDrafter:
         }
         sel = ttnn.typecast(ttnn.bitcast(part("sel", (1, 1, ROWS, ROWS)), ttnn.float32), ttnn.bfloat16)
         out["sel"] = ttnn.tilize(sel)
-        out["rope_main"] = tuple(
-            ttnn.to_layout(ttnn.bitcast(part(name, (1, 1, ROWS, rope)), ttnn.float32), ttnn.TILE_LAYOUT)
-            for name in ("main_cos", "main_sin")
-        )
         out["rope_block"] = tuple(
             ttnn.tilize(ttnn.typecast(ttnn.bitcast(part(name, (1, 1, ROWS, rope)), ttnn.float32), ttnn.bfloat16))
             for name in ("block_cos", "block_sin")
