@@ -16,8 +16,9 @@ What crosses a boundary b -> b+1 is read from the implementation, not from a tab
   replica (PP4StageState) -- and that source's index-K cache when an index source of the next stage scores it;
 * the top-k an index source of this stage published, when the next stage's leading consumers reuse it
   (external_topk_source).
-* The candidate source's CandidateBlocks are None at every length this ladder runs (fewer visible blocks than
-  CANDIDATE_TOPK_BLOCKS): if one is ever published and needed across a boundary, this raises rather than drops it.
+* The candidate source's CandidateBlocks, which hold no tensor (``ids`` None) while every visible block is a
+  candidate -- every length up to CANDIDATE_TOPK_BLOCKS x CANDIDATE_BLOCK_SIZE compressed rows, so every graded
+  length but the longest: a real candidate list across a boundary raises rather than being dropped.
 
 Each carried quantity is its own D2D pair (a pair is one fixed spec), created at the first chunk. Untraced: the
 host issues every stage in turn and the device overlaps what the queues allow. Correctness is judged against the
@@ -273,11 +274,17 @@ class PP4Pipeline:
                     "the pair carries INDEX_TOPK"
                 )
             nxt.selection["topk"] = ttnn.clone(bd.carry("topk", topk, "sharded"))
-        if plan["candidates_possible"] and state.selection.get("candidates") is not None:
-            raise NotImplementedError(
-                f"boundary {b}->{b + 1}: the candidate source published CandidateBlocks and the next stage's index "
-                "sources need them; this pipeline does not carry them yet"
-            )
+        candidates = state.selection.get("candidates")
+        if plan["candidates_possible"] and candidates is not None:
+            # CandidateBlocks.ids is None while every visible block is a candidate (at most CANDIDATE_TOPK_BLOCKS
+            # of them): the object then holds no device tensor and crosses as it is. A real candidate list is a
+            # per-query tensor this pipeline does not carry yet, so it stops rather than drops it.
+            if candidates.ids is not None:
+                raise NotImplementedError(
+                    f"boundary {b}->{b + 1}: the candidate source published a candidate list and the next stage's "
+                    "index sources need it; this pipeline does not carry it yet"
+                )
+            nxt.selection["candidates"] = candidates
         x_next = ttnn.clone(bd.carry("x", x, "sharded"))
         rows = int(pre.shape[-2])
         padded = ttnn.pad(pre, [(0, 0), (0, 0), (0, 0), (0, ttnn.TILE_SIZE - C.HC_MULT)], 0.0)
