@@ -207,9 +207,9 @@ def test_v41_pp4_stage(mesh_device, device_params):
                 elapsed, final = run_stage_chunk(stage, host, ids, engram, state, keep_output=HEAD and last_rep)
                 if final is not None:
                     rows = HEAD_ROWS or [host.length - 1]
-                    result.setdefault("head", []).extend(head_probe(stage, final, rows))
+                    stream, pre = final
+                    result.setdefault("head", []).extend(head_probe(stage, stream, pre, rows))
                     result["head_rows_requested"] = rows
-                    ttnn.deallocate(final)
                 if rep == 0:
                     first = elapsed  # pays the kernel JIT compile for new shapes
                 else:

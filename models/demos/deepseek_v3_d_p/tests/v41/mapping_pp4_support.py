@@ -268,9 +268,10 @@ def run_stage_chunk(
     identically; it is **not** the cadence a traced pipeline would have, and the
     traced figure belongs to the pipeline ladder.
 
-    Returns (seconds, final hidden state or None). The state is returned only
-    when asked for, because it is live device memory and the timing path has no
-    use for it; head_probe is what asks.
+    Returns (seconds, (stream, pre) or None). The pair is returned only when
+    asked for, because it is live device memory and the timing path has no use
+    for it; head_probe is what asks, and it needs both because the head's input
+    is the *collapsed* stream and collapsing needs the last block's pre.
     """
     x = mhc_expand(ttnn.typecast(stage.embedding(ids), ttnn.float32), C.HC_MULT)
     pre = stage.pre_mix
@@ -282,10 +283,10 @@ def run_stage_chunk(
         x, pre = block(x, pre, state, host.length)
     ttnn.synchronize_device(stage.mesh_device)
     elapsed = time.perf_counter() - t0
-    return elapsed, (x if keep_output else None)
+    return elapsed, ((x, pre) if keep_output else None)
 
 
-def head_probe(stage: PP4Stage, x: Any, rows: Sequence[int]) -> list[dict[str, Any]]:
+def head_probe(stage: PP4Stage, x: Any, pre: Any, rows: Sequence[int]) -> list[dict[str, Any]]:
     """Project one row per entry of ``rows`` through the stage's head, and report it.
 
     This exists to answer one question that the inherited head gate cannot ask:
@@ -301,12 +302,29 @@ def head_probe(stage: PP4Stage, x: Any, rows: Sequence[int]) -> list[dict[str, A
     projects an even-``k`` row would pass at tp=8 as well and prove nothing.
     Each row's ``k`` and its parity are reported with it.
 
+    The head's input is prepared exactly as TtV41Transformer.prefill prepares
+    it -- ``typecast(blocks[-1].residual.final_collapse(x, pre), bfloat16)`` --
+    and not by handing it the raw stream. Both halves of that matter and the
+    first attempt did neither: the stream is mHC-expanded, HC_MULT times wider
+    than the head's input, so narrowing it is not the narrow the head performs;
+    and it is fp32, which the head's own RMS norm rejects outright
+    (``rms_norm_pre_all_gather with Float32 input requires fp32_dest_acc_en``,
+    and TtV41Head builds that norm without the compute config it would need).
+    A probe that skips the production preparation tests neither op's real case.
+
     Not a numerics check. The logits are the head's output on a residual stream
     this harness fed itself (see the module docstring), so they are reported as
     finite-or-not and by argmax, never as correct.
     """
     assert stage.head is not None, "the stage was built with head=False"
-    rows_per_chip = int(x.shape[-2])
+    collapsed = stage.blocks[-1].residual.final_collapse(x, pre)
+    final = ttnn.typecast(collapsed, ttnn.bfloat16)
+    ttnn.deallocate(collapsed)
+    logger.info(
+        f"head input: stream {tuple(x.shape)} {x.dtype} -> collapsed and cast to "
+        f"{tuple(final.shape)} {final.dtype}, as TtV41Transformer.prefill does"
+    )
+    rows_per_chip = int(final.shape[-2])
     out: list[dict[str, Any]] = []
     for row in rows:
         local = row % rows_per_chip
@@ -317,13 +335,15 @@ def head_probe(stage: PP4Stage, x: Any, rows: Sequence[int]) -> list[dict[str, A
         )
         ttnn.synchronize_device(stage.mesh_device)
         t0 = time.perf_counter()
-        logits, position = stage.head(x, row)
+        logits, position = stage.head(final, row)
         ttnn.synchronize_device(stage.mesh_device)
         elapsed = time.perf_counter() - t0
         host_logits = stage.head.logits_to_host(logits, position)
         ttnn.deallocate(logits)
         rec = {
             "row": row,
+            "head_input_shape": list(final.shape),
+            "head_input_dtype": str(final.dtype),
             "rows_per_chip": rows_per_chip,
             "local": local,
             "tile_start": k * 32,
@@ -344,6 +364,7 @@ def head_probe(stage: PP4Stage, x: Any, rows: Sequence[int]) -> list[dict[str, A
             f"finite={rec['finite']} argmax={rec['argmax']} range [{rec['logit_min']:.3f}, {rec['logit_max']:.3f}]"
         )
         out.append(rec)
+    ttnn.deallocate(final)
     return out
 
 
