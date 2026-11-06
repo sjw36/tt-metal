@@ -36,6 +36,28 @@ _DEFAULT = {
 CASES = [c for c in os.environ.get("V41_PP4_GATE_CASES", ",".join(_DEFAULT[GATE])).split(",") if c.strip()]
 
 
+class _StackGuard(tr.HostWriteGuard):
+    def count(self, forward):
+        import traceback
+
+        from loguru import logger
+
+        import ttnn
+
+        real = ttnn.from_torch
+
+        def logged(*a, **k):
+            if self.active:
+                logger.warning("host transfer in the chunk forward:\n" + "".join(traceback.format_stack(limit=14)))
+            return real(*a, **k)
+
+        ttnn.from_torch = logged
+        try:
+            return super().count(forward)
+        finally:
+            ttnn.from_torch = real
+
+
 @pytest.mark.timeout(int(os.environ.get("V41_PP4_TIMEOUT", 6 * 3600)))
 @pytest.mark.parametrize("mesh_device, device_params", galaxy_meshes(trace_region_size=tr.TRACE_REGION), indirect=True)
 def test_v41_pp4_gates(mesh_device, device_params, monkeypatch):
@@ -55,6 +77,8 @@ def test_v41_pp4_gates(mesh_device, device_params, monkeypatch):
                 from models.demos.deepseek_v3_d_p.tt.v41.transformer import V41PrefillTrace
 
                 monkeypatch.setattr(V41PrefillTrace, "_zeros", lambda self, t: self.model._zeros(t), raising=False)
+                # say where a host transfer inside the chunk forward comes from (the gate records only its name)
+                monkeypatch.setattr(tr, "HostWriteGuard", _StackGuard)
                 tr.test_v41_prefill_trace(stage, device_params, case, monkeypatch)
             else:
                 raise AssertionError(f"V41_PP4_GATE={GATE!r}: production or trace")
