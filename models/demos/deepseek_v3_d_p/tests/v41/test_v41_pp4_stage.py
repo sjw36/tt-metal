@@ -52,6 +52,7 @@ from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import (
     carve_stages,
     cut_layers,
     dram_bytes,
+    external_sources,
     head_probe,
     release_stages,
     run_stage_chunk,
@@ -192,6 +193,13 @@ def test_v41_pp4_stage(mesh_device, device_params):
         result["build_s"] = round(time.time() - t0, 1)
         result["dram_after_build_bytes"] = dram_bytes(mesh)
         result["engram_layers_built"] = sorted(stage.engram)
+        # the cut's crossings as this harness stands them in (mapping_pp4_support.PP4StageState): the external
+        # sources' tensors allocated (zeros) and counted in the DRAM figures, the carried top-k synthetic
+        result["crossings"] = {
+            "external_kv_sources": external_sources(layers),
+            "external_topk_from": stage.external_topk,
+            "content": "synthetic (zeros / rows 0..k-1): timing and capacity only",
+        }
         logger.info(
             f"pp4 stage {STAGE} of cut {CUT}: built layers {layers} in {result['build_s']} s; "
             f"DRAM a chip {result['dram_after_build_bytes']}"

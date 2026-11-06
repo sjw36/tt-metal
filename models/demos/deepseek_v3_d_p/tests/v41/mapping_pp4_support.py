@@ -64,6 +64,10 @@ from models.demos.deepseek_v3_d_p.reference.deepseek_v41_flash_config import (
 from models.demos.deepseek_v3_d_p.tests.v41.weight_cache import routed_expert_dtype  # type: ignore[import-not-found]
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand  # type: ignore[import-not-found]
 from models.demos.deepseek_v3_d_p.tt.v41.block import TtV41Block  # type: ignore[import-not-found]
+from models.demos.deepseek_v3_d_p.tt.v41.cache import (  # type: ignore[import-not-found]
+    V41PrefillState,
+    replicated_zeros,
+)
 from models.demos.deepseek_v3_d_p.tt.v41.engram_checkpoint import build_engram_modules  # type: ignore[import-not-found]
 from models.demos.deepseek_v3_d_p.tt.v41.head import TtV41Embedding, TtV41Head  # type: ignore[import-not-found]
 from models.demos.deepseek_v3_d_p.tt.v41.mhc import initial_pre_mix  # type: ignore[import-not-found]
@@ -117,6 +121,59 @@ def cut_layers(cut: str, stage: int) -> list[int]:
     ), f"cut {cut!r} covers {len(covered)} layers, not the model's {C.NUM_LAYERS}, or overlaps"
     a, b = ranges[stage]
     return list(range(a, b + 1))
+
+
+def external_sources(layers: Sequence[int]) -> list[int]:
+    """KV sources the stage's compressed layers read that live in another stage: its crossings.
+
+    Read from the implementation (kv_source / compress_ratio), as test_v41_pp4_stage reports them. Literal cut:
+    stage 1 reads source 8 (L10-13), stage 3 reads source 20 (L30-39); source-aligned: stage 3 reads 20.
+    """
+    stage = set(layers)
+    needed = {C.kv_source(layer) for layer in layers if C.compress_ratio(layer)}
+    return sorted(needed - stage)
+
+
+def external_topk_source(layers: Sequence[int]) -> int | None:
+    """The index source in another stage whose chunk top-k the stage's leading consumer layers reuse, or None.
+
+    A consumer reuses the selection its index source published *this chunk* (attention.py: ``state.selection
+    ["topk"]``), so a stage whose first compressed layers precede its first own index source needs that top-k
+    carried in: literal stage 1 (L10-13 from index source 8), literal stage 3 (L30-31 from 28). None for every
+    stage of the source-aligned cut, which starts each consumer stage on an index source.
+    """
+    for layer in layers:
+        if not C.compress_ratio(layer):
+            continue
+        if layer in C.INDEX_SOURCE_LAYERS:
+            return None
+        source = C.index_source(layer)
+        return None if source in layers else source
+    return None
+
+
+class PP4StageState(V41PrefillState):  # type: ignore[misc]
+    """A stage's prefill state, with its cut's crossings allocated.
+
+    V41PrefillState allocates the KV / index-K tensors of the sources *in* its layer list, so a stage whose layers
+    read a source in an earlier stage cannot run at all (KeyError on ``state.kv[source]``). This adds the external
+    sources' tensors, replicated over the stage exactly as an in-stage source's are, which is the "replicate into
+    the consuming stage" half of the crossing: it costs the
+    consuming stage the memory, and the dram figures of a run include it. What fills them -- carrying the source's
+    rows across the boundary each chunk -- is the pipeline's, not this harness's: here they hold zeros.
+    """
+
+    def __init__(self, mesh_device: Any, config: Any, max_seq_len: int, chunk: int, layers: Sequence[int], **kw: Any):
+        super().__init__(mesh_device, config, max_seq_len, chunk, list(layers), **kw)
+        g, idim = self.geometry, config.INDEX_HEAD_DIM
+        self.external_sources = external_sources(layers)
+        for source in self.external_sources:
+            ratio = config.compress_ratio(source)
+            fmt = self.kv_format(ratio)
+            self.kv[source] = replicated_zeros(
+                mesh_device, g.kv_rows(ratio), fmt.storage_width(self.kv_geometry), fmt.storage_dtype
+            )
+            self.index_k[source] = replicated_zeros(mesh_device, g.compressed_rows(ratio), idim, ttnn.bfloat16)
 
 
 def carve_stages(
@@ -239,6 +296,30 @@ class PP4Stage(TtV41Transformer):  # type: ignore[misc]
         # harness installs the one-hot on every stage, which is a content difference
         # and not a shape one. See the module docstring: timing and capacity only.
         self.pre_mix = initial_pre_mix(mesh, C, chunk)
+        # The cut's crossings (PP4StageState, external_topk_source). The top-k a stage's leading consumers reuse
+        # is a chunk-transient published by an index source in the previous stage; here it is a synthetic one of
+        # the real shape -- [1, 1, chunk/(sp*tp), k] uint32 row-major, k = INDEX_TOPK once the source has that
+        # many visible rows, which it has at the 10,240-row chunk -- holding rows 0..k-1, so sparse_sdpa gathers
+        # k distinct rows as it would. Timing only: the rows are not the ones the indexer would pick.
+        self.external_topk = external_topk_source(layers)
+        self.topk_seed = None
+        if self.external_topk is not None:
+            sp, tp = tuple(mesh.shape)
+            rows = chunk // (sp * tp)
+            k = C.INDEX_TOPK
+            self.topk_seed = ttnn.from_torch(
+                torch.arange(k, dtype=torch.int32).repeat(rows, 1).view(1, 1, rows, k),
+                device=mesh,
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+            )
+
+    def _new_state(self, generic: bool = False) -> PP4StageState:
+        assert not generic, "the stage harness runs the untraced, position-specific graph"
+        return PP4StageState(
+            self.mesh_device, self.config, self.max_seq_len, self.chunk, self.layers, kv_format=self.kv_format
+        )
 
 
 def stage_chunks(stage: PP4Stage, tokens: torch.Tensor, scored: int = 1) -> Iterator[tuple[Any, Any, Any, float]]:
@@ -275,6 +356,8 @@ def run_stage_chunk(
     """
     x = mhc_expand(ttnn.typecast(stage.embedding(ids), ttnn.float32), C.HC_MULT)
     pre = stage.pre_mix
+    if stage.topk_seed is not None:  # the carried-in selection of an index source in the previous stage
+        state.selection["topk"] = stage.topk_seed
     ttnn.synchronize_device(stage.mesh_device)
     t0 = time.perf_counter()
     for layer, block in zip(stage.layers, stage.blocks, strict=True):
