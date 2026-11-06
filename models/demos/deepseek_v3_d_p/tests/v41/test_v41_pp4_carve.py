@@ -77,6 +77,13 @@ REPS = int(os.environ.get("V41_PP4_PROBE_REPS", "5"))
 # after, and this caps the sends.
 MAX_SENDS = int(os.environ.get("V41_PP4_PROBE_MAX_SENDS", "0")) or None
 BOUNDARIES = [int(b) for b in os.environ.get("V41_PP4_PROBE_BOUNDARIES", "0,1,2").split(",")]
+# Which (sender -> receiver) steps to try, in order, before the boundary carry.
+# A single-hop send along the parent's axis 0 was found to enqueue in 5 ms and
+# then never complete on device, so the question is whether the op works at all
+# on this mesh or only fails in that direction. "self" is the documented
+# degenerate case (a local on-device copy, no fabric), "axis1" is a step inside
+# one stage's row, "axis0" is the step a stage boundary needs.
+PATTERNS = [p for p in os.environ.get("V41_PP4_PROBE_PATTERNS", "").split(",") if p]
 OUT = os.environ.get("V41_PP4_PROBE_OUT", "")
 
 
@@ -183,6 +190,37 @@ def carry(parent: Any, source: Any, landing: Any, row: int) -> float:
     return time.perf_counter() - t0
 
 
+def send_one(
+    parent: Any, source: Any, landing: Any, sender: tuple[int, int], receiver: tuple[int, int], label: str
+) -> dict[str, Any]:
+    """One point_to_point, logged either side of the issue and of the synchronize.
+
+    The synchronize is where a never-completing transfer shows: the op is
+    asynchronous, so it returns whether or not the device finishes it.
+    """
+    logger.info(f"{label}: point_to_point {sender} -> {receiver} issuing...")
+    t0 = time.perf_counter()
+    ttnn.point_to_point(
+        source,
+        ttnn.MeshCoordinate(*sender),
+        ttnn.MeshCoordinate(*receiver),
+        output_tensor=landing,
+        topology=ttnn.Topology.Linear,
+    )
+    issued = time.perf_counter() - t0
+    logger.info(f"{label}: returned in {issued * 1000:.1f} ms; synchronizing the parent (a hang shows here)...")
+    ttnn.synchronize_device(parent)
+    total = time.perf_counter() - t0
+    logger.info(f"{label}: COMPLETED in {total * 1000:.1f} ms (issue {issued * 1000:.1f} ms)")
+    return {
+        "label": label,
+        "sender": list(sender),
+        "receiver": list(receiver),
+        "issue_ms": round(issued * 1000, 3),
+        "total_ms": round(total * 1000, 3),
+    }
+
+
 @pytest.mark.parametrize("mesh_device, device_params", galaxy_meshes(), indirect=True)
 def test_v41_pp4_carve(mesh_device: Any, device_params: Any, pp4_stage_meshes: list[Any]) -> None:
     """Carve the four stages, then carry one payload across each boundary on the fabric."""
@@ -208,6 +246,16 @@ def test_v41_pp4_carve(mesh_device: Any, device_params: Any, pp4_stage_meshes: l
     sent = shards(source)
     assert len(sent) == STAGES * TP
     logger.info(f"setup done: {len(sent)} shards read; boundaries to carry: {BOUNDARIES}")
+
+    if PATTERNS:
+        steps = {"self": ((0, 0), (0, 0)), "axis1": ((0, 0), (0, 1)), "axis0": ((0, 0), (1, 0))}
+        probes = []
+        for name in PATTERNS:
+            assert name in steps, f"unknown pattern {name!r}; known: {sorted(steps)}"
+            sender, receiver = steps[name]
+            probes.append(send_one(mesh_device, source, landing, sender, receiver, f"pattern {name}"))
+        result["patterns"] = probes
+        logger.info("V41_PP4_PATTERNS_RESULT " + json.dumps(probes))
 
     records: list[dict[str, Any]] = []
     for row in BOUNDARIES:
