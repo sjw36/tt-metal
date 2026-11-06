@@ -182,6 +182,7 @@ class PP4Pipeline:
         ]
         self.boundaries = [Boundary(meshes[b], meshes[b + 1], b) for b in range(n - 1)]
         self._topk_wide: dict[int, Any] = {}
+        self.decode_envelopes: dict[int, dict[str, Any]] = {}
         self._open_pairs()
         self.stage_s: list[list[float]] = [[] for _ in range(n)]  # per stage, per chunk: issue + device, synced
         self.boundary_s: list[list[float]] = [[] for _ in range(n - 1)]
@@ -212,10 +213,25 @@ class PP4Pipeline:
                     self.stages[b].mesh_device,
                     ttnn.DRAM_MEMORY_CONFIG,
                 )
-            bd.open("x", (1, 1, rows, C.HC_MULT * C.EMB_SIZE // tp), ttnn.float32, ttnn.TILE_LAYOUT, "sharded")
-            # the pre-mix is HC_MULT = 4 wide in a 32-wide tile, and a pair's spec must fill its buffer: it crosses
-            # padded to one tile and is sliced back after (job 150: "Buffer size 65536 differs from shape volume")
-            bd.open("pre", (1, 1, rows, ttnn.TILE_SIZE), ttnn.float32, ttnn.TILE_LAYOUT, "rows")
+            # the stream and the pre-mix cross as one pair, side by side: a chip offers 7 claimable service cores and
+            # each pair claims one on every chip of both stages (the 8th failed). The pre-mix is
+            # HC_MULT = 4 wide in a 32-wide tile and a pair's spec must fill its buffer, so it rides padded to a tile
+            width = C.HC_MULT * C.EMB_SIZE // tp + ttnn.TILE_SIZE
+            bd.open("xp", (1, 1, rows, width), ttnn.float32, ttnn.TILE_LAYOUT, "sharded")
+            # the decode step's own: the 32-row tile's stream and pre-mix; its crossings travel in the prefill pairs
+            # of the same name, written into these sender-side envelopes (decode_envelopes, carry_decode)
+            bd.open("dxp", (1, 1, ttnn.TILE_SIZE, width), ttnn.float32, ttnn.TILE_LAYOUT, "sharded")
+            mesh = self.stages[b].mesh_device
+            env = {}
+            for source in plan["kv"]:
+                t = probe.kv[source]
+                env[f"kv{source}"] = ttnn.allocate_tensor_on_device(t.spec, mesh)
+            for source in plan["index_k"]:
+                t = probe.index_k[source]
+                env[f"index_k{source}"] = ttnn.allocate_tensor_on_device(t.spec, mesh)
+            if plan["topk"] is not None:
+                env["topk"] = self._topk_wide[b]
+            self.decode_envelopes[b] = env
             del probe
 
     def close(self) -> None:
@@ -299,13 +315,41 @@ class PP4Pipeline:
                     "index sources need it; this pipeline does not carry it yet"
                 )
             nxt.selection["candidates"] = candidates
-        x_next = ttnn.clone(bd.carry("x", x, "sharded"))
-        rows = int(pre.shape[-2])
+        rows, width = int(x.shape[-2]), int(x.shape[-1])
         padded = ttnn.pad(pre, [(0, 0), (0, 0), (0, 0), (0, ttnn.TILE_SIZE - C.HC_MULT)], 0.0)
-        got = bd.carry("pre", padded, "rows")
-        pre_next = ttnn.slice(got, [0, 0, 0, 0], [1, 1, rows, C.HC_MULT])
+        xp = ttnn.concat([x, padded], dim=3)
+        got = bd.carry("xp", xp, "sharded")
+        x_next = ttnn.slice(got, [0, 0, 0, 0], [1, 1, rows, width])
+        pre_next = ttnn.slice(got, [0, 0, 0, width], [1, 1, rows, width + C.HC_MULT])
         ttnn.deallocate(padded)
+        ttnn.deallocate(xp)
         return x_next, pre_next
+
+    def carry_decode(self, b: int, outb: dict) -> dict:
+        """Boundary b -> b+1 of a decode step: ``outb`` (pp4_decode.StageDecoder's out-buffers: ``x``, ``pre``
+        padded to a tile, ``rows<src>``, ``keys<src>``, ``topk``) -> the same names on the next stage. The stream
+        and pre-mix cross in their own pair; each crossing is written into the head of its prefill pair's envelope,
+        carried, and sliced back (copies: exact)."""
+        bd, env = self.boundaries[b], self.decode_envelopes[b]
+        xp = ttnn.concat([outb["x"], outb["pre"]], dim=3)
+        got = bd.carry("dxp", xp, "sharded")
+        ttnn.deallocate(xp)
+        rows, width = int(outb["x"].shape[-2]), int(outb["x"].shape[-1])
+        out = {
+            "x": ttnn.slice(got, [0, 0, 0, 0], [1, 1, rows, width]),
+            "pre": ttnn.slice(got, [0, 0, 0, width], [1, 1, rows, width + ttnn.TILE_SIZE]),
+        }
+        for name, t in outb.items():
+            if name in ("x", "pre"):
+                continue
+            key = "topk" if name == "topk" else ("kv" + name[4:] if name.startswith("rows") else "index_k" + name[4:])
+            r, w = int(t.shape[-2]), int(t.shape[-1])
+            buf = env[key]
+            assert w == int(buf.shape[-1]) and r <= int(buf.shape[-2]), (name, tuple(t.shape), tuple(buf.shape))
+            ttnn.experimental.slice_write(t, buf, [0, 0, 0, 0], [1, 1, r, w], [1, 1, 1, 1])
+            got = bd.carry(key, buf, "sharded" if key == "topk" else "replicated")
+            out[name] = ttnn.slice(got, [0, 0, 0, 0], [1, 1, r, w])
+        return out
 
     @staticmethod
     def _head(st: PP4Stage, x: Any, pre: Any, start: int, length: int, first_scored: int) -> list:

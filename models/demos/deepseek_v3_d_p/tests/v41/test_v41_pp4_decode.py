@@ -35,7 +35,7 @@ from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import (
     save_json,
 )
 from models.demos.deepseek_v3_d_p.tests.v41.pp4_decode import StageDecoder
-from models.demos.deepseek_v3_d_p.tests.v41.pp4_pipeline import Boundary, PP4Pipeline
+from models.demos.deepseek_v3_d_p.tests.v41.pp4_pipeline import PP4Pipeline
 from models.demos.deepseek_v3_d_p.tests.v41.test_v41_trace import TRACE_REGION
 from models.demos.deepseek_v3_d_p.tests.v41.weight_cache import weight_cache_dir
 from models.demos.deepseek_v3_d_p.tt.v41.weights import resolve_checkpoint
@@ -47,7 +47,6 @@ USERS = int(os.environ.get("V41_PP4_USERS_PER_RANK", 4))
 STEPS = int(os.environ.get("V41_PP4_STEPS", 32))
 TRACE = os.environ.get("V41_PP4_DEC_TRACE", "0") == "1"
 OUT = os.environ.get("V41_PP4_OUT")
-KINDS = {"x": "sharded"}  # every other decode crossing is a rank's rows, the same over TP
 
 
 @pytest.mark.timeout(int(os.environ.get("V41_PP4_TIMEOUT", 3 * 3600)))
@@ -80,7 +79,7 @@ def test_v41_pp4_decode(mesh_device, device_params):
             mesh, layers, ckpt, top, root, tokenizer, max_seq=max_seq, chunk=CHUNK, embedding=embedding, head=head
         )
 
-    pipe, decs, bounds = None, [], []
+    pipe, decs = None, []
     try:
         pipe = PP4Pipeline(meshes, per_stage, build)
         plogits, _ = pipe.prefill(prompt, 1)
@@ -97,10 +96,6 @@ def test_v41_pp4_decode(mesh_device, device_params):
             )
             for s, st in enumerate(pipe.stages)
         ]
-        bounds = [Boundary(meshes[b], meshes[b + 1], 100 + b) for b in range(STAGES - 1)]
-        for b, bnd in enumerate(bounds):
-            for name, t in decs[b].outb.items():
-                bnd.open(name, tuple(t.shape), t.dtype, t.layout, KINDS.get(name, "rows"))
         slots = list(range(decs[0].num_slots))
         t0 = time.time()
         for slot in slots:
@@ -127,8 +122,7 @@ def test_v41_pp4_decode(mesh_device, device_params):
                 modes.append(dec.last["mode"])
                 if s < STAGES - 1:
                     t0 = time.perf_counter()
-                    kinds = {n: KINDS.get(n, "rows") for n in dec.outb}
-                    recv = {n: bounds[s].carry(n, dec.outb[n], k) for n, k in kinds.items()}
+                    recv = pipe.carry_decode(s, dec.outb)
                     ttnn.synchronize_device(meshes[s + 1])
                     hand_s.append(time.perf_counter() - t0)
             target = int(text[PROMPT + t + 1])
@@ -153,14 +147,12 @@ def test_v41_pp4_decode(mesh_device, device_params):
         result["median_stage_s"] = [med([r["stage_s"][s] for r in steady]) for s in range(STAGES)]
         result["median_handoff_s"] = [med([r["handoff_s"][b] for r in steady]) for b in range(STAGES - 1)]
         result["median_interval_s"] = med([r["interval_s"] for r in steady])
-        result["decode_pairs"] = [dict(b.bytes) for b in bounds]
+        result["pairs"] = [dict(b.bytes) for b in pipe.boundaries]
         logger.info("V41_PP4_DECODE_RESULT " + json.dumps({k: v for k, v in result.items() if k != "steps_record"}))
         if OUT:
             save_json(OUT, result)
         assert result["book_top1"] >= 0.9, result["book_top1"]
     finally:
-        for b in bounds:
-            b.close()
         for dec in decs:
             dec.release()
         if pipe is not None:
