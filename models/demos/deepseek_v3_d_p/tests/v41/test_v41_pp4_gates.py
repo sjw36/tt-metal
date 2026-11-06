@@ -1,0 +1,56 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""The inherited V4.1 correctness gates, run on one carved (2,4) stage of the (4,8) parent.
+
+Every inherited gate id of this layout (``fabric2d-mesh-4x8``) opens the parent and runs the model at SP=4 / TP=8,
+which the tree cannot build attention for, and a standalone 8-chip
+mesh is refused on a 32-chip Galaxy by the conftest. A stage of this mapping is a (2,4) child, SP=2 / TP=4 -- the
+LoudBox shape the gates were written on (``fabric2d-mesh-2x4``) -- so the gates' own test bodies are called here
+with the carved stage as their mesh: the same cases, the same CPU-oracle caches (mesh-independent), the same bars
+and the same log lines, so the gate checks judge them unchanged.
+
+* ``V41_PP4_GATE``        ``production`` (test_transformer_v41.test_v41_transformer_production: bit-identical
+                          repeated prefill, per-layer free-running drift against the oracle, and for the long
+                          cases the teacher-forced block and carry acceptance at the last chunk) or ``trace``
+                          (test_v41_trace.test_v41_prefill_trace: traced replay == untraced, bit for bit, logits
+                          and every state tensor, and no host transfer in the chunk forward)
+* ``V41_PP4_GATE_CASES``  comma-separated cases of that gate (default: all of them)
+* ``V41_PP4_STAGE``       which of the four children (default 0)
+"""
+
+import os
+
+import pytest
+
+from models.demos.deepseek_v3_d_p.tests.v41 import test_transformer_v41 as tt
+from models.demos.deepseek_v3_d_p.tests.v41 import test_v41_trace as tr
+from models.demos.deepseek_v3_d_p.tests.v41.galaxy_meshes import galaxy_meshes
+from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import STAGE_SHAPE, carve_stages, release_stages
+
+GATE = os.environ.get("V41_PP4_GATE", "production")
+STAGE = int(os.environ.get("V41_PP4_STAGE", 0))
+_DEFAULT = {
+    "production": list(tt.PRODUCTION_CASES),
+    "trace": [c for c, v in tr.PREFILL_CASES.items() if v[0] == "real"],
+}
+CASES = [c for c in os.environ.get("V41_PP4_GATE_CASES", ",".join(_DEFAULT[GATE])).split(",") if c.strip()]
+
+
+@pytest.mark.timeout(int(os.environ.get("V41_PP4_TIMEOUT", 6 * 3600)))
+@pytest.mark.parametrize("mesh_device, device_params", galaxy_meshes(trace_region_size=tr.TRACE_REGION), indirect=True)
+def test_v41_pp4_gates(mesh_device, device_params, monkeypatch):
+    stages = carve_stages(mesh_device)
+    stage = stages[STAGE]
+    assert tuple(stage.shape) == STAGE_SHAPE
+    try:
+        for case in CASES:
+            if GATE == "production":
+                assert case in tt.PRODUCTION_CASES, case
+                tt.test_v41_transformer_production(stage, device_params, "real", case)
+            elif GATE == "trace":
+                assert case in tr.PREFILL_CASES, case
+                tr.test_v41_prefill_trace(stage, device_params, case, monkeypatch)
+            else:
+                raise AssertionError(f"V41_PP4_GATE={GATE!r}: production or trace")
+    finally:
+        release_stages(mesh_device, stages)
