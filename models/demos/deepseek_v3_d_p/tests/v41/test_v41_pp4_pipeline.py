@@ -17,6 +17,8 @@ carried by ttnn.D2DStreamService child to child.
 * ``V41_PP4_TIMED``        1: synchronize per stage and per boundary and report their seconds (serial)
 * ``V41_PP4_REPEATS``      pipeline prefills after the first (the first pays the JIT compile)
 * ``V41_PP4_OUT``          JSON destination
+* ``V41_PP4_DUMP``         ``torch.save`` destination for the scored logits and the final stream and pre-mix (fp32,
+                           on the host), so two runs -- two cuts in two processes -- can be compared bit for bit
 
 Expert routing and everything else run on the real stream here: unlike the stage harness, every stage after the
 first is fed what the stage before it produced.
@@ -56,6 +58,7 @@ SCORED = int(os.environ.get("V41_PP4_SCORED", 1))
 TIMED = os.environ.get("V41_PP4_TIMED", "0") == "1"
 REPEATS = int(os.environ.get("V41_PP4_REPEATS", 1))
 OUT = os.environ.get("V41_PP4_OUT")
+DUMP = os.environ.get("V41_PP4_DUMP")
 
 
 def parse_stages(spec: str) -> list[list[int]]:
@@ -164,6 +167,10 @@ def test_v41_pp4_pipeline(mesh_device, device_params):
         if SCORED > 1:
             result.update(accuracy(logits, tokens, SCORED))
         result["argmax_last"] = int(logits[-1].argmax())
+        if DUMP:
+            os.makedirs(os.path.dirname(DUMP) or ".", exist_ok=True)
+            torch.save({"logits": logits, "x": x, "pre": pre, "stages": per_stage, "seq": SEQ, "chunk": CHUNK}, DUMP)
+            result["dump"] = DUMP
         if reference is not None:
             result["vs_unsplit"] = {
                 "logits_bit_identical": bool(torch.equal(logits, reference["logits"])),
