@@ -193,7 +193,9 @@ class PP4Pipeline:
                     "topk", (1, 1, st.chunk // (sp * tp), C.INDEX_TOPK), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, "sharded"
                 )
             bd.open("x", (1, 1, rows, C.HC_MULT * C.EMB_SIZE // tp), ttnn.float32, ttnn.TILE_LAYOUT, "sharded")
-            bd.open("pre", (1, 1, rows, C.HC_MULT), ttnn.float32, ttnn.TILE_LAYOUT, "rows")
+            # the pre-mix is HC_MULT = 4 wide in a 32-wide tile, and a pair's spec must fill its buffer: it crosses
+            # padded to one tile and is sliced back after (job 150: "Buffer size 65536 differs from shape volume")
+            bd.open("pre", (1, 1, rows, ttnn.TILE_SIZE), ttnn.float32, ttnn.TILE_LAYOUT, "rows")
             del probe
 
     def close(self) -> None:
@@ -264,7 +266,11 @@ class PP4Pipeline:
                 "sources need them; this pipeline does not carry them yet"
             )
         x_next = ttnn.clone(bd.carry("x", x, "sharded"))
-        pre_next = ttnn.clone(bd.carry("pre", pre, "rows"))
+        rows = int(pre.shape[-2])
+        padded = ttnn.pad(pre, [(0, 0), (0, 0), (0, 0), (0, ttnn.TILE_SIZE - C.HC_MULT)], 0.0)
+        got = bd.carry("pre", padded, "rows")
+        pre_next = ttnn.slice(got, [0, 0, 0, 0], [1, 1, rows, C.HC_MULT])
+        ttnn.deallocate(padded)
         return x_next, pre_next
 
     @staticmethod
