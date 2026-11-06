@@ -1,0 +1,195 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""PP=4 decode: one TtV41BatchDecoder per pipeline stage, the 32-row tile carried child to child each token.
+
+Each stage's decoder is the inherited batch decoder over its
+PP4Stage (only that stage's layers; tt/v41/pool.py keeps the external KV sources its layers read), with
+``_forward`` changed at its two ends only: a stage past the first starts from its in-buffers (the stream and the
+pre-mix the previous stage produced) instead of the embedding, and a stage before the last ends by copying its
+stream, pre-mix and crossings into its out-buffers instead of projecting the head. Every in- and out-buffer is
+allocated at construction, before any capture, so a stage's step can be traced and replayed (the validate
+skill's trace rules); the copies into the in-buffers run between replays.
+
+What crosses a boundary b -> b+1 each token, read from the implementation as the prefill pipeline reads it
+(pp4_pipeline.stage_plan):
+
+* ``x`` [1, 1, 32, hc*hidden/tp] fp32 and ``pre`` [1, 1, 32, hc] fp32 (crossing padded to a tile);
+* for every KV source the next stage reads but does not hold: the compressed row the source wrote this step,
+  ``[1, 1, 32, W]`` row-major (one row a slot of the rank, the sentinel index where no group completed), and its
+  index keys ``[1, 1, 32, index_head_dim]`` when an index source of the next stage scores that source. The next
+  stage writes them into its own pool with its own slot geometry and the step's own write indices (the pools'
+  slot layouts differ, so the rows are re-scattered, never copied);
+* the top-k the stage's last index source published, ``[1, 1, 32, INDEX_TOPK]`` uint32, when the next stage's
+  leading consumers reuse it;
+* the candidate selection holds no tensor at the contexts this harness runs (fewer blocks than the candidate
+  budget); a real candidate list stops the step rather than being dropped.
+
+Every stage is stepped with the same slots and tokens, so positions, ring slots and write indices stay in lockstep.
+"""
+
+from typing import Any
+
+import ttnn
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41_flash_config import DeepSeekV41FlashConfig as C
+from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand
+from models.demos.deepseek_v3_d_p.tt.v41 import batch_decode as bd
+from models.demos.deepseek_v3_d_p.tt.v41.batch_decode import TtV41BatchDecoder
+from models.demos.deepseek_v3_d_p.tt.v41.decode import ROWS
+
+# the source rows a step writes, copied out for the next stage: id(pool.kv[src]) -> (decoder, comp key, buffer)
+_EXPORT_ROWS: dict[int, tuple[Any, str, Any]] = {}
+_scatter = bd.scatter_rows
+
+
+def _scatter_exporting(rows, dst, idx, *args, **kwargs):
+    hit = _EXPORT_ROWS.get(id(dst))
+    if hit is not None and hit[0].stepping and idx is hit[0].inputs.get(hit[1]):
+        ttnn.copy(rows, hit[2])
+    return _scatter(rows, dst, idx, *args, **kwargs)
+
+
+bd.scatter_rows = _scatter_exporting  # batch_decode's module-level name; a pass-through for every other write
+
+
+def _empty(candidates) -> bool:
+    if candidates is None:
+        return True
+    if isinstance(candidates, dict):
+        return all(c is None or c.ids is None for c in candidates.values())
+    return candidates.ids is None
+
+
+def _alloc(mesh, shape, dtype, layout):
+    return ttnn.allocate_tensor_on_device(ttnn.Shape(list(shape)), dtype, layout, mesh, ttnn.DRAM_MEMORY_CONFIG)
+
+
+class StageDecoder(TtV41BatchDecoder):
+    """The batch decoder of one pipeline stage. ``plan_in`` / ``plan_out``: the boundary plans (stage_plan entries)
+    of the boundary into and out of this stage, or None at the ends."""
+
+    def __init__(self, model, root, users_per_rank: int, plan_in: dict | None, plan_out: dict | None, **kw):
+        super().__init__(model, root, users_per_rank=users_per_rank, sample_on_device=False, **kw)
+        mesh, tp = self.mesh_device, tuple(self.mesh_device.shape)[1]
+        self.first, self.last = model.embedding is not None, model.head is not None
+        self.plan_in, self.plan_out = plan_in, plan_out
+        self.stepping = False
+        self.candidates_out = None
+        width = C.HC_MULT * C.EMB_SIZE // tp
+        kvw = self.pool.kv_format.storage_width(self.pool.kv_geometry)
+        kvd = self.pool.kv_format.storage_dtype
+        rm, tile = ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT
+
+        def buffers(plan):
+            b = {
+                "x": _alloc(mesh, (1, 1, ROWS, width), ttnn.float32, tile),
+                "pre": _alloc(mesh, (1, 1, ROWS, ttnn.TILE_SIZE), ttnn.float32, tile),
+            }
+            for src in plan["kv"]:
+                b[f"rows{src}"] = _alloc(mesh, (1, 1, ROWS, kvw), kvd, rm)
+            for src in plan["index_k"]:
+                b[f"keys{src}"] = _alloc(mesh, (1, 1, ROWS, C.INDEX_HEAD_DIM), ttnn.bfloat16, rm)
+            if plan["topk"] is not None:
+                b["topk"] = _alloc(mesh, (1, 1, ROWS, C.INDEX_TOPK), ttnn.uint32, rm)
+            return b
+
+        self.inb = buffers(plan_in) if plan_in is not None else {}
+        self.outb = buffers(plan_out) if plan_out is not None else {}
+        self.dummy = _alloc(mesh, (1, 1, 32, 32), ttnn.float32, tile)
+        if plan_out is not None:
+            for src in plan_out["kv"]:
+                _EXPORT_ROWS[id(self.pool.kv[src])] = (self, f"comp{C.compress_ratio(src)}", self.outb[f"rows{src}"])
+            keys_out = set(plan_out["index_k"])
+            write = self.pool.write_index_keys
+
+            def write_exporting(source, keys, idx, *a, **k):
+                if self.stepping and source in keys_out:
+                    ttnn.copy(keys, self.outb[f"keys{source}"])
+                return write(source, keys, idx, *a, **k)
+
+            self.pool.write_index_keys = write_exporting
+
+    # --- the two ends of the step ---------------------------------------------------------------------------------
+    def variant(self, tokens: dict) -> str:
+        return "full"  # the one-live-row MoE variant is not split per stage
+
+    def _forward(self, on_block, c1: bool = False):
+        assert not c1
+        model, pool = self.model, self.pool
+        if self.packer is not None:
+            self.inputs = dict(self.packer.unpack(self.buffers), engram=self.buffers.get("engram", {}))
+            self.inputs["token"] = ttnn.reshape(self.inputs["token"], (1, 1, ROWS))
+        else:
+            self.inputs = self.buffers
+        self._neg_sin = {}
+        masks = {ratio: None if self.single_query else self._mask(ratio) for ratio in self.iota}
+        selection = {}
+        if self.first:
+            h = model.embedding(self.inputs["token"])
+            x = mhc_expand(ttnn.typecast(h, ttnn.float32), self.config.HC_MULT)
+            pre = self.pre_mix
+        else:
+            x = ttnn.clone(self.inb["x"])
+            pre = ttnn.slice(self.inb["pre"], [0, 0, 0, 0], [1, 1, ROWS, C.HC_MULT])
+            # the external sources' rows of this step, into this stage's pool with its own slot geometry
+            for src in self.plan_in["kv"]:
+                idx = self.inputs[f"comp{C.compress_ratio(src)}"]
+                _scatter(
+                    self.inb[f"rows{src}"],
+                    pool.kv[src],
+                    idx,
+                    dst_base=pool.comp_row(src),
+                    stride=pool.slots[src].rows,
+                    rows=self.users,
+                )
+                if src in self.plan_in["index_k"]:
+                    pool.write_index_keys(
+                        src, self.inb[f"keys{src}"], idx, stride=pool.slots[src].cap + 32, rows=self.users
+                    )
+            if self.plan_in["topk"] is not None:
+                selection["topk"] = self.inb["topk"]
+            if self.candidates_in is not None:
+                selection["candidates"] = self.candidates_in
+        self.stepping = True
+        try:
+            for layer, block, moe in zip(model.layers, model.blocks, self.moes):
+                if layer in model.engram:
+                    x = model.engram[layer](x, self.inputs["engram"][layer])
+                attn_norm, ffn_norm = self.decode_norms.get(layer, (block.attn_norm, block.ffn_norm))
+                x, pre = block.residual(
+                    x,
+                    pre,
+                    attention=lambda h, a=block.attn, n=attn_norm: self._attention(a, n(h), masks, selection),
+                    ffn=lambda h, m=moe, n=ffn_norm: self._ffn(m, n(h)),
+                )
+                if on_block is not None:
+                    on_block(layer, x)
+        finally:
+            self.stepping = False
+        if not self.last:
+            ttnn.copy(x, self.outb["x"])
+            ttnn.copy(ttnn.pad(pre, [(0, 0), (0, 0), (0, 0), (0, ttnn.TILE_SIZE - C.HC_MULT)], 0.0), self.outb["pre"])
+            if self.plan_out["topk"] is not None:
+                ttnn.copy(selection["topk"], self.outb["topk"])
+            candidates = selection.get("candidates")
+            if self.plan_out["candidates_possible"] and not _empty(candidates):
+                raise NotImplementedError("a real candidate list across a decode boundary is not carried yet")
+            self.candidates_out = candidates
+            return ttnn.clone(self.dummy)
+        final = ttnn.typecast(model.blocks[-1].residual.final_collapse(x, pre), ttnn.bfloat16)
+        logits, _ = model.head(final, 0)
+        ccl = model.blocks[0].attn.ccl
+        rows = ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(logits)
+        if self.users < ROWS:
+            part = ttnn.slice(rows, [0, 0, 0, 0], [1, 1, self.users, rows.shape[3]])
+            ttnn.deallocate(rows)
+            rows = part
+        rows = self.pool.gather_sp(rows, dim=2)
+        return ccl.tp_all_gather(rows, dim=3)
+
+    candidates_in = None
+
+    def _logits_to_host(self, logits, tokens):
+        if not self.last:
+            return {}
+        return super()._logits_to_host(logits, tokens)

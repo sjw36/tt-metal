@@ -1,0 +1,170 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""The PP=4 decode step: a prompt prefilled through the pipeline, joined into every slot of every stage's pool, then
+decoded token by token, teacher-forced on the text, through the four stages and three boundaries.
+
+tests/v41/pp4_decode.py. Reports, per token: each stage's step
+(the stage synchronized after it: serial and isolated), each boundary's handoff, and the interval a user sees
+(the sum: 4 steps + 3 handoffs, serial); and ``book_top1``, the share of steps whose argmax is the text's next
+token, the validate skill's full-depth decode check.
+
+* ``V41_PP4_CUT`` (literal), ``V41_PP4_CHUNK`` (5120), ``V41_PP4_PROMPT`` (prompt tokens, odd, >= 128; 1023)
+* ``V41_PP4_USERS_PER_RANK``  slots a mesh row of a stage: 4 is eight users a stage, 16 is 32 resident
+* ``V41_PP4_STEPS``  decode steps (32); ``V41_PP4_DEC_TRACE`` 1: each stage's step captured after two eager steps
+  and replayed (the in-buffers are refreshed between replays)
+* ``V41_PP4_OUT``  JSON destination
+"""
+
+import json
+import os
+import time
+
+import pytest
+from loguru import logger
+
+import ttnn
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41 import oracle as orc
+from models.demos.deepseek_v3_d_p.tests.v41.galaxy_meshes import galaxy_meshes
+from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import (
+    STAGES,
+    PP4Stage,
+    carve_stages,
+    cut_layers,
+    dram_bytes,
+    release_stages,
+    save_json,
+)
+from models.demos.deepseek_v3_d_p.tests.v41.pp4_decode import StageDecoder
+from models.demos.deepseek_v3_d_p.tests.v41.pp4_pipeline import Boundary, PP4Pipeline
+from models.demos.deepseek_v3_d_p.tests.v41.test_v41_trace import TRACE_REGION
+from models.demos.deepseek_v3_d_p.tests.v41.weight_cache import weight_cache_dir
+from models.demos.deepseek_v3_d_p.tt.v41.weights import resolve_checkpoint
+
+CUT = os.environ.get("V41_PP4_CUT", "literal")
+CHUNK = int(os.environ.get("V41_PP4_CHUNK", 5120))
+PROMPT = int(os.environ.get("V41_PP4_PROMPT", 1023))
+USERS = int(os.environ.get("V41_PP4_USERS_PER_RANK", 4))
+STEPS = int(os.environ.get("V41_PP4_STEPS", 32))
+TRACE = os.environ.get("V41_PP4_DEC_TRACE", "0") == "1"
+OUT = os.environ.get("V41_PP4_OUT")
+KINDS = {"x": "sharded"}  # every other decode crossing is a rank's rows, the same over TP
+
+
+@pytest.mark.timeout(int(os.environ.get("V41_PP4_TIMEOUT", 3 * 3600)))
+@pytest.mark.parametrize("mesh_device, device_params", galaxy_meshes(trace_region_size=TRACE_REGION), indirect=True)
+def test_v41_pp4_decode(mesh_device, device_params):
+    per_stage = [cut_layers(CUT, s) for s in range(STAGES)]
+    ckpt = resolve_checkpoint()
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(orc.HF_SNAPSHOT)
+    text = orc.text_tokens(PROMPT + STEPS + 1)[0]
+    prompt = text[:PROMPT]
+    top = ckpt.read(["embed.weight", "norm.weight", "head.weight"])
+    max_seq = -(-(PROMPT + STEPS + 32) // CHUNK) * CHUNK
+    meshes = carve_stages(mesh_device)
+    root = weight_cache_dir(orc.real_spec(tuple(range(40)), max_seq, checkpoint=ckpt.root), meshes[0].shape)
+    result = {
+        "label": "PP4_DECODE_teacher_forced_serial" + ("_traced" if TRACE else "_eager"),
+        "cut": CUT,
+        "chunk": CHUNK,
+        "prompt": PROMPT,
+        "users_per_rank": USERS,
+        "slots_per_stage": 2 * USERS,
+        "steps": STEPS,
+        "trace": TRACE,
+    }
+
+    def build(mesh, layers, embedding, head):
+        return PP4Stage(
+            mesh, layers, ckpt, top, root, tokenizer, max_seq=max_seq, chunk=CHUNK, embedding=embedding, head=head
+        )
+
+    pipe, decs, bounds = None, [], []
+    try:
+        pipe = PP4Pipeline(meshes, per_stage, build)
+        plogits, _ = pipe.prefill(prompt, 1)
+        states = pipe.last_states
+        result["prefill_next_token"] = int(plogits[-1].argmax())
+        decs = [
+            StageDecoder(
+                st,
+                root,
+                USERS,
+                plan_in=pipe.plan[s - 1] if s else None,
+                plan_out=pipe.plan[s] if s < STAGES - 1 else None,
+                trace=TRACE,
+            )
+            for s, st in enumerate(pipe.stages)
+        ]
+        bounds = [Boundary(meshes[b], meshes[b + 1], 100 + b) for b in range(STAGES - 1)]
+        for b, bnd in enumerate(bounds):
+            for name, t in decs[b].outb.items():
+                bnd.open(name, tuple(t.shape), t.dtype, t.layout, KINDS.get(name, "rows"))
+        slots = list(range(decs[0].num_slots))
+        t0 = time.time()
+        for slot in slots:
+            for dec, state in zip(decs, states, strict=True):
+                dec.join(slot, prompt, state)
+        for m in meshes:
+            ttnn.synchronize_device(m)
+        result["join_s"] = round(time.time() - t0, 2)
+        result["dram_after_join_bytes"] = [dram_bytes(m) for m in meshes]
+        steps, hits = [], 0
+        for t in range(STEPS):
+            tokens = {slot: int(text[PROMPT + t]) for slot in slots}
+            stage_s, hand_s, modes, recv = [], [], [], None
+            for s, dec in enumerate(decs):
+                if s:
+                    for name, buf in dec.inb.items():
+                        ttnn.copy(recv[name], buf)
+                    dec.candidates_in = decs[s - 1].candidates_out
+                ttnn.synchronize_device(meshes[s])
+                t0 = time.perf_counter()
+                out = dec.decode(tokens)
+                ttnn.synchronize_device(meshes[s])
+                stage_s.append(time.perf_counter() - t0)
+                modes.append(dec.last["mode"])
+                if s < STAGES - 1:
+                    t0 = time.perf_counter()
+                    kinds = {n: KINDS.get(n, "rows") for n in dec.outb}
+                    recv = {n: bounds[s].carry(n, dec.outb[n], k) for n, k in kinds.items()}
+                    ttnn.synchronize_device(meshes[s + 1])
+                    hand_s.append(time.perf_counter() - t0)
+            target = int(text[PROMPT + t + 1])
+            argmax = {slot: int(out[slot].argmax()) for slot in slots}
+            hit = sum(a == target for a in argmax.values()) / len(slots)
+            hits += hit
+            rec = {
+                "t": t,
+                "modes": modes,
+                "stage_s": [round(x, 4) for x in stage_s],
+                "handoff_s": [round(x, 4) for x in hand_s],
+                "interval_s": round(sum(stage_s) + sum(hand_s), 4),
+                "top1_share": hit,
+                "same_argmax_all_slots": len(set(argmax.values())) == 1,
+            }
+            steps.append(rec)
+            logger.info(f"pp4 decode step {t}: {rec}")
+        result["steps_record"] = steps
+        result["book_top1"] = round(hits / STEPS, 4)
+        steady = steps[4:] if len(steps) > 4 else steps
+        med = lambda v: sorted(v)[len(v) // 2]
+        result["median_stage_s"] = [med([r["stage_s"][s] for r in steady]) for s in range(STAGES)]
+        result["median_handoff_s"] = [med([r["handoff_s"][b] for r in steady]) for b in range(STAGES - 1)]
+        result["median_interval_s"] = med([r["interval_s"] for r in steady])
+        result["decode_pairs"] = [dict(b.bytes) for b in bounds]
+        logger.info("V41_PP4_DECODE_RESULT " + json.dumps({k: v for k, v in result.items() if k != "steps_record"}))
+        if OUT:
+            save_json(OUT, result)
+        assert result["book_top1"] >= 0.9, result["book_top1"]
+    finally:
+        for b in bounds:
+            b.close()
+        for dec in decs:
+            dec.release()
+        if pipe is not None:
+            pipe.close()
+        if OUT and "steps_record" not in result:
+            save_json(OUT, result)
+        release_stages(mesh_device, meshes)

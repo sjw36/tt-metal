@@ -257,6 +257,7 @@ class PP4Pipeline:
                 state.advance(host.length)
         last = self.stages[-1]
         ttnn.synchronize_device(last.mesh_device)
+        self.last_states = states  # each stage's prefill state, for a decode pool's join
         return last._logits(scored_rows), final
 
     def _carry(self, b: int, x: Any, pre: Any, state: Any, nxt: Any) -> tuple[Any, Any]:
