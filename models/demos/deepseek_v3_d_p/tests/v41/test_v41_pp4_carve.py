@@ -84,6 +84,13 @@ BOUNDARIES = [int(b) for b in os.environ.get("V41_PP4_PROBE_BOUNDARIES", "0,1,2"
 # degenerate case (a local on-device copy, no fabric), "axis1" is a step inside
 # one stage's row, "axis0" is the step a stage boundary needs.
 PATTERNS = [p for p in os.environ.get("V41_PP4_PROBE_PATTERNS", "").split(",") if p]
+# Whether the op allocates its own output ("op") or takes the preallocated one
+# ("pre", the default and what a captured graph needs). Earlier runs found no fabric
+# hop completing with a preallocated output, and point_to_point.cpp carries its
+# own program-cache audit for that branch (issue #28945), so the plain
+# documented path is worth one job before the transport is abandoned.
+ALLOC = os.environ.get("V41_PP4_PROBE_ALLOC", "pre")
+assert ALLOC in ("pre", "op"), ALLOC
 OUT = os.environ.get("V41_PP4_PROBE_OUT", "")
 
 
@@ -198,14 +205,14 @@ def send_one(
     The synchronize is where a never-completing transfer shows: the op is
     asynchronous, so it returns whether or not the device finishes it.
     """
-    logger.info(f"{label}: point_to_point {sender} -> {receiver} issuing...")
+    logger.info(f"{label}: point_to_point {sender} -> {receiver} issuing (output={ALLOC})...")
     t0 = time.perf_counter()
-    ttnn.point_to_point(
+    out = ttnn.point_to_point(
         source,
         ttnn.MeshCoordinate(*sender),
         ttnn.MeshCoordinate(*receiver),
-        output_tensor=landing,
         topology=ttnn.Topology.Linear,
+        **({"output_tensor": landing} if ALLOC == "pre" else {}),
     )
     issued = time.perf_counter() - t0
     logger.info(f"{label}: returned in {issued * 1000:.1f} ms; synchronizing the parent (a hang shows here)...")
