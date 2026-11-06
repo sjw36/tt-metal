@@ -71,6 +71,12 @@ STAGES = 4
 TP = 8
 PAYLOAD_MIB = float(os.environ.get("V41_PP4_PROBE_PAYLOAD_MIB", "10"))
 REPS = int(os.environ.get("V41_PP4_PROBE_REPS", "5"))
+# A new transport is tried one send at a time: the first run of this probe hung
+# for its whole 30-minute bound with no output after the payload line, so there
+# was nothing to say which step hung. Every step now logs before and
+# after, and this caps the sends.
+MAX_SENDS = int(os.environ.get("V41_PP4_PROBE_MAX_SENDS", "0")) or None
+BOUNDARIES = [int(b) for b in os.environ.get("V41_PP4_PROBE_BOUNDARIES", "0,1,2").split(",")]
 OUT = os.environ.get("V41_PP4_PROBE_OUT", "")
 
 
@@ -80,15 +86,21 @@ def shards(t: Any) -> list[torch.Tensor]:
 
 
 def payload_shape(mib: float) -> tuple[int, int, int, int]:
-    """[1, 1, rows, cols] of fp32 about ``mib`` MiB, tile-aligned per shard of a (4,8) mesh.
+    """[1, 1, rows, cols] of fp32 whose ONE BOUNDARY carries about ``mib`` MiB.
+
+    ``mib`` is what a boundary moves -- the eight shards of one row together,
+    which is the quantity to compare with the prototype's ~10 MiB handoff --
+    not what one shard carries. The first run of this probe sized a *shard* at
+    the requested 10 MiB and so moved 79.875 MiB a boundary, eight times the
+    intent.
 
     Sharded (2, 3) over the parent, every one of the 32 shards is a whole
     number of 32x32 tiles, so no shard carries padding that the transfer would
     move but the model would not.
     """
-    tiles = max(1, round(mib * 1024 * 1024 / 4 / (32 * 32)))
-    rows_in_tiles = max(1, round((tiles / 2) ** 0.5))
-    cols_in_tiles = max(1, round(tiles / rows_in_tiles))
+    per_shard_tiles = max(1, round(mib * 1024 * 1024 / TP / 4 / (32 * 32)))
+    rows_in_tiles = max(1, round(per_shard_tiles**0.5))
+    cols_in_tiles = max(1, round(per_shard_tiles / rows_in_tiles))
     return (1, 1, rows_in_tiles * 32 * STAGES, cols_in_tiles * 32 * TP)
 
 
@@ -154,6 +166,10 @@ def carry(parent: Any, source: Any, landing: Any, row: int) -> float:
     ttnn.synchronize_device(parent)
     t0 = time.perf_counter()
     for col in range(TP):
+        if MAX_SENDS is not None and col >= MAX_SENDS:
+            logger.info(f"carry {row}->{row + 1}: stopping after {MAX_SENDS} send(s) by V41_PP4_PROBE_MAX_SENDS")
+            break
+        logger.info(f"carry {row}->{row + 1} col {col}: point_to_point issued...")
         ttnn.point_to_point(
             source,
             ttnn.MeshCoordinate(row, col),
@@ -161,6 +177,8 @@ def carry(parent: Any, source: Any, landing: Any, row: int) -> float:
             output_tensor=landing,
             topology=ttnn.Topology.Linear,
         )
+        logger.info(f"carry {row}->{row + 1} col {col}: returned")
+    logger.info(f"carry {row}->{row + 1}: synchronizing the parent...")
     ttnn.synchronize_device(parent)
     return time.perf_counter() - t0
 
@@ -179,19 +197,24 @@ def test_v41_pp4_carve(mesh_device: Any, device_params: Any, pp4_stage_meshes: l
 
     # Distinct content in every shard, so a transfer that did not happen cannot pass.
     torch.manual_seed(0)
+    logger.info("building the host payload...")
     host = torch.randn(shape, dtype=torch.float32)
+    logger.info("uploading the source tensor to the parent...")
     source = on_parent(host, mesh_device)
+    logger.info("uploading the landing tensor to the parent...")
     landing = on_parent(torch.zeros_like(host), mesh_device)
     ttnn.synchronize_device(mesh_device)
+    logger.info("reading the source's 32 shards back to the host...")
     sent = shards(source)
     assert len(sent) == STAGES * TP
+    logger.info(f"setup done: {len(sent)} shards read; boundaries to carry: {BOUNDARIES}")
 
     records: list[dict[str, Any]] = []
-    for row in range(STAGES - 1):
+    for row in BOUNDARIES:
         for rep in range(REPS):
             elapsed = carry(mesh_device, source, landing, row)
             landed = shards(landing)
-            for col in range(TP):
+            for col in range(TP if MAX_SENDS is None else min(MAX_SENDS, TP)):
                 # Only the receiver shard of the output is written by the op.
                 torch.testing.assert_close(
                     landed[(row + 1) * TP + col], sent[row * TP + col], rtol=0, atol=0, equal_nan=True
@@ -203,8 +226,7 @@ def test_v41_pp4_carve(mesh_device: Any, device_params: Any, pp4_stage_meshes: l
             )
 
     per_boundary = {
-        f"{r}->{r + 1}": sorted(x["fabric_s"] for x in records if x["boundary"] == f"{r}->{r + 1}")
-        for r in range(STAGES - 1)
+        f"{r}->{r + 1}": sorted(x["fabric_s"] for x in records if x["boundary"] == f"{r}->{r + 1}") for r in BOUNDARIES
     }
     result: dict[str, Any] = {
         "label": "PP4_CARVE_AND_FABRIC_BOUNDARY_isolated_untraced_not_a_pipelined_time",
@@ -217,6 +239,8 @@ def test_v41_pp4_carve(mesh_device: Any, device_params: Any, pp4_stage_meshes: l
         "boundary_bytes": TP * per_shard,
         "bytes_per_shard": per_shard,
         "reps": records,
+        "max_sends_per_boundary": MAX_SENDS,
+        "boundaries": BOUNDARIES,
         "boundary_median_s": {k: v[len(v) // 2] for k, v in per_boundary.items()},
         "boundary_min_s": {k: v[0] for k, v in per_boundary.items()},
     }
