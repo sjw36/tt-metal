@@ -69,39 +69,52 @@ class Boundary:
         self.sender, self.receiver, self.index = sender, receiver, index
         self.pairs: dict[str, tuple[Any, Any]] = {}
         self.bytes: dict[str, int] = {}
+        self.local: dict[str, tuple[int, ...]] = {}
+
+    def open(self, name: str, local: Sequence[int], dtype: Any, layout: Any, kind: str) -> None:
+        """Create the pair for one carried quantity, from its per-chip shape. Every pair is opened before any
+        traffic: creating one while carries were in flight hung inside create_pair
+        on the device."""
+        assert name not in self.pairs, name
+        self._create(name, local, dtype, layout, kind)
 
     def _pair(self, name: str, t: Any, kind: str) -> tuple[Any, Any]:
-        if name not in self.pairs:
-            sp, tp = tuple(self.sender.shape)
-            spec = ttnn.TensorSpec(
-                shape=ttnn.Shape(_global_shape(t.shape, kind, sp, tp)),
-                dtype=t.dtype,
-                layout=t.layout,
-                buffer_type=ttnn.BufferType.DRAM,
-            )
-            t0 = time.perf_counter()
-            self.pairs[name] = ttnn.D2DStreamService.create_pair(
-                sender_mesh=self.sender,
-                receiver_mesh=self.receiver,
-                global_spec=spec,
-                mapper=ttnn.create_mesh_mapper(self.sender, ttnn.MeshMapperConfig(placements=_placements(kind))),
-                fifo_size_bytes=_FIFO,
-                sender_worker_cores=_WORKERS,
-                receiver_worker_cores=_WORKERS,
-                socket_buffer_type=ttnn.BufferType.L1,
-                metadata_size_bytes=0,
-                share_fabric_links=False,
-            )
-            elem = {ttnn.float32: 4, ttnn.uint32: 4, ttnn.bfloat16: 2}.get(t.dtype, 0)
-            local = 1
-            for d in t.shape:
-                local *= int(d)
-            self.bytes[name] = local * elem  # a chip's logical bytes (tile padding not counted)
-            logger.info(
-                f"boundary {self.index}->{self.index + 1}: pair {name!r} {kind} local {tuple(t.shape)} {t.dtype} "
-                f"{t.layout} created in {time.perf_counter() - t0:.2f} s ({len(self.pairs)} pairs)"
-            )
-        return self.pairs[name]
+        assert name in self.pairs, f"boundary {self.index}->{self.index + 1}: no pair {name!r} opened"
+        sender, receiver = self.pairs[name]
+        assert tuple(t.shape) == self.local[name], (name, tuple(t.shape), self.local[name])
+        return sender, receiver
+
+    def _create(self, name: str, local: Sequence[int], dtype: Any, layout: Any, kind: str) -> None:
+        sp, tp = tuple(self.sender.shape)
+        spec = ttnn.TensorSpec(
+            shape=ttnn.Shape(_global_shape(local, kind, sp, tp)),
+            dtype=dtype,
+            layout=layout,
+            buffer_type=ttnn.BufferType.DRAM,
+        )
+        t0 = time.perf_counter()
+        self.pairs[name] = ttnn.D2DStreamService.create_pair(
+            sender_mesh=self.sender,
+            receiver_mesh=self.receiver,
+            global_spec=spec,
+            mapper=ttnn.create_mesh_mapper(self.sender, ttnn.MeshMapperConfig(placements=_placements(kind))),
+            fifo_size_bytes=_FIFO,
+            sender_worker_cores=_WORKERS,
+            receiver_worker_cores=_WORKERS,
+            socket_buffer_type=ttnn.BufferType.L1,
+            metadata_size_bytes=0,
+            share_fabric_links=False,
+        )
+        elem = {ttnn.float32: 4, ttnn.uint32: 4, ttnn.bfloat16: 2}.get(dtype, 0)
+        n = 1
+        for d in local:
+            n *= int(d)
+        self.bytes[name] = n * elem  # a chip's logical bytes (tile padding not counted)
+        self.local[name] = tuple(int(d) for d in local)
+        logger.info(
+            f"boundary {self.index}->{self.index + 1}: pair {name!r} {kind} local {tuple(local)} {dtype} "
+            f"{layout} created in {time.perf_counter() - t0:.2f} s ({len(self.pairs)} pairs)"
+        )
 
     def carry(self, name: str, t: Any, kind: str) -> Any:
         """Push ``t`` from the sender stage and return the receiver's tensor (the pair's backing tensor: copy or
@@ -154,8 +167,34 @@ class PP4Pipeline:
             build(meshes[s], self.layers_per_stage[s], embedding=s == 0, head=s == n - 1) for s in range(n)
         ]
         self.boundaries = [Boundary(meshes[b], meshes[b + 1], b) for b in range(n - 1)]
+        self._open_pairs()
         self.stage_s: list[list[float]] = [[] for _ in range(n)]  # per stage, per chunk: issue + device, synced
         self.boundary_s: list[list[float]] = [[] for _ in range(n - 1)]
+
+    def _open_pairs(self) -> None:
+        """Every boundary's pairs, from the stage geometry and a consuming stage's own state tensors, before any
+        traffic. The top-k is carried at INDEX_TOPK wide, which it is once its source has that many visible rows
+        (512 rows: 1,024 tokens of a ratio-2 source, 512 of a ratio-1): a shorter selection is rejected at carry
+        time rather than sent through a pair of another width."""
+        for b, bd in enumerate(self.boundaries):
+            st = self.stages[b + 1]
+            sp, tp = tuple(st.mesh_device.shape)
+            rows = st.chunk // sp
+            probe = st.new_state()
+            plan = self.plan[b]
+            for source in plan["kv"]:
+                t = probe.kv[source]
+                bd.open(f"kv{source}", tuple(t.shape), t.dtype, t.layout, "replicated")
+            for source in plan["index_k"]:
+                t = probe.index_k[source]
+                bd.open(f"index_k{source}", tuple(t.shape), t.dtype, t.layout, "replicated")
+            if plan["topk"] is not None:
+                bd.open(
+                    "topk", (1, 1, st.chunk // (sp * tp), C.INDEX_TOPK), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, "sharded"
+                )
+            bd.open("x", (1, 1, rows, C.HC_MULT * C.EMB_SIZE // tp), ttnn.float32, ttnn.TILE_LAYOUT, "sharded")
+            bd.open("pre", (1, 1, rows, C.HC_MULT), ttnn.float32, ttnn.TILE_LAYOUT, "rows")
+            del probe
 
     def close(self) -> None:
         for b in self.boundaries:
@@ -213,6 +252,11 @@ class PP4Pipeline:
             ttnn.copy(bd.carry(f"index_k{source}", state.index_k[source], "replicated"), nxt.index_k[source])
         if plan["topk"] is not None:
             topk = state.selection["topk"]
+            if int(topk.shape[-1]) != C.INDEX_TOPK:
+                raise NotImplementedError(
+                    f"boundary {b}->{b + 1}: a top-k {int(topk.shape[-1])} wide (fewer visible rows than INDEX_TOPK); "
+                    "the pair carries INDEX_TOPK"
+                )
             nxt.selection["topk"] = ttnn.clone(bd.carry("topk", topk, "sharded"))
         if plan["candidates_possible"] and state.selection.get("candidates") is not None:
             raise NotImplementedError(
