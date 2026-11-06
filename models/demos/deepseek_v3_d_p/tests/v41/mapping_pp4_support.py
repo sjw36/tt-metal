@@ -213,7 +213,7 @@ def carve_stages(
     return stages
 
 
-def release_stages(parent: Any, stages: Sequence[Any]) -> None:
+def release_stages(parent: Any, stages: Sequence[Any], parent_work: bool = False) -> None:
     """Release the children, synchronizing the parent and not each child.
 
     Parent and children share command queues, so the parent's synchronize
@@ -223,7 +223,15 @@ def release_stages(parent: Any, stages: Sequence[Any]) -> None:
     (observed directly). A stage
     harness run that touches only its own child mesh never met it.
     """
-    ttnn.synchronize_device(parent)
+    # Synchronize where the work was issued: work on the parent and on its children cannot be interleaved on the
+    # same chips, so after child-only work (every pipeline, gate
+    # and decode run) a parent synchronize is the interleaving that hangs (after the decode step), and
+    # after parent work a child's is. ``parent_work``: the run issued work on the parent.
+    if parent_work:
+        ttnn.synchronize_device(parent)
+    else:
+        for stage in stages:
+            ttnn.synchronize_device(stage)
     for stage in stages:
         stage.clear_loaded_sub_device_manager()
     if hasattr(parent, "quiesce_devices"):
