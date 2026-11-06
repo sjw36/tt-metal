@@ -193,7 +193,9 @@ class V41DecodePool:
         self.kv_format = kv_format
         self.kv_geometry = MlaKvCacheGeometry(latent_dim=config.HEAD_DIM, rope_dim=0)  # as V41PrefillState
         idim = config.INDEX_HEAD_DIM
-        sources = [l for l in config.KV_SOURCE_LAYERS if l in self.layers]
+        # every KV source the layers read: for a full or source-complete schedule exactly the sources in it; for a
+        # pipeline stage also the sources of an earlier stage its consumers read (their rows carried in per step)
+        sources = sorted({config.kv_source(l) for l in self.layers if config.compress_ratio(l)})
         self.slots: dict[int, SlotLayout] = {}  # source (or -1 for ratio 0) -> layout
         for src in sources:
             ratio = config.compress_ratio(src)
@@ -228,7 +230,7 @@ class V41DecodePool:
         self.carry = {
             src: tuple(self._replicated(torch.zeros(1, 1, ROWS, config.HEAD_DIM), ttnn.float32) for _ in range(2))
             for src in sources
-            if config.compress_ratio(src) > 1
+            if config.compress_ratio(src) > 1 and src in self.layers  # a source's own carry: only where it runs
         }
         self._window = {l: self._window_rows(l) for l in self.layers}
         self._offsets = {src: self._user_offsets(src) for src in sources}
