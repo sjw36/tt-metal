@@ -152,6 +152,11 @@ def test_v41_pp4_decode(mesh_device, device_params):
         if OUT:
             save_json(OUT, result)
         assert result["book_top1"] >= 0.9, result["book_top1"]
+    except BaseException:
+        # said now: pytest prints the traceback only after the teardown, and a teardown behind a failed device op
+        # can wait forever
+        logger.exception("test_v41_pp4_decode failed")
+        raise
     finally:
         for dec in decs:
             dec.release()
