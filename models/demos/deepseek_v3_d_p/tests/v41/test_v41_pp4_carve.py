@@ -127,6 +127,11 @@ assert ALLOC in ("pre", "op"), ALLOC
 # mapping's boundary cost.
 TRANSPORT = os.environ.get("V41_PP4_PROBE_TRANSPORT", "p2p")
 assert TRANSPORT in ("p2p", "collective"), TRANSPORT
+# Whether to read the 32 shards back and verify them. On by default: a transport
+# that moves the wrong bytes quickly is worse than none. Off makes a pure timing
+# run, which is the only thing that should ever be timed at scale, since the
+# readback is host work an order of magnitude above the transfer.
+CHECK = os.environ.get("V41_PP4_PROBE_CHECK", "1") not in ("0", "", "no")
 OUT = os.environ.get("V41_PP4_PROBE_OUT", "")
 
 
@@ -295,7 +300,7 @@ def carry_collective(parent: Any, source: Any, boundary: int) -> tuple[Any, floa
     return gathered, elapsed
 
 
-def check_collective(gathered: Any, sent: list[torch.Tensor], boundary: int) -> None:
+def check_collective(gathered: Any, sent: list[torch.Tensor], boundary: int) -> dict[str, Any]:
     """Every chip of the consuming stage holds the producing stage's state, bit for bit.
 
     After an all-gather on the boundary's axis, the chip at parent (r, c) holds
@@ -303,14 +308,42 @@ def check_collective(gathered: Any, sent: list[torch.Tensor], boundary: int) -> 
     that axis -- which includes the shard the chip at the same position in the
     producing stage sent. Checked on the consuming stage's chips, against the
     host payload, with no tolerance.
+
+    Every comparison is logged **before** it is asserted, with both shapes and
+    the worst difference. pytest keeps a failed assertion's traceback for its
+    end-of-session summary, and a fixture teardown that then hangs means the
+    summary is never printed: the first run of this check failed and said
+    nothing at all about why. A probe for a transport that may not
+    work has to report in the log, as it goes.
     """
     axis = BOUNDARY_AXES[boundary]
     dim = 2 if axis == 0 else 3
     landed = shards(gathered)
     rows, cols = PARENT_SHAPE
+    logger.info(
+        f"check {boundary}->{boundary + 1}: gathered global {tuple(gathered.shape)}, "
+        f"{len(landed)} device tensors, first local {tuple(landed[0].shape)}, axis {axis} dim {dim}"
+    )
+    worst = 0.0
     for r, c in stage_coords(boundary + 1):
         line = [sent[rr * cols + c] for rr in range(rows)] if axis == 0 else [sent[r * cols + cc] for cc in range(cols)]
-        torch.testing.assert_close(landed[r * cols + c], torch.cat(line, dim=dim), rtol=0, atol=0, equal_nan=True)
+        want = torch.cat(line, dim=dim)
+        got = landed[r * cols + c]
+        if tuple(got.shape) != tuple(want.shape):
+            logger.error(
+                f"check {boundary}->{boundary + 1} chip ({r},{c}): got {tuple(got.shape)} want {tuple(want.shape)}"
+            )
+            raise AssertionError(
+                f"boundary {boundary}->{boundary + 1} chip ({r},{c}): the gathered local shape "
+                f"{tuple(got.shape)} is not the {tuple(want.shape)} an all-gather of the axis would give"
+            )
+        diff = float((got - want).abs().max())
+        worst = max(worst, diff)
+        logger.info(f"check {boundary}->{boundary + 1} chip ({r},{c}): shapes agree, max abs diff {diff}")
+        if diff != 0.0:
+            raise AssertionError(f"boundary {boundary}->{boundary + 1} chip ({r},{c}): max abs diff {diff}, not exact")
+    logger.info(f"check {boundary}->{boundary + 1}: all {CHIPS_PER_STAGE} consumer chips exact")
+    return {"consumer_chips_checked": CHIPS_PER_STAGE, "worst_abs_diff": worst}
 
 
 def send_one(
@@ -419,8 +452,14 @@ def test_v41_pp4_carve(mesh_device: Any, device_params: Any, pp4_stage_meshes: l
         for rep in range(REPS):
             if TRANSPORT == "collective":
                 gathered, elapsed = carry_collective(mesh_device, source, b)
-                check_collective(gathered, sent, b)
-                ttnn.deallocate(gathered)
+                try:
+                    if CHECK:
+                        check_collective(gathered, sent, b)
+                finally:
+                    # A live parent-mesh tensor left behind by a failed check is
+                    # the difference between a reported failure and a fixture
+                    # teardown that hangs on a stage synchronize.
+                    ttnn.deallocate(gathered)
             else:
                 elapsed = carry(mesh_device, source, landing, b)
                 landed = shards(landing)
