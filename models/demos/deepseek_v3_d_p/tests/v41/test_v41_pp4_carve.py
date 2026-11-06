@@ -16,12 +16,15 @@ path's kernels. It answers the two questions the phase cannot proceed without.
 2. What does one boundary crossing cost? Two arms, selected by
    V41_PP4_PROBE_TRANSPORT. "p2p" is the design: eight ttnn.point_to_point
    sends, one a chip of the stage, each to the chip at the same stage-local
-   position in the next stage. It does not work -- no hop that leaves a chip
-   completes on this mesh -- and it is kept as the arm the
-   stopgap is measured against. "collective" is the declared stopgap
-   here: one all_gather along the boundary's parent
-   axis, which works where the send does not and moves axis-length times the
-   bytes. The payload is the shape and dtype the prototype's handoff carries
+   position in the next stage. It completed no hop that left a chip
+   until the op was fixed -- it wrote a 1D
+   hop-count route into the 2D fabric's mesh header -- and it now carries a
+   boundary bit-exact in 2 to 5 ms at 1.0x the bytes. "collective" is the
+   alternative: one all_gather along the
+   boundary's parent axis, which worked while the send did not, moves
+   axis-length times the bytes, and is currently faster in wall time because it
+   is one op against eight issues. Both arms stay: the comparison is live until
+   a traced ladder settles it. The payload is the shape and dtype the prototype's handoff carries
    (fp32, TILE), sized by V41_PP4_PROBE_PAYLOAD_MIB (default 10 MiB, the
    prototype's ~10 MiB decode handoff). All three boundaries are measured,
    because nothing says they cost the same -- and under the (2,4) stage they
@@ -116,15 +119,16 @@ PATTERNS = [p for p in os.environ.get("V41_PP4_PROBE_PATTERNS", "").split(",") i
 ALLOC = os.environ.get("V41_PP4_PROBE_ALLOC", "pre")
 assert ALLOC in ("pre", "op"), ALLOC
 # Which transport carries a boundary. "p2p" is the design
-# and "collective" is the declared stopgap,
-# taken because point_to_point
-# completes no hop that leaves a chip while the CCL path demonstrably works on
-# this mesh, fabric and topology. The stopgap moves a stage's state to every
-# chip on the boundary's axis rather than to the next stage, so it moves
-# `axis length` times the bytes an ideal send would: 4x on an axis-0 boundary,
-# 8x on an axis-1 one. It is wrong as a design and it is labelled as a stopgap
-# in the result, so that no figure taken over it is ever reported as the
-# mapping's boundary cost.
+# and works again since
+# the point_to_point fix; "collective" is the
+# alternative, which was the
+# stopgap while the send completed no hop that leaves a chip. The collective
+# moves a stage's state to every chip on the boundary's axis rather than to the
+# next stage, so it moves `axis length` times the bytes an ideal send would: 4x
+# on an axis-0 boundary, 8x on an axis-1 one. It is wrong as a design and its
+# result is labelled, so no figure taken over it is reported as the mapping's
+# boundary cost -- but it is one op against the send's eight, so it is the
+# wall-time arm to beat.
 TRANSPORT = os.environ.get("V41_PP4_PROBE_TRANSPORT", "p2p")
 assert TRANSPORT in ("p2p", "collective"), TRANSPORT
 # Whether to read the 32 shards back and verify them. On by default: a transport
@@ -245,11 +249,10 @@ def carry(parent: Any, source: Any, landing: Any, boundary: int) -> float:
     captured graph will read or write has to exist before the first capture,
     and a boundary buffer is exactly that.
 
-    This is the design and it does not work:
-    no point_to_point hop that leaves a chip completes on this mesh
-    at all. It is kept, not deleted, because
-    it is the arm the stopgap is measured against and the one an upstream fix
-    would restore.
+    This is the design. No point_to_point hop
+    that leaves a chip completed on this mesh
+    until the op's 2D route was fixed. It is the
+    served boundary again.
     """
     senders, receivers = stage_coords(boundary), stage_coords(boundary + 1)
     label = f"carry {boundary}->{boundary + 1}"
@@ -276,12 +279,14 @@ def carry(parent: Any, source: Any, landing: Any, boundary: int) -> float:
 def carry_collective(parent: Any, source: Any, boundary: int) -> tuple[Any, float]:
     """One boundary crossing as a collective: an all-gather along the boundary's axis.
 
-    THE STOPGAP, NOT THE DESIGN.
+    THE ALTERNATIVE, NOT THE DESIGN (formerly the stopgap;
+    the design works again since the point_to_point fix).
     Every consecutive pair of stages differs on exactly one parent axis, so one
     all-gather along that axis puts a producing stage's state on every chip of
-    the axis, the consuming stage's among them. It is the only transport with
-    evidence behind it today: the CCL all-to-all gates pass 15 of 15 on this
-    mesh, fabric and topology while point_to_point completes no hop at all.
+    the axis, the consuming stage's among them. It was the only transport with
+    evidence behind it while point_to_point completed no hop at all; it is now
+    the cheaper of the two in wall time and by far the more expensive in
+    bytes.
 
     What it costs, and why no figure from it is the mapping's boundary cost: an
     all-gather along an axis of length L leaves L shards on every chip of that
