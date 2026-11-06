@@ -1,0 +1,247 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""PP=4 prefill across four (2,4) child meshes, the boundary and the cut's crossings carried child to child.
+
+The pipeline the numerics ladder judges. Each stage is a
+mapping_pp4_support.PP4Stage on its own child mesh (stage 0 with the embedding, the last with the head); a
+boundary carries the stage's output stream and pre-mix, and the crossings its cut has, over
+ttnn.D2DStreamService, which issues nothing on the parent mesh
+(parent and child work cannot be interleaved).
+
+What crosses a boundary b -> b+1 is read from the implementation, not from a table:
+
+* ``x`` [1, 1, S/sp, hc*hidden/tp] fp32 and ``pre`` [1, 1, S/sp, hc] fp32: always;
+* the KV tensor of every KV source the next stage's layers read but do not hold
+  (mapping_pp4_support.external_sources), whole, after the chunk wrote its rows, into the consuming stage's
+  replica (PP4StageState) -- and that source's index-K cache when an index source of the next stage scores it;
+* the top-k an index source of this stage published, when the next stage's leading consumers reuse it
+  (external_topk_source).
+* The candidate source's CandidateBlocks are None at every length this ladder runs (fewer visible blocks than
+  CANDIDATE_TOPK_BLOCKS): if one is ever published and needed across a boundary, this raises rather than drops it.
+
+Each carried quantity is its own D2D pair (a pair is one fixed spec), created at the first chunk. Untraced: the
+host issues every stage in turn and the device overlaps what the queues allow. Correctness is judged against the
+same layer schedule run unsplit on one stage's mesh (``prefill_reference``), bit for bit, and at full depth by
+next-token accuracy on the real text.
+"""
+
+import time
+from typing import Any, Sequence
+
+import torch
+from loguru import logger
+
+import ttnn
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41_flash_config import DeepSeekV41FlashConfig as C
+from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import (
+    PP4Stage,
+    external_sources,
+    external_topk_source,
+    stage_chunks,
+)
+from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand
+
+_WORKERS = ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 1))
+_FIFO = 16384
+
+
+def _placements(kind: str) -> list[Any]:
+    return {
+        "sharded": [ttnn.PlacementShard(2), ttnn.PlacementShard(3)],  # rows over SP, columns over TP
+        "rows": [ttnn.PlacementShard(2), ttnn.PlacementReplicate()],  # rows over SP, replicated over TP
+        "replicated": [ttnn.PlacementReplicate(), ttnn.PlacementReplicate()],
+    }[kind]
+
+
+def _global_shape(local: Sequence[int], kind: str, sp: int, tp: int) -> list[int]:
+    a, b, r, c = (int(d) for d in local)
+    if kind == "sharded":
+        return [a, b, r * sp, c * tp]
+    if kind == "rows":
+        return [a, b, r * sp, c]
+    return [a, b, r, c]
+
+
+class Boundary:
+    """The D2D pairs of one boundary, one a carried quantity, created on first use with that tensor's spec."""
+
+    def __init__(self, sender: Any, receiver: Any, index: int):
+        self.sender, self.receiver, self.index = sender, receiver, index
+        self.pairs: dict[str, tuple[Any, Any]] = {}
+        self.bytes: dict[str, int] = {}
+
+    def _pair(self, name: str, t: Any, kind: str) -> tuple[Any, Any]:
+        if name not in self.pairs:
+            sp, tp = tuple(self.sender.shape)
+            spec = ttnn.TensorSpec(
+                shape=ttnn.Shape(_global_shape(t.shape, kind, sp, tp)),
+                dtype=t.dtype,
+                layout=t.layout,
+                buffer_type=ttnn.BufferType.DRAM,
+            )
+            t0 = time.perf_counter()
+            self.pairs[name] = ttnn.D2DStreamService.create_pair(
+                sender_mesh=self.sender,
+                receiver_mesh=self.receiver,
+                global_spec=spec,
+                mapper=ttnn.create_mesh_mapper(self.sender, ttnn.MeshMapperConfig(placements=_placements(kind))),
+                fifo_size_bytes=_FIFO,
+                sender_worker_cores=_WORKERS,
+                receiver_worker_cores=_WORKERS,
+                socket_buffer_type=ttnn.BufferType.L1,
+                metadata_size_bytes=0,
+                share_fabric_links=False,
+            )
+            elem = {ttnn.float32: 4, ttnn.uint32: 4, ttnn.bfloat16: 2}.get(t.dtype, 0)
+            local = 1
+            for d in t.shape:
+                local *= int(d)
+            self.bytes[name] = local * elem  # a chip's logical bytes (tile padding not counted)
+            logger.info(
+                f"boundary {self.index}->{self.index + 1}: pair {name!r} {kind} local {tuple(t.shape)} {t.dtype} "
+                f"{t.layout} created in {time.perf_counter() - t0:.2f} s ({len(self.pairs)} pairs)"
+            )
+        return self.pairs[name]
+
+    def carry(self, name: str, t: Any, kind: str) -> Any:
+        """Push ``t`` from the sender stage and return the receiver's tensor (the pair's backing tensor: copy or
+        consume it before this pair carries again)."""
+        sender, receiver = self._pair(name, t, kind)
+        ttnn.experimental.deepseek_prefill.outbound_socket_service_sync(sender, t)
+        return ttnn.experimental.deepseek_prefill.inbound_socket_service_sync(receiver)[0]
+
+    def close(self) -> None:
+        for name in list(self.pairs):
+            sender, receiver = self.pairs.pop(name)
+            del receiver
+            del sender
+
+
+def stage_plan(layers_per_stage: Sequence[Sequence[int]]) -> list[dict[str, Any]]:
+    """Per boundary b -> b+1, what crosses: the KV sources (and which need their index-K) and the top-k source.
+
+    Every crossing must be produced in the stage right before its consumer, as it is under both declared cuts; a
+    schedule that would need a crossing to skip a stage is rejected here rather than silently starved.
+    """
+    plan = []
+    for b in range(len(layers_per_stage) - 1):
+        nxt = list(layers_per_stage[b + 1])
+        here = set(layers_per_stage[b])
+        kv = external_sources(nxt)
+        assert all(s in here for s in kv), f"stage {b + 1} reads KV sources {kv} not all made in stage {b}"
+        idx = [s for s in kv if any(l in C.INDEX_SOURCE_LAYERS and C.kv_source(l) == s for l in nxt)]
+        topk = external_topk_source(nxt)
+        assert topk is None or topk in here, f"stage {b + 1} reuses index source {topk}'s top-k, not in stage {b}"
+        # the top-k a stage leaves in state.selection is its LAST index source's; it must be the one consumed
+        if topk is not None:
+            last = [l for l in layers_per_stage[b] if l in C.INDEX_SOURCE_LAYERS][-1]
+            assert last == topk, f"stage {b} ends on index source {last}, stage {b + 1} needs {topk}'s top-k"
+        needs_candidates = any(l in C.INDEX_SOURCE_LAYERS and l > C.CANDIDATE_SOURCE_LAYER for l in nxt)
+        plan.append({"kv": kv, "index_k": idx, "topk": topk, "candidates_possible": needs_candidates})
+    return plan
+
+
+class PP4Pipeline:
+    """Stages built on their child meshes; ``prefill`` runs a prompt through all of them, chunk by chunk."""
+
+    def __init__(self, meshes: Sequence[Any], layers_per_stage: Sequence[Sequence[int]], build: Any):
+        """``build(mesh, layers, embedding, head) -> PP4Stage``; ``meshes[s]`` holds stage s."""
+        assert len(meshes) == len(layers_per_stage) >= 1
+        self.layers_per_stage = [list(l) for l in layers_per_stage]
+        self.plan = stage_plan(self.layers_per_stage)
+        n = len(self.layers_per_stage)
+        self.stages: list[PP4Stage] = [
+            build(meshes[s], self.layers_per_stage[s], embedding=s == 0, head=s == n - 1) for s in range(n)
+        ]
+        self.boundaries = [Boundary(meshes[b], meshes[b + 1], b) for b in range(n - 1)]
+        self.stage_s: list[list[float]] = [[] for _ in range(n)]  # per stage, per chunk: issue + device, synced
+        self.boundary_s: list[list[float]] = [[] for _ in range(n - 1)]
+
+    def close(self) -> None:
+        for b in self.boundaries:
+            b.close()
+
+    def prefill(self, tokens: torch.Tensor, scored: int = 1, timed: bool = False) -> tuple[torch.Tensor, dict]:
+        """tokens [S] -> (fp32 logits [scored, vocab] of the last ``scored`` positions, the final x / pre on host).
+
+        ``timed``: synchronize each stage after its layers and each boundary after its carry, so the per-stage
+        and per-boundary seconds are isolated -- a serial pipeline, the right instrument for cadence, not for
+        overlap."""
+        n = len(self.stages)
+        gens = [stage_chunks(st, tokens, scored) for st in self.stages]
+        states = [st.new_state() for st in self.stages]
+        first_scored = int(tokens.numel()) - scored
+        scored_rows: list = []
+        final: dict = {}
+        for inputs in zip(*gens, strict=True):
+            x = pre = None
+            for s, (st, (host, ids, engram, _)) in enumerate(zip(self.stages, inputs, strict=True)):
+                state = states[s]
+                if s == 0:
+                    x = mhc_expand(ttnn.typecast(st.embedding(ids), ttnn.float32), C.HC_MULT)
+                    pre = st.pre_mix
+                t0 = time.perf_counter()
+                for layer, block in zip(st.layers, st.blocks, strict=True):
+                    if layer in st.engram:
+                        x = st.engram[layer](x, engram[layer])
+                    x, pre = block(x, pre, state, host.length)
+                if timed:
+                    ttnn.synchronize_device(st.mesh_device)
+                    self.stage_s[s].append(time.perf_counter() - t0)
+                if s < n - 1:
+                    t0 = time.perf_counter()
+                    x, pre = self._carry(s, x, pre, state, states[s + 1])
+                    if timed:
+                        ttnn.synchronize_device(self.stages[s + 1].mesh_device)
+                        self.boundary_s[s].append(time.perf_counter() - t0)
+                else:
+                    scored_rows += self._head(st, x, pre, host.start, host.length, first_scored)
+                    if host.start + host.length >= int(tokens.numel()):
+                        final = {"x": x, "pre": pre}
+            for state, (host, *_rest) in zip(states, inputs, strict=True):
+                state.advance(host.length)
+        last = self.stages[-1]
+        ttnn.synchronize_device(last.mesh_device)
+        return last._logits(scored_rows), final
+
+    def _carry(self, b: int, x: Any, pre: Any, state: Any, nxt: Any) -> tuple[Any, Any]:
+        """Boundary b -> b+1: the stream, the pre-mix and the crossings, into the next stage."""
+        bd, plan = self.boundaries[b], self.plan[b]
+        for source in plan["kv"]:
+            ttnn.copy(bd.carry(f"kv{source}", state.kv[source], "replicated"), nxt.kv[source])
+        for source in plan["index_k"]:
+            ttnn.copy(bd.carry(f"index_k{source}", state.index_k[source], "replicated"), nxt.index_k[source])
+        if plan["topk"] is not None:
+            topk = state.selection["topk"]
+            nxt.selection["topk"] = ttnn.clone(bd.carry("topk", topk, "sharded"))
+        if plan["candidates_possible"] and state.selection.get("candidates") is not None:
+            raise NotImplementedError(
+                f"boundary {b}->{b + 1}: the candidate source published CandidateBlocks and the next stage's index "
+                "sources need them; this pipeline does not carry them yet"
+            )
+        x_next = ttnn.clone(bd.carry("x", x, "sharded"))
+        pre_next = ttnn.clone(bd.carry("pre", pre, "rows"))
+        return x_next, pre_next
+
+    @staticmethod
+    def _head(st: PP4Stage, x: Any, pre: Any, start: int, length: int, first_scored: int) -> list:
+        """TtV41Transformer._chunk_forward's scoring, on the last stage."""
+        if start + length <= first_scored:
+            return []
+        final = ttnn.typecast(st.blocks[-1].residual.final_collapse(x, pre), ttnn.bfloat16)
+        rows = list(range(max(first_scored - start, 0), length))
+        out = []
+        while rows:
+            logits, (sp_row, offset) = st.head(final, rows[0])
+            first = rows[0] - offset
+            tile = [r for r in rows if r < first + ttnn.TILE_SIZE]
+            logits = st.head.scored_rows(logits, tile[0] - first, len(tile))
+            out.append((logits, sp_row, tile[0], tile))
+            rows = rows[len(tile) :]
+        return out
+
+
+def stream_to_host(t: Any, mesh: Any) -> torch.Tensor:
+    """A stage's [1, 1, S/sp, W/tp] stream (or [1, 1, S/sp, hc] pre-mix: ``replicated_tp``) gathered to the host."""
+    sp, tp = tuple(mesh.shape)
+    return ttnn.to_torch(t, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(sp, tp), dims=(2, 3)))
