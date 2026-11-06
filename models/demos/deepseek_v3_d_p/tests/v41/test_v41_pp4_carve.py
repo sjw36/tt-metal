@@ -208,20 +208,25 @@ def pp4_stage_meshes(mesh_device: Any) -> Iterator[list[Any]]:
     try:
         yield stages
     finally:
-        # KNOWN: this teardown hangs after a collective has run on the PARENT
-        # mesh while these children are live, whether the test passed or failed
-        # (jobs 127, 128, 129 all
-        # ended at their wrapper bound with exit 124, 129 after a clean PASSED
-        # and a written result). The measurements and the result JSON are
-        # complete before this runs, so a 124 from a collective job is not a
-        # verdict on the measurement -- read the log and the JSON. Bound every
-        # such job with `timeout`, and do not read the exit code as the result.
+        # Synchronize the PARENT, not each child. Parent and children share
+        # command queues, so the parent's synchronize covers the children's
+        # work -- and a child's own synchronize hangs once any work has been
+        # issued on the parent, which every run of this probe does
+        # (three runs and
+        # a no-transport control all ended at their wrapper bound in
+        # `ttnn.synchronize_device(stage)`, two of them after a clean PASSED and
+        # a written result). Measurements are complete and logged before this
+        # runs, so if this ever hangs again, a job's exit code is not a verdict
+        # on its measurement: read the log and the JSON.
+        logger.info("teardown: synchronizing the parent...")
+        ttnn.synchronize_device(mesh_device)
+        logger.info("teardown: releasing the stages...")
         for stage in stages:
             stage.clear_loaded_sub_device_manager()
-            ttnn.synchronize_device(stage)
-        # Parent and children share CQs: quiesce before the fixture closes the parent.
         if hasattr(mesh_device, "quiesce_devices"):
+            logger.info("teardown: quiescing...")
             mesh_device.quiesce_devices()
+        logger.info("teardown: done")
 
 
 def stage_coords(stage: int) -> list[tuple[int, int]]:

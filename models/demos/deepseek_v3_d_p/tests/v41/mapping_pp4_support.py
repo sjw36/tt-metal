@@ -157,10 +157,19 @@ def carve_stages(
 
 
 def release_stages(parent: Any, stages: Sequence[Any]) -> None:
+    """Release the children, synchronizing the parent and not each child.
+
+    Parent and children share command queues, so the parent's synchronize
+    covers the children's work. A child's own synchronize is what the PP2
+    prototype did and it hangs here once any work has been issued on the
+    parent, which a pipeline measurement does by construction
+    (observed directly). A stage
+    harness run that touches only its own child mesh never met it.
+    """
+    ttnn.synchronize_device(parent)
     for stage in stages:
         stage.clear_loaded_sub_device_manager()
-        ttnn.synchronize_device(stage)
-    if hasattr(parent, "quiesce_devices"):  # parent and children share CQs
+    if hasattr(parent, "quiesce_devices"):
         parent.quiesce_devices()
 
 
