@@ -104,6 +104,14 @@ tt::tt_metal::ProgramDescriptor send_program_factory(
 
     std::vector<uint32_t> writer_ct_args = {sender_cb_id, packet_header_cb_id, packet_cb_id, l1_alignment};
     tt::tt_metal::TensorAccessorArgs(output_tensors.at(0).buffer()).append_to(writer_ct_args);
+    // The receiver's route, after the accessor's variable-length args: the
+    // kernel reads it at TensorAccessorArgs::next_compile_time_args_offset().
+    // It is uniform across cores, so it is compile-time rather than another
+    // runtime arg -- the runtime args below overlap the fabric connection block
+    // at index 9 and must not move.
+    for (const auto arg : detail::unicast_route_args(mesh_device, receive_coord, num_hops)) {
+        writer_ct_args.push_back(arg);
+    }
 
     tt::tt_metal::KernelDescriptor writer_kernel_desc;
     writer_kernel_desc.kernel_source =

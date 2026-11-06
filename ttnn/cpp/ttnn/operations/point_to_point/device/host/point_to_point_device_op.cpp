@@ -96,6 +96,23 @@ Fabric1DRoute fabric_1d_routing(
     const auto next_fabric_id = get_neighbor_id(line_is_forward, MeshCoordinate::BoundaryMode::NONE);
     return {line_hops, !line_is_forward, next_fabric_id};
 }
+
+std::array<uint32_t, 2> unicast_route_args(
+    const MeshDevice* mesh_device, const MeshCoordinate& dst_coord, const uint32_t num_hops) {
+    const auto fabric_config = tt::tt_fabric::GetFabricConfig();
+    if (tt::tt_fabric::is_2d_fabric_config(fabric_config)) {
+        // A 2D header routes by the destination's node id, and the routers read
+        // it out of the header's mesh route fields; a hop count means nothing to
+        // them.
+        const auto dst_fabric_id = mesh_device->get_fabric_node_id(dst_coord);
+        return {*dst_fabric_id.mesh_id, dst_fabric_id.chip_id};
+    }
+    TT_FATAL(
+        tt::tt_fabric::is_1d_fabric_config(fabric_config),
+        "point_to_point: unsupported fabric config {}",
+        fabric_config);
+    return {0u, num_hops};  // dst_mesh_id is unused on a 1D fabric
+}
 }  // namespace detail
 
 void PointToPointOp::validate(const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {

@@ -91,6 +91,12 @@ tt::tt_metal::ProgramDescriptor receive_program_factory(
 
     std::vector<uint32_t> reader_ct_args = {packet_header_cb_id, packet_cb_id, receiver_cb_id, l1_alignment};
     tt::tt_metal::TensorAccessorArgs(output_tensors.at(0).buffer()).append_to(reader_ct_args);
+    // The sender's route -- this kernel's one fabric packet is the ready signal
+    // it sends back. Compile-time and after the accessor's args, as in the send
+    // factory: the runtime args below overlap the connection block at index 9.
+    for (const auto arg : detail::unicast_route_args(mesh_device, send_coord, num_hops)) {
+        reader_ct_args.push_back(arg);
+    }
 
     tt::tt_metal::KernelDescriptor reader_kernel_desc;
     reader_kernel_desc.kernel_source =

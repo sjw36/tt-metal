@@ -17,6 +17,10 @@ void kernel_main() {
     constexpr uint32_t packet_cb_id = get_compile_time_arg_val(2);
     constexpr uint32_t alignment = get_compile_time_arg_val(3);
     constexpr auto dst_buffer_args = TensorAccessorArgs<4>();
+    // The receiver's route, appended by the send program factory after the
+    // accessor's variable-length args.
+    constexpr uint32_t ct_after_dst = dst_buffer_args.next_compile_time_args_offset();
+    constexpr auto route_info = ccl_routing_utils::get_line_unicast_route_info_from_args<ct_after_dst>();
 
     constexpr size_t packet_header_size_bytes = sizeof(PACKET_HEADER_TYPE);
 
@@ -47,7 +51,7 @@ void kernel_main() {
     cb_push_back(packet_header_cb_id, 1);
 
     auto* packet_header_ptr = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_addr);
-    fabric_set_unicast_route<false>((tt::tt_fabric::LowLatencyPacketHeader*)packet_header_ptr, dst_num_hops);
+    tt::point_to_point::common::set_unicast_route<PACKET_HEADER_TYPE>(packet_header_ptr, route_info, dst_num_hops);
 
     // Third argument page_size from runtime args overrides TensorAccessorArgs::AlignedPageSize, which may be stale on
     // program cache hits.
@@ -111,7 +115,7 @@ void kernel_main() {
     const uint64_t receive_sem_noc_addr = get_noc_addr(receive_semaphore_addr);
 
     auto* sem_header_ptr = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(sem_header_addr);
-    fabric_set_unicast_route<false>((tt::tt_fabric::LowLatencyPacketHeader*)sem_header_ptr, dst_num_hops);
+    tt::point_to_point::common::set_unicast_route<PACKET_HEADER_TYPE>(sem_header_ptr, route_info, dst_num_hops);
     sem_header_ptr->to_noc_unicast_atomic_inc(tt::tt_fabric::NocUnicastAtomicIncCommandHeader{receive_sem_noc_addr, 1});
 
     connection_direction.wait_for_empty_write_slot();

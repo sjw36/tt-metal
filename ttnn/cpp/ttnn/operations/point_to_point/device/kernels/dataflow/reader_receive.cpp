@@ -17,6 +17,10 @@ void kernel_main() {
     constexpr uint32_t receiver_cb_id = get_compile_time_arg_val(2);
     constexpr uint32_t alignment = get_compile_time_arg_val(3);
     constexpr auto packet_buffer_args = TensorAccessorArgs<4>();
+    // The sender's route, appended by the receive program factory after the
+    // accessor's variable-length args.
+    constexpr uint32_t ct_after_packet = packet_buffer_args.next_compile_time_args_offset();
+    constexpr auto route_info = ccl_routing_utils::get_line_unicast_route_info_from_args<ct_after_packet>();
 
     constexpr size_t packet_header_size_bytes = sizeof(PACKET_HEADER_TYPE);
 
@@ -46,7 +50,7 @@ void kernel_main() {
     const uint64_t sender_sem_noc_addr = get_noc_addr(sender_semaphore_addr);
 
     auto* sem_header_ptr = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(sem_header_addr);
-    fabric_set_unicast_route<false>((tt::tt_fabric::LowLatencyPacketHeader*)sem_header_ptr, sender_num_hops);
+    tt::point_to_point::common::set_unicast_route<PACKET_HEADER_TYPE>(sem_header_ptr, route_info, sender_num_hops);
     sem_header_ptr->to_noc_unicast_atomic_inc(tt::tt_fabric::NocUnicastAtomicIncCommandHeader{sender_sem_noc_addr, 1});
 
     fabric_connection.open_finish();

@@ -4,6 +4,8 @@
 ///
 #pragma once
 
+#include <array>
+
 #include "ttnn/operations/ccl/ccl_common.hpp"
 
 #include <tt-metalium/global_semaphore.hpp>
@@ -102,6 +104,18 @@ Fabric1DRoute fabric_1d_routing(
     const MeshCoordinate& sender_coord,
     const MeshCoordinate& receiver_coord,
     ::ttnn::ccl::Topology topology);
+
+// The two values the kernels' ccl_routing_utils::line_unicast_route_info_t is
+// built from: {dst_mesh_id, dst_chip_id} on a 2D fabric and {0, hops} on a 1D
+// one. The destination of a packet is encoded differently by the two fabrics'
+// packet headers, so a kernel cannot be given one of them and used on both.
+//
+// This mirrors ccl_common.cpp's get_forward_backward_line_unicast_configuration
+// and deliberately does not call it: that helper's 1D branch hardcodes a
+// distance of one hop, because a CCL line unicast always targets the immediate
+// neighbour, while this op sends any number of hops along a line.
+std::array<uint32_t, 2> unicast_route_args(
+    const MeshDevice* mesh_device, const MeshCoordinate& dst_coord, uint32_t num_hops);
 
 }  // namespace detail
 
