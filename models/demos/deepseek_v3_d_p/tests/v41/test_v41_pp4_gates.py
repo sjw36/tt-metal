@@ -36,6 +36,21 @@ _DEFAULT = {
 CASES = [c for c in os.environ.get("V41_PP4_GATE_CASES", ",".join(_DEFAULT[GATE])).split(",") if c.strip()]
 
 
+def _differences(name, expected, actual):
+    """test_v41_trace._differences, whose row-range report raises on a 2-D tensor (the scored logits) instead of
+    naming it: the same verdict, every unequal tensor named with its count and worst difference."""
+    import torch
+
+    out = []
+    for k, want in expected.items():
+        got = actual[k]
+        if torch.equal(want, got):
+            continue
+        diff = (want.float() - got.float()).abs()
+        out.append(f"{name}: {k} ({int((want != got).sum())} values of {want.numel()}, max |diff| {float(diff.max())})")
+    return out
+
+
 class _StackGuard(tr.HostWriteGuard):
     def count(self, forward):
         import traceback
@@ -79,6 +94,7 @@ def test_v41_pp4_gates(mesh_device, device_params, monkeypatch):
                 monkeypatch.setattr(V41PrefillTrace, "_zeros", lambda self, t: self.model._zeros(t), raising=False)
                 # say where a host transfer inside the chunk forward comes from (the gate records only its name)
                 monkeypatch.setattr(tr, "HostWriteGuard", _StackGuard)
+                monkeypatch.setattr(tr, "_differences", _differences)
                 tr.test_v41_prefill_trace(stage, device_params, case, monkeypatch)
             else:
                 raise AssertionError(f"V41_PP4_GATE={GATE!r}: production or trace")
