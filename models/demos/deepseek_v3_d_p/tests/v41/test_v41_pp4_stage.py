@@ -52,6 +52,7 @@ from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import (
     carve_stages,
     cut_layers,
     dram_bytes,
+    head_probe,
     release_stages,
     run_stage_chunk,
     save_json,
@@ -70,6 +71,17 @@ CUT = os.environ.get("V41_PP4_CUT", "literal")
 # in the action, and never compare the cuts on an overridden layer list.
 LAYERS_OVERRIDE = os.environ.get("V41_PP4_LAYERS", "")
 STAGE = int(os.environ.get("V41_PP4_STAGE", 0))
+# Build the head on this stage and project a row through it. Off by default: in
+# the served mapping only the last stage has a head, and the stage timing must
+# not carry one. On, it answers whether the inherited ttnn.narrow failure --
+# which is a tp=8 property -- exists at
+# this mapping's tp=4, which no inherited test can ask because every
+# fabric2d-mesh-4x8 id runs the parent at tp=8.
+HEAD = os.environ.get("V41_PP4_HEAD", "") not in ("", "0", "no")
+# Which rows to project. The alignment depends on the tile index k =
+# (row % rows_per_chip) // 32, and tp=8 fails only for ODD k, so a probe that
+# projects only even-k rows proves nothing. Default: the chunk's last valid row.
+HEAD_ROWS = [int(r) for r in os.environ.get("V41_PP4_HEAD_ROWS", "").split(",") if r.strip()]
 SEQ = int(os.environ.get("V41_PP4_SEQ", 10240))
 CHUNK = int(os.environ.get("V41_PP4_CHUNK", 10240))
 REPEATS = int(os.environ.get("V41_PP4_REPEATS", 3))
@@ -141,6 +153,7 @@ def test_v41_pp4_stage(mesh_device, device_params):
 
     stages = carve_stages(mesh_device)
     mesh = stages[STAGE]
+    result["head_built"] = HEAD
     result["stage_device_ids"] = list(mesh.get_device_ids())
     result["stage_shape"] = list(mesh.shape)
     # A stage is SP=2 / TP=4: the point of measuring here rather than on the parent,
@@ -171,8 +184,10 @@ def test_v41_pp4_stage(mesh_device, device_params):
             max_seq=-(-SEQ // CHUNK) * CHUNK,
             chunk=CHUNK,
             embedding=True,  # on every stage, for a correctly laid out input
-            head=False,  # no stage builds the head here: this is not a logits test,
-            # and the head's ttnn.narrow on a TP=8 layout is an open blocker
+            head=HEAD,  # off for a timing run: only the last stage has one in the served
+            # mapping, and a stage's cadence must not carry it. On, this is the
+            # head probe and the chunk
+            # times from the same run are not a cut measurement.
         )
         result["build_s"] = round(time.time() - t0, 1)
         result["dram_after_build_bytes"] = dram_bytes(mesh)
@@ -188,7 +203,13 @@ def test_v41_pp4_stage(mesh_device, device_params):
             state = stage.new_state()
             first = None
             for rep in range(REPEATS + 1):
-                elapsed = run_stage_chunk(stage, host, ids, engram, state)
+                last_rep = rep == REPEATS
+                elapsed, final = run_stage_chunk(stage, host, ids, engram, state, keep_output=HEAD and last_rep)
+                if final is not None:
+                    rows = HEAD_ROWS or [host.length - 1]
+                    result.setdefault("head", []).extend(head_probe(stage, final, rows))
+                    result["head_rows_requested"] = rows
+                    ttnn.deallocate(final)
                 if rep == 0:
                     first = elapsed  # pays the kernel JIT compile for new shapes
                 else:

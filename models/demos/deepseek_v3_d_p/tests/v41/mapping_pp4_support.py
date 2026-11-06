@@ -258,13 +258,19 @@ def stage_chunks(stage: PP4Stage, tokens: torch.Tensor, scored: int = 1) -> Iter
         yield host, ids, engram, time.perf_counter() - t0
 
 
-def run_stage_chunk(stage: PP4Stage, host: Any, ids: Any, engram: Any, state: Any) -> float:
+def run_stage_chunk(
+    stage: PP4Stage, host: Any, ids: Any, engram: Any, state: Any, *, keep_output: bool = False
+) -> tuple[float, Any]:
     """One chunk through one stage's layers; seconds of issue plus device, synchronized.
 
     Untraced, so this carries the host issue cost as well as the device time. It
     is the quantity to compare between the two cuts because both arms pay it
     identically; it is **not** the cadence a traced pipeline would have, and the
     traced figure belongs to the pipeline ladder.
+
+    Returns (seconds, final hidden state or None). The state is returned only
+    when asked for, because it is live device memory and the timing path has no
+    use for it; head_probe is what asks.
     """
     x = mhc_expand(ttnn.typecast(stage.embedding(ids), ttnn.float32), C.HC_MULT)
     pre = stage.pre_mix
@@ -275,7 +281,70 @@ def run_stage_chunk(stage: PP4Stage, host: Any, ids: Any, engram: Any, state: An
             x = stage.engram[layer](x, engram[layer])
         x, pre = block(x, pre, state, host.length)
     ttnn.synchronize_device(stage.mesh_device)
-    return time.perf_counter() - t0
+    elapsed = time.perf_counter() - t0
+    return elapsed, (x if keep_output else None)
+
+
+def head_probe(stage: PP4Stage, x: Any, rows: Sequence[int]) -> list[dict[str, Any]]:
+    """Project one row per entry of ``rows`` through the stage's head, and report it.
+
+    This exists to answer one question that the inherited head gate cannot ask:
+    does the head's ``ttnn.narrow`` work at this mapping's tp? That gate runs on
+    the (4,8) parent, which is tp=8, and the narrow's start page is a multiple
+    of the bank count only for an even tile index there
+    (bank arithmetic). A stage of this
+    mapping is tp=4, where the arithmetic says every tile index is aligned, and
+    nothing in the tree builds a head on a carved stage.
+
+    So the rows matter: ``tile_start`` is ``local // 32 * 32`` and the tile
+    index ``k`` is what the alignment depends on, so a probe that only ever
+    projects an even-``k`` row would pass at tp=8 as well and prove nothing.
+    Each row's ``k`` and its parity are reported with it.
+
+    Not a numerics check. The logits are the head's output on a residual stream
+    this harness fed itself (see the module docstring), so they are reported as
+    finite-or-not and by argmax, never as correct.
+    """
+    assert stage.head is not None, "the stage was built with head=False"
+    rows_per_chip = int(x.shape[-2])
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        local = row % rows_per_chip
+        k = local // 32
+        logger.info(
+            f"head row {row}: rows_per_chip={rows_per_chip} local={local} tile_start={k * 32} "
+            f"(k={k}, {'even' if k % 2 == 0 else 'ODD -- the case tp=8 fails on'}); calling the head..."
+        )
+        ttnn.synchronize_device(stage.mesh_device)
+        t0 = time.perf_counter()
+        logits, position = stage.head(x, row)
+        ttnn.synchronize_device(stage.mesh_device)
+        elapsed = time.perf_counter() - t0
+        host_logits = stage.head.logits_to_host(logits, position)
+        ttnn.deallocate(logits)
+        rec = {
+            "row": row,
+            "rows_per_chip": rows_per_chip,
+            "local": local,
+            "tile_start": k * 32,
+            "tile_index_k": k,
+            "k_parity": "even" if k % 2 == 0 else "odd",
+            "sp_row": int(position[0]),
+            "offset": int(position[1]),
+            "offset_matches_local": int(position[1]) == local - k * 32,
+            "head_s": round(elapsed, 4),
+            "logits_shape": list(host_logits.shape),
+            "finite": bool(torch.isfinite(host_logits).all()),
+            "argmax": int(host_logits.argmax()),
+            "logit_max": float(host_logits.max()),
+            "logit_min": float(host_logits.min()),
+        }
+        logger.info(
+            f"head row {row}: OK in {elapsed * 1000:.1f} ms, logits {rec['logits_shape']} "
+            f"finite={rec['finite']} argmax={rec['argmax']} range [{rec['logit_min']:.3f}, {rec['logit_max']:.3f}]"
+        )
+        out.append(rec)
+    return out
 
 
 def save_json(path: Path | str, value: Any) -> None:
