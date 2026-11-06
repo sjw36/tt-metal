@@ -41,11 +41,11 @@ _EXPORT_ROWS: dict[int, tuple[Any, str, Any]] = {}
 _scatter = bd.scatter_rows
 
 
-def _scatter_exporting(rows, dst, idx, *args, **kwargs):
+def _scatter_exporting(src, dst, idx, *args, **kwargs):  # ``rows`` is scatter_rows' own keyword: not a name here
     hit = _EXPORT_ROWS.get(id(dst))
     if hit is not None and hit[0].stepping and idx is hit[0].inputs.get(hit[1]):
-        ttnn.copy(rows, hit[2])
-    return _scatter(rows, dst, idx, *args, **kwargs)
+        ttnn.copy(src, hit[2])
+    return _scatter(src, dst, idx, *args, **kwargs)
 
 
 bd.scatter_rows = _scatter_exporting  # batch_decode's module-level name; a pass-through for every other write
