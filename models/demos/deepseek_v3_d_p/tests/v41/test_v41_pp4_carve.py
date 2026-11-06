@@ -76,7 +76,7 @@ REPS = int(os.environ.get("V41_PP4_PROBE_REPS", "5"))
 # was nothing to say which step hung. Every step now logs before and
 # after, and this caps the sends.
 MAX_SENDS = int(os.environ.get("V41_PP4_PROBE_MAX_SENDS", "0")) or None
-BOUNDARIES = [int(b) for b in os.environ.get("V41_PP4_PROBE_BOUNDARIES", "0,1,2").split(",")]
+BOUNDARIES = [int(b) for b in os.environ.get("V41_PP4_PROBE_BOUNDARIES", "0,1,2").split(",") if b.strip()]
 # Which (sender -> receiver) steps to try, in order, before the boundary carry.
 # A single-hop send along the parent's axis 0 was found to enqueue in 5 ms and
 # then never complete on device, so the question is whether the op works at all
