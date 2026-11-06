@@ -18,7 +18,9 @@ joined into a decode slot of every stage at its first decode step.
 
 Environment: ``TT_V41_CHECKPOINT``, ``TT_V41_WEIGHT_CACHE``, ``TT_V41_ENGRAM_MMAP``, ``TT_V41_CHUNK`` (5120: the
 declared chunk; 10,240 does not compile on a stage), ``TT_V41_PP4_WARMUP`` (1: a prefill and decode warm-up at
-build, so the first served request pays no kernel compile).
+build, so the first served request pays no kernel compile), ``TT_V41_PP4_DECODE_TRACE`` (1: each stage's decode step
+captured during the warm-up and replayed; needs the plugin's ``trace_region_size``), ``TT_V41_PREFILL_SLOTS`` (2:
+prefill state sets, allocated before the capture).
 """
 
 import os
@@ -56,6 +58,11 @@ class DeepseekV41PP4ForCausalLM:
         self.free = list(range(decoders[0].num_slots))
         self.pending: dict[int, tuple[list, torch.Tensor]] = {}  # key -> (per-stage prefill states, prompt)
         self.last: dict = {}
+        # the prefill states, one set (a state a stage) per pending request, round-robin, allocated here: before the
+        # decode step's capture, which a state allocated after it could overlap (the validate skill's trace rules)
+        n = int(os.environ.get("TT_V41_PREFILL_SLOTS", 2))
+        self.prefill_sets = [[st.new_state() for st in pipe.stages] for _ in range(n)]
+        self.next_set = 0
 
     def embed_input_ids(self, input_ids):
         raise NotImplementedError("the TT plugin runs prefill_forward / decode_forward")
@@ -101,7 +108,7 @@ class DeepseekV41PP4ForCausalLM:
                 max_batch_size // sp,
                 plan_in=pipe.plan[s - 1] if s else None,
                 plan_out=pipe.plan[s] if s < STAGES - 1 else None,
-                trace=False,
+                trace=os.environ.get("TT_V41_PP4_DECODE_TRACE", "0") == "1",
             )
             for s, st in enumerate(pipe.stages)
         ]
@@ -117,8 +124,8 @@ class DeepseekV41PP4ForCausalLM:
     def _warmup(self, prompt: torch.Tensor, steps: int = 3) -> None:
         """A prefill and a few decode steps on slot 0, so the first served request compiles nothing."""
         t0 = time.time()
-        self.pipe.prefill(prompt, 1)
-        states = self.pipe.last_states
+        states = self.prefill_sets[0]
+        self.pipe.prefill(prompt, 1, states=states)
         for dec, state in zip(self.decoders, states, strict=True):
             dec.join(0, prompt, state)
         token = int(prompt[-1])
@@ -172,8 +179,14 @@ class DeepseekV41PP4ForCausalLM:
             assert n >= C.SLIDING_WINDOW, f"a prompt of {n}: decode needs a full window"
             prompt = tokens[b, :n].to(torch.int64)
             t0 = time.time()
-            logits, _ = self.pipe.prefill(prompt, 1)
-            self.pending[key] = (self.pipe.last_states, prompt)
+            states = self.prefill_sets[self.next_set]
+            self.next_set = (self.next_set + 1) % len(self.prefill_sets)
+            # a set still pending for another request is joined first, so its caches are in a slot before reuse
+            for other, (pending, _) in list(self.pending.items()):
+                if pending is states:
+                    self._join(other)
+            logits, _ = self.pipe.prefill(prompt, 1, states=states)
+            self.pending[key] = (states, prompt)
             out[b, 0] = logits[-1]
             self.last = {"prefill_tokens": n, "prefill_s": round(time.time() - t0, 3)}
         return out

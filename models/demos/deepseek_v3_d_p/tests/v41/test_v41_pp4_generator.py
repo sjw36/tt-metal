@@ -29,7 +29,9 @@ OUT = os.environ.get("V41_PP4_OUT")
 
 
 @pytest.mark.timeout(3 * 3600)
-@pytest.mark.parametrize("mesh_device, device_params", galaxy_meshes(), indirect=True)
+@pytest.mark.parametrize(
+    "mesh_device, device_params", galaxy_meshes(trace_region_size=512 * 1024 * 1024), indirect=True
+)
 def test_v41_pp4_generator(mesh_device, device_params):
     t0 = time.time()
     gen = DeepseekV41PP4ForCausalLM.initialize_vllm_model(None, mesh_device, SLOTS, 10240)

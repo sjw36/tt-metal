@@ -238,7 +238,9 @@ class PP4Pipeline:
         for b in self.boundaries:
             b.close()
 
-    def prefill(self, tokens: torch.Tensor, scored: int = 1, timed: bool = False) -> tuple[torch.Tensor, dict]:
+    def prefill(
+        self, tokens: torch.Tensor, scored: int = 1, timed: bool = False, states: list | None = None
+    ) -> tuple[torch.Tensor, dict]:
         """tokens [S] -> (fp32 logits [scored, vocab] of the last ``scored`` positions, the final x / pre on host).
 
         ``timed``: synchronize each stage after its layers and each boundary after its carry, so the per-stage
@@ -246,7 +248,11 @@ class PP4Pipeline:
         overlap."""
         n = len(self.stages)
         gens = [stage_chunks(st, tokens, scored) for st in self.stages]
-        states = [st.new_state() for st in self.stages]
+        if states is None:
+            states = [st.new_state() for st in self.stages]
+        else:  # a request pool's states (allocated before any capture), reset to what a fresh request starts from
+            for st, state in zip(self.stages, states, strict=True):
+                st.reset_state(state)
         first_scored = int(tokens.numel()) - scored
         scored_rows: list = []
         final: dict = {}
