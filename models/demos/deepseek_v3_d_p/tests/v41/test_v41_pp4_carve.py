@@ -208,6 +208,14 @@ def pp4_stage_meshes(mesh_device: Any) -> Iterator[list[Any]]:
     try:
         yield stages
     finally:
+        # KNOWN: this teardown hangs after a collective has run on the PARENT
+        # mesh while these children are live, whether the test passed or failed
+        # (jobs 127, 128, 129 all
+        # ended at their wrapper bound with exit 124, 129 after a clean PASSED
+        # and a written result). The measurements and the result JSON are
+        # complete before this runs, so a 124 from a collective job is not a
+        # verdict on the measurement -- read the log and the JSON. Bound every
+        # such job with `timeout`, and do not read the exit code as the result.
         for stage in stages:
             stage.clear_loaded_sub_device_manager()
             ttnn.synchronize_device(stage)
@@ -455,7 +463,15 @@ def test_v41_pp4_carve(mesh_device: Any, device_params: Any, pp4_stage_meshes: l
     records: list[dict[str, Any]] = []
     for b in BOUNDARIES:
         axis = BOUNDARY_AXES[b]
-        moved = PARENT_SHAPE[axis] * per_shard * (rows * cols) if TRANSPORT == "collective" else ideal_bytes
+        # Two figures, because one of them is easy to overstate. After an
+        # all-gather on an axis of length L every chip of the mesh holds L
+        # shards, so L * per_shard * 32 bytes are *resident*; of those each chip
+        # received L - 1 (its own shard was already there). The ideal is one
+        # delivery of a stage's own shards, so the stopgap's cost is the second
+        # figure against that, and the first is what it occupies.
+        length = PARENT_SHAPE[axis]
+        resident = length * per_shard * (rows * cols) if TRANSPORT == "collective" else ideal_bytes
+        moved = (length - 1) * per_shard * (rows * cols) if TRANSPORT == "collective" else ideal_bytes
         for rep in range(REPS):
             if TRANSPORT == "collective":
                 gathered, elapsed = carry_collective(mesh_device, source, b)
@@ -484,15 +500,18 @@ def test_v41_pp4_carve(mesh_device: Any, device_params: Any, pp4_stage_meshes: l
                     "axis": axis,
                     "rep": rep,
                     "fabric_s": elapsed,
-                    "bytes_moved": moved,
-                    "waste_multiple": round(moved / ideal_bytes, 2),
+                    "bytes_received": moved,
+                    "bytes_resident_after": resident,
+                    "received_multiple": round(moved / ideal_bytes, 2),
+                    "resident_multiple": round(resident / ideal_bytes, 2),
                     "exact": True,
                 }
             )
             logger.info(
                 f"boundary {b}->{b + 1} (axis {axis}) rep {rep}: {elapsed * 1000:.3f} ms; "
-                f"{ideal_bytes / 1024 / 1024:.3f} MiB of state, {moved / 1024 / 1024:.3f} MiB moved "
-                f"({moved / ideal_bytes:.1f}x), {ideal_bytes / elapsed / 1e9:.2f} GB/s of state, exact"
+                f"{ideal_bytes / 1024 / 1024:.3f} MiB of state, {moved / 1024 / 1024:.3f} MiB received "
+                f"({moved / ideal_bytes:.1f}x) and {resident / 1024 / 1024:.3f} MiB resident "
+                f"({resident / ideal_bytes:.1f}x), {ideal_bytes / elapsed / 1e9:.2f} GB/s of state, exact"
             )
 
     per_boundary = {
