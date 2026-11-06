@@ -1,0 +1,231 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""DeepSeek-V4.1-Flash for vllm-tt-plugin on the PP=4 mapping (bringup harness): four (2,4) pipeline stages.
+
+The plugin opens the (4,8) mesh and hands it here; this carves four (2,4) children (tests/v41/mapping_pp4_support:
+the literal cut, L0-9 / L10-19 / L20-29 / L30-39), builds one PP4Stage per child, the prefill pipeline
+(tests/v41/pp4_pipeline: the boundary and the cut's crossings on D2DStreamService, child to child) and one
+StageDecoder per stage (tests/v41/pp4_decode), and from then on issues nothing on the parent mesh: work on the
+parent and on its children cannot be interleaved.
+
+The plugin's contract, the minimal subset: text only, a whole
+prompt in one prefill call (``max_num_batched_tokens`` at least the longest prompt), host sampling (the logits of
+the full vocabulary come to the host), eager steps, every stage stepped serially. A request is keyed by the first
+block of its block table, as in generator_vllm.DeepseekV41ForCausalLM; its prefill leaves one state per stage,
+joined into a decode slot of every stage at its first decode step.
+
+Environment: ``TT_V41_CHECKPOINT``, ``TT_V41_WEIGHT_CACHE``, ``TT_V41_ENGRAM_MMAP``, ``TT_V41_CHUNK`` (5120: the
+declared chunk; 10,240 does not compile on a stage), ``TT_V41_PP4_WARMUP`` (1: a prefill and decode warm-up at
+build, so the first served request pays no kernel compile).
+"""
+
+import os
+import time
+from collections import OrderedDict
+
+import torch
+from loguru import logger
+
+import ttnn
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41 import oracle as orc
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41_flash_config import DeepSeekV41FlashConfig as C
+from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import STAGES, PP4Stage, carve_stages, cut_layers
+from models.demos.deepseek_v3_d_p.tests.v41.pp4_decode import StageDecoder
+from models.demos.deepseek_v3_d_p.tests.v41.pp4_pipeline import PP4Pipeline
+from models.demos.deepseek_v3_d_p.tests.v41.weight_cache import weight_cache_dir
+from models.demos.deepseek_v3_d_p.tt.v41.weights import resolve_checkpoint
+
+
+def _round_up(x: int, m: int) -> int:
+    return -(-x // m) * m
+
+
+class DeepseekV41PP4ForCausalLM:
+    model_capabilities = {
+        "supports_prefix_caching": False,
+        "supports_sample_on_device": False,
+        "supports_async_decode": False,
+    }
+
+    def __init__(self, meshes, pipe, decoders, max_batch_size: int, vllm_config=None):
+        self.meshes, self.pipe, self.decoders = meshes, pipe, decoders
+        self.max_batch_size = max_batch_size
+        self.slots: OrderedDict[int, int] = OrderedDict()  # request key -> decode slot
+        self.free = list(range(decoders[0].num_slots))
+        self.pending: dict[int, tuple[list, torch.Tensor]] = {}  # key -> (per-stage prefill states, prompt)
+        self.last: dict = {}
+
+    def embed_input_ids(self, input_ids):
+        raise NotImplementedError("the TT plugin runs prefill_forward / decode_forward")
+
+    def forward(self, input_ids, positions):
+        raise NotImplementedError("the TT plugin runs prefill_forward / decode_forward")
+
+    def compute_logits(self, hidden_states):
+        raise NotImplementedError("the TT plugin runs prefill_forward / decode_forward")
+
+    # --- construction -------------------------------------------------------------------------------------------
+    @classmethod
+    def initialize_vllm_model(
+        cls, hf_config, mesh_device, max_batch_size, max_seq_len, tt_data_parallel=1, optimizations=None
+    ):
+        assert tt_data_parallel == 1, tt_data_parallel
+        t0 = time.time()
+        ckpt = resolve_checkpoint()
+        assert ckpt is not None, "the V4.1 checkpoint is not available (TT_V41_CHECKPOINT)"
+        chunk = int(os.environ.get("TT_V41_CHUNK", 5120))
+        max_seq = _round_up(max_seq_len, chunk)
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(ckpt.root)
+        top = ckpt.read(["embed.weight", "norm.weight", "head.weight"])
+        meshes = carve_stages(mesh_device)
+        sp = tuple(meshes[0].shape)[0]
+        assert max_batch_size % sp == 0, (max_batch_size, sp)
+        root = weight_cache_dir(
+            orc.real_spec(tuple(range(C.NUM_LAYERS)), max_seq, checkpoint=ckpt.root), meshes[0].shape
+        )
+
+        def build(mesh, layers, embedding, head):
+            return PP4Stage(
+                mesh, layers, ckpt, top, root, tokenizer, max_seq=max_seq, chunk=chunk, embedding=embedding, head=head
+            )
+
+        pipe = PP4Pipeline(meshes, [cut_layers("literal", s) for s in range(STAGES)], build)
+        decoders = [
+            StageDecoder(
+                st,
+                root,
+                max_batch_size // sp,
+                plan_in=pipe.plan[s - 1] if s else None,
+                plan_out=pipe.plan[s] if s < STAGES - 1 else None,
+                trace=False,
+            )
+            for s, st in enumerate(pipe.stages)
+        ]
+        gen = cls(meshes, pipe, decoders, max_batch_size)
+        logger.info(
+            f"DeepSeek-V4.1-Flash PP4: four (2,4) stages built in {time.time() - t0:.0f} s; max_seq_len {max_seq}, "
+            f"chunk {chunk}, {decoders[0].num_slots} decode slots a stage"
+        )
+        if os.environ.get("TT_V41_PP4_WARMUP", "1") == "1":
+            gen._warmup(orc.text_tokens(1023)[0])
+        return gen
+
+    def _warmup(self, prompt: torch.Tensor, steps: int = 3) -> None:
+        """A prefill and a few decode steps on slot 0, so the first served request compiles nothing."""
+        t0 = time.time()
+        self.pipe.prefill(prompt, 1)
+        states = self.pipe.last_states
+        for dec, state in zip(self.decoders, states, strict=True):
+            dec.join(0, prompt, state)
+        token = int(prompt[-1])
+        for _ in range(steps):
+            token = int(self._step({0: token})[0].argmax())
+        for dec in self.decoders:
+            dec.leave(0)
+        logger.info(f"DeepSeek-V4.1-Flash PP4: warm-up in {time.time() - t0:.0f} s")
+
+    @classmethod
+    def get_max_tokens_all_users(
+        cls, model_name="", num_devices=1, tt_data_parallel=1, max_model_len=None, max_num_seqs=None, **kwargs
+    ):
+        assert max_model_len is not None and max_num_seqs is not None
+        return int(max_model_len) * int(max_num_seqs)
+
+    def allocate_kv_cache(self, kv_cache_shape, dtype, num_layers):
+        return [torch.zeros(1) for _ in range(num_layers)]
+
+    def warmup_model_prefill(self, *args, **kwargs) -> None:
+        return None  # warmed at build (TT_V41_PP4_WARMUP)
+
+    def warmup_model_decode(self, *args, **kwargs) -> None:
+        return None
+
+    # --- requests ----------------------------------------------------------------------------------------------
+    @staticmethod
+    def _key(page_table, row: int) -> int:
+        return int(page_table[row, 0])
+
+    def release_request(self, key: int) -> None:
+        slot = self.slots.pop(key, None)
+        if slot is not None:
+            self.free.append(slot)
+        self.pending.pop(key, None)
+
+    def prefill_forward(
+        self, tokens, page_table, kv_cache=None, enable_trace=False, prompt_lens=None, start_pos=None, **kwargs
+    ):
+        """Whole prompts only: every row starts at 0 and ends at its prompt length. -> fp32 [B, 1, vocab]."""
+        assert kwargs.get("sampling_params") is None, "PP4: host sampling only"
+        rows = tokens.shape[0]
+        out = torch.zeros(rows, 1, C.VOCAB_SIZE, dtype=torch.float32)
+        for b in range(rows):
+            key = self._key(page_table, b)
+            if key == 0:
+                continue
+            n = int(prompt_lens[b]) if prompt_lens is not None else int(tokens.shape[1])
+            s = int(start_pos[b]) if start_pos is not None else 0
+            assert s == 0, f"PP4 prefills a whole prompt in one call (start_pos {s}): raise max_num_batched_tokens"
+            assert n >= C.SLIDING_WINDOW, f"a prompt of {n}: decode needs a full window"
+            prompt = tokens[b, :n].to(torch.int64)
+            t0 = time.time()
+            logits, _ = self.pipe.prefill(prompt, 1)
+            self.pending[key] = (self.pipe.last_states, prompt)
+            out[b, 0] = logits[-1]
+            self.last = {"prefill_tokens": n, "prefill_s": round(time.time() - t0, 3)}
+        return out
+
+    def _join(self, key: int) -> int:
+        if key in self.slots:
+            return self.slots[key]
+        states, prompt = self.pending.pop(key)
+        slot = self.free.pop() if self.free else self.slots.popitem(last=False)[1]
+        for dec, state in zip(self.decoders, states, strict=True):
+            dec.join(slot, prompt, state)
+        self.slots[key] = slot
+        return slot
+
+    def _step(self, tokens: dict[int, int]) -> dict[int, torch.Tensor]:
+        """One token for ``tokens`` (slot -> token) through the four stages, serially; slot -> fp32 logits."""
+        recv, out = None, None
+        for s, dec in enumerate(self.decoders):
+            if s:
+                for name, buf in dec.inb.items():
+                    ttnn.copy(recv[name], buf)
+                dec.candidates_in = self.decoders[s - 1].candidates_out
+            out = dec.decode(tokens)
+            if s < STAGES - 1:
+                recv = self.pipe.carry_decode(s, dec.outb)
+        return out
+
+    def decode_forward(
+        self, tokens, page_table, kv_cache=None, start_pos=None, enable_trace=False, read_from_device=True, **kwargs
+    ):
+        """-> fp32 [B, 1, vocab] on the host; idle rows (key 0) are zeros."""
+        assert kwargs.get("sampling_params") is None, "PP4: host sampling only"
+        rows = tokens.shape[0]
+        step, where = {}, {}
+        for b in range(rows):
+            key = self._key(page_table, b)
+            if key == 0:
+                continue
+            slot = self._join(key)
+            self.slots.move_to_end(key)
+            user = self.decoders[0].slots[slot]
+            assert start_pos is None or int(start_pos[b]) == user.position, (int(start_pos[b]), user.position)
+            step[slot] = int(tokens[b, 0])
+            where[b] = slot
+        out = torch.zeros(rows, 1, C.VOCAB_SIZE, dtype=torch.float32)
+        if step:
+            t0 = time.time()
+            logits = self._step(step)
+            for b, slot in where.items():
+                out[b, 0] = logits[slot]
+            self.last = {"decode_rows": len(step), "decode_s": round(time.time() - t0, 4)}
+        return out
+
+    def read_decode_output(self, tt_out, async_read=False):
+        return tt_out, []
