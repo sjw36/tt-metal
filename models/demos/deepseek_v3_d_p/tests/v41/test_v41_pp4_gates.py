@@ -49,6 +49,12 @@ def test_v41_pp4_gates(mesh_device, device_params, monkeypatch):
                 tt.test_v41_transformer_production(stage, device_params, "real", case)
             elif GATE == "trace":
                 assert case in tr.PREFILL_CASES, case
+                # test_v41_trace._replay_phases (the phase timing report, not a judged check) calls
+                # ``trace._zeros``, which V41PrefillTrace does not have: only the model does (transformer.py). The
+                # replay's own reset uses the model's; this gives the report the same one.
+                from models.demos.deepseek_v3_d_p.tt.v41.transformer import V41PrefillTrace
+
+                monkeypatch.setattr(V41PrefillTrace, "_zeros", lambda self, t: self.model._zeros(t), raising=False)
                 tr.test_v41_prefill_trace(stage, device_params, case, monkeypatch)
             else:
                 raise AssertionError(f"V41_PP4_GATE={GATE!r}: production or trace")
