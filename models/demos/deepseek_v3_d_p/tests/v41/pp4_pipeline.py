@@ -181,15 +181,15 @@ class PP4Pipeline:
             build(meshes[s], self.layers_per_stage[s], embedding=s == 0, head=s == n - 1) for s in range(n)
         ]
         self.boundaries = [Boundary(meshes[b], meshes[b + 1], b) for b in range(n - 1)]
+        self._topk_wide: dict[int, Any] = {}
         self._open_pairs()
         self.stage_s: list[list[float]] = [[] for _ in range(n)]  # per stage, per chunk: issue + device, synced
         self.boundary_s: list[list[float]] = [[] for _ in range(n - 1)]
 
     def _open_pairs(self) -> None:
         """Every boundary's pairs, from the stage geometry and a consuming stage's own state tensors, before any
-        traffic. The top-k is carried at INDEX_TOPK wide, which it is once its source has that many visible rows
-        (512 rows: 1,024 tokens of a ratio-2 source, 512 of a ratio-1): a shorter selection is rejected at carry
-        time rather than sent through a pair of another width."""
+        traffic. The top-k is carried at INDEX_TOPK wide; a narrower one (a short prompt's source, fewer visible
+        rows) is padded into a fixed buffer for the carry and sliced back after."""
         for b, bd in enumerate(self.boundaries):
             st = self.stages[b + 1]
             sp, tp = tuple(st.mesh_device.shape)
@@ -203,8 +203,14 @@ class PP4Pipeline:
                 t = probe.index_k[source]
                 bd.open(f"index_k{source}", tuple(t.shape), t.dtype, t.layout, "replicated")
             if plan["topk"] is not None:
-                bd.open(
-                    "topk", (1, 1, st.chunk // (sp * tp), C.INDEX_TOPK), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, "sharded"
+                shape = (1, 1, st.chunk // (sp * tp), C.INDEX_TOPK)
+                bd.open("topk", shape, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, "sharded")
+                self._topk_wide[b] = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape(list(shape)),
+                    ttnn.uint32,
+                    ttnn.ROW_MAJOR_LAYOUT,
+                    self.stages[b].mesh_device,
+                    ttnn.DRAM_MEMORY_CONFIG,
                 )
             bd.open("x", (1, 1, rows, C.HC_MULT * C.EMB_SIZE // tp), ttnn.float32, ttnn.TILE_LAYOUT, "sharded")
             # the pre-mix is HC_MULT = 4 wide in a 32-wide tile, and a pair's spec must fill its buffer: it crosses
@@ -268,13 +274,20 @@ class PP4Pipeline:
         for source in plan["index_k"]:
             ttnn.copy(bd.carry(f"index_k{source}", state.index_k[source], "replicated"), nxt.index_k[source])
         if plan["topk"] is not None:
+            # a short prompt's source has fewer visible rows than INDEX_TOPK and publishes a narrower top-k: it is
+            # written into the pair's fixed-width buffer, carried, and sliced back to its own width (copies: exact)
             topk = state.selection["topk"]
-            if int(topk.shape[-1]) != C.INDEX_TOPK:
-                raise NotImplementedError(
-                    f"boundary {b}->{b + 1}: a top-k {int(topk.shape[-1])} wide (fewer visible rows than INDEX_TOPK); "
-                    "the pair carries INDEX_TOPK"
-                )
-            nxt.selection["topk"] = ttnn.clone(bd.carry("topk", topk, "sharded"))
+            rows, width = int(topk.shape[-2]), int(topk.shape[-1])
+            assert width <= C.INDEX_TOPK, width
+            if width < C.INDEX_TOPK:
+                if b not in self._topk_wide:
+                    raise AssertionError("the fixed-width top-k buffer is allocated at construction")
+                wide = self._topk_wide[b]
+                ttnn.experimental.slice_write(topk, wide, [0, 0, 0, 0], [1, 1, rows, width], [1, 1, 1, 1])
+                got = bd.carry("topk", wide, "sharded")
+                nxt.selection["topk"] = ttnn.slice(got, [0, 0, 0, 0], [1, 1, rows, width])
+            else:
+                nxt.selection["topk"] = ttnn.clone(bd.carry("topk", topk, "sharded"))
         candidates = state.selection.get("candidates")
         if plan["candidates_possible"] and candidates is not None:
             # CandidateBlocks.ids is None while every visible block is a candidate (at most CANDIDATE_TOPK_BLOCKS
