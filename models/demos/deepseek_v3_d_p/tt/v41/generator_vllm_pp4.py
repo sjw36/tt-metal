@@ -118,7 +118,9 @@ class DeepseekV41PP4ForCausalLM:
             f"chunk {chunk}, {decoders[0].num_slots} decode slots a stage"
         )
         if os.environ.get("TT_V41_PP4_WARMUP", "1") == "1":
-            gen._warmup(orc.text_tokens(1023)[0])
+            # synthetic ids: a warm-up compiles and captures, its content does not matter, and the served
+            # environment has no TT_V41_HF_SNAPSHOT for the oracle's text (the engine died on it)
+            gen._warmup(torch.randint(1, C.VOCAB_SIZE, (1023,), generator=torch.Generator().manual_seed(0)))
         return gen
 
     def _warmup(self, prompt: torch.Tensor, steps: int = 3) -> None:
