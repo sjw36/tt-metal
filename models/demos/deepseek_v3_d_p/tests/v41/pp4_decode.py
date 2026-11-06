@@ -70,7 +70,8 @@ class StageDecoder(TtV41BatchDecoder):
     def __init__(self, model, root, users_per_rank: int, plan_in: dict | None, plan_out: dict | None, **kw):
         super().__init__(model, root, users_per_rank=users_per_rank, sample_on_device=False, **kw)
         mesh, tp = self.mesh_device, tuple(self.mesh_device.shape)[1]
-        self.first, self.last = model.embedding is not None, model.head is not None
+        # not self.last: the batch decoder's own step record
+        self.is_first, self.is_last = model.embedding is not None, model.head is not None
         self.plan_in, self.plan_out = plan_in, plan_out
         self.stepping = False
         self.candidates_out = None
@@ -123,7 +124,7 @@ class StageDecoder(TtV41BatchDecoder):
         self._neg_sin = {}
         masks = {ratio: None if self.single_query else self._mask(ratio) for ratio in self.iota}
         selection = {}
-        if self.first:
+        if self.is_first:
             h = model.embedding(self.inputs["token"])
             x = mhc_expand(ttnn.typecast(h, ttnn.float32), self.config.HC_MULT)
             pre = self.pre_mix
@@ -165,7 +166,7 @@ class StageDecoder(TtV41BatchDecoder):
                     on_block(layer, x)
         finally:
             self.stepping = False
-        if not self.last:
+        if not self.is_last:
             ttnn.copy(x, self.outb["x"])
             ttnn.copy(ttnn.pad(pre, [(0, 0), (0, 0), (0, 0), (0, ttnn.TILE_SIZE - C.HC_MULT)], 0.0), self.outb["pre"])
             if self.plan_out["topk"] is not None:
@@ -190,6 +191,6 @@ class StageDecoder(TtV41BatchDecoder):
     candidates_in = None
 
     def _logits_to_host(self, logits, tokens):
-        if not self.last:
+        if not self.is_last:
             return {}
         return super()._logits_to_host(logits, tokens)
