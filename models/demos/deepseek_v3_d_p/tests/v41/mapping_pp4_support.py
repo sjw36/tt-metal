@@ -16,7 +16,8 @@ layer cut is chosen on the slowest stage's chunk time and on whether a stage
 fits in 32 GB, and no
 inherited test measures a stage at all: tt/v41/layout.py derives the split from
 the mesh shape, so every inherited fabric2d-mesh-4x8 id runs the parent at
-SP=4 / TP=8, which is not this mapping.
+SP=4 / TP=8, which is not this mapping:
+a stage is a (2,4) child at SP=2 / TP=4.
 Ported: the Stage facade, generalized from two stages to four. Not ported, and
 each belongs to a later piece of work: the
 boundary transport (the handover and the point_to_point carry), the
@@ -42,8 +43,8 @@ Two consequences are stated wherever a figure from here is used:
 The embedding is built on every stage so each gets a correctly laid out input
 without this module hand-rolling a sharded fp32 stream. In the served mapping
 only stage 0 has one, so the reported DRAM carries it on every stage; it is
-~1.3 GB over TP=8, a sixth of a gigabyte a chip against 32, and the result
-records it as included rather than silently.
+~1.3 GB over a stage's 8 chips, a sixth of a gigabyte a chip against 32, and
+the result records it as included rather than silently.
 """
 
 import json
@@ -77,7 +78,23 @@ from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker  
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat  # type: ignore[import-not-found]
 
 STAGES = 4
-TP = 8
+PARENT_SHAPE = (4, 8)
+# A stage is a (2,4) child of the (4,8) parent: sp=2, tp=4. Not the (1,8) row
+# the mapping first declared -- tt/v41/attention.py:212 asserts
+# local_heads <= sdpa_heads <= 2 * local_heads, and 64 heads over tp=8 gives 8
+# local heads against a 32-head SDPA minimum, which fails
+# to build. tp=4 sits exactly on that bound,
+# where the expert-parallel production mesh also sat.
+STAGE_SHAPE = (2, 4)  # (sp, tp)
+SP, TP = STAGE_SHAPE
+# Four (2,4) blocks tile the (4,8) parent in four ways; this is the one that
+# makes every consecutive boundary a single-axis translation, in the fewest
+# hops (2, 4, 2 rather than 4, 2, 4). Stage order, not storage order: stage 1
+# sits below stage 0, stage 2 beside stage 1, stage 3 above stage 2.
+STAGE_OFFSETS = ((0, 0), (2, 0), (2, 4), (0, 4))
+# The parent axis each boundary translates along, derived from the offsets: the
+# collective stopgap all-gathers along exactly this axis.
+BOUNDARY_AXES = tuple(0 if STAGE_OFFSETS[i][0] != STAGE_OFFSETS[i + 1][0] else 1 for i in range(STAGES - 1))
 
 # The two candidate cuts. Inclusive
 # layer ranges, one a stage.
@@ -102,21 +119,39 @@ def cut_layers(cut: str, stage: int) -> list[int]:
     return list(range(a, b + 1))
 
 
-def carve_stages(parent: Any) -> list[Any]:
-    """The parent's four (1,8) children, one a pipeline stage, checked.
+def carve_stages(
+    parent: Any,
+    shape: tuple[int, int] = STAGE_SHAPE,
+    offsets: Sequence[tuple[int, int]] = STAGE_OFFSETS,
+) -> list[Any]:
+    """The parent's four children, one a pipeline stage, checked.
+
+    The shape and the offsets are parameters and not constants because the
+    mapping's stage shape moved once already: a (1,8) row cannot build
+    at all, and a caller measuring one
+    shape against another must not have to edit this module to do it. The
+    defaults are the declared mapping (this module does not own the
+    declaration; this module runs what it is told to and reports it).
 
     create_submesh is a method on the parent, not a free function
     of ttnn.
     The caller owns the children's teardown; quiesce the parent before it closes.
     """
-    assert tuple(parent.shape) == (STAGES, TP), f"parent is {tuple(parent.shape)}, expected ({STAGES}, {TP})"
-    stages = [parent.create_submesh(ttnn.MeshShape(1, TP), ttnn.MeshCoordinate(r, 0)) for r in range(STAGES)]
+    sp, tp = shape
+    per_stage = sp * tp
+    assert tuple(parent.shape) == PARENT_SHAPE, f"parent is {tuple(parent.shape)}, expected {PARENT_SHAPE}"
+    assert len(offsets) == STAGES, f"{len(offsets)} offsets for {STAGES} stages"
+    assert (
+        per_stage * STAGES == PARENT_SHAPE[0] * PARENT_SHAPE[1]
+    ), f"{STAGES} stages of {shape} do not tile {PARENT_SHAPE}"
+    stages = [parent.create_submesh(ttnn.MeshShape(sp, tp), ttnn.MeshCoordinate(r, c)) for r, c in offsets]
     ids = [list(s.get_device_ids()) for s in stages]
     for r, (stage, sid) in enumerate(zip(stages, ids, strict=True)):
-        assert tuple(stage.shape) == (1, TP), f"stage {r} is {tuple(stage.shape)}, expected (1, {TP})"
-        assert len(set(sid)) == TP, f"stage {r} repeats a device id: {sid}"
+        assert tuple(stage.shape) == shape, f"stage {r} is {tuple(stage.shape)}, expected {shape}"
+        assert len(set(sid)) == per_stage, f"stage {r} repeats a device id: {sid}"
+        logger.info(f"stage {r} at {offsets[r]}: {shape} devices {sid}")
     flat = [d for sid in ids for d in sid]
-    assert len(set(flat)) == STAGES * TP, "the four stages are not disjoint"
+    assert len(set(flat)) == STAGES * per_stage, "the four stages are not disjoint"
     assert set(flat) == set(parent.get_device_ids()), "the stages' union is not the parent"
     return stages
 
@@ -140,7 +175,7 @@ def dram_bytes(mesh: Any) -> int | None:
 
 
 class PP4Stage(TtV41Transformer):  # type: ignore[misc]
-    """One pipeline stage on its own (1,8) child mesh: a transformer-compatible facade.
+    """One pipeline stage on its own (2,4) child mesh: a transformer-compatible facade.
 
     The PP2 prototype's Stage, generalized from a two-stage cut (where "not
     first" implied "last") to four, where a middle stage has neither the

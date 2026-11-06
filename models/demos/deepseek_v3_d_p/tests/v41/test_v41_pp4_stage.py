@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""One PP=4 stage's prefill chunk, timed and sized on its own (1,8) child mesh.
+"""One PP=4 stage's prefill chunk, timed and sized on its own (2,4) child mesh.
 
 The measurement the layer cut is decided on. The mapping's rule ("How the
 two cuts are compared") weighs the cut on the slowest stage's chunk time and on
@@ -16,7 +16,7 @@ to the mesh and not to the cut:
 * ``V41_PP4_STAGE``  0 to 3
 * ``V41_PP4_SEQ``    tokens of real text to prefill (default 10,240, one chunk)
 * ``V41_PP4_CHUNK``  prefill chunk (default 10,240, the inherited geometry; must
-                     be a multiple of 32*sp*tp = 256 on a (1,8) stage)
+                     be a multiple of 32*sp*tp = 256 on a (2,4) stage)
 * ``V41_PP4_REPEATS`` chunk repeats after the first (default 3; the first pays
                      the kernel JIT compile and is reported separately)
 * ``V41_PP4_OUT``    JSON destination
@@ -26,12 +26,13 @@ here: it is a timing and capacity harness, the stage is fed content the
 preceding stage did not produce, expert routing is the one timing term that
 content can move, and nothing here establishes correctness.
 
-Cost warning. The routed-expert conversion is keyed by mesh shape, so a (1,8)
+Cost warning. The routed-expert conversion is keyed by mesh shape, so a (2,4)
 stage converts its own copy of every layer it holds: 1 to 2 minutes and ~14.4 GB
 a layer cold, which is 10 to 20 minutes and ~145 GB for a
 ten-layer stage, written under TT_V41_WEIGHT_CACHE. The two cuts share the
-cache, since both are (1,8) and the layers are the same 40; the union converts
-once. Preserve a progressing run.
+cache, since both are (2,4) and the layers are the same 40; the union converts
+once. A mesh1x8 cache written for the earlier (1,8) stage is not reusable here
+and nothing reads it. Preserve a progressing run.
 """
 
 import json
@@ -46,6 +47,7 @@ from models.demos.deepseek_v3_d_p.reference.deepseek_v41 import oracle as orc
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41_flash_config import DeepSeekV41FlashConfig as C
 from models.demos.deepseek_v3_d_p.tests.v41.galaxy_meshes import galaxy_meshes
 from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import (
+    STAGE_SHAPE,
     PP4Stage,
     carve_stages,
     cut_layers,
@@ -62,7 +64,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.weights import resolve_checkpoint
 CUT = os.environ.get("V41_PP4_CUT", "literal")
 # A diagnostic override of the stage's layer list, for shaking the harness out
 # before it commits to a real stage. A ten-layer stage converts its routed
-# experts for a new (1,8) cache key first, 1 to 2 minutes and ~14.4 GB a layer
+# experts for a new (2,4) cache key first, 1 to 2 minutes and ~14.4 GB a layer
 # cold, so the first run of a new harness uses one or two layers and a short
 # chunk. A run that sets this is diagnostic and is NOT a cut measurement: say so
 # in the action, and never compare the cuts on an overridden layer list.
@@ -141,9 +143,13 @@ def test_v41_pp4_stage(mesh_device, device_params):
     mesh = stages[STAGE]
     result["stage_device_ids"] = list(mesh.get_device_ids())
     result["stage_shape"] = list(mesh.shape)
-    # A stage is SP=1 / TP=8: the point of measuring here rather than on the parent.
-    assert tuple(mesh.shape) == (1, 8)
-    assert CHUNK % (32 * 1 * 8) == 0, f"chunk {CHUNK} is not a multiple of 32*sp*tp = 256 on a stage"
+    # A stage is SP=2 / TP=4: the point of measuring here rather than on the parent,
+    # where the same layers would run at SP=4 / TP=8
+    # (the parent's layout).
+    assert tuple(mesh.shape) == STAGE_SHAPE, f"stage is {tuple(mesh.shape)}, declared {STAGE_SHAPE}"
+    sp, tp = STAGE_SHAPE
+    result["stage_sp_tp"] = [sp, tp]
+    assert CHUNK % (32 * sp * tp) == 0, f"chunk {CHUNK} is not a multiple of 32*sp*tp = {32 * sp * tp} on a stage"
 
     try:
         spec = orc.real_spec(tuple(layers), SEQ, checkpoint=ckpt.root)  # weight-cache identity only
