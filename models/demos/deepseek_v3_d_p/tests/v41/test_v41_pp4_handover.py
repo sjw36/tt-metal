@@ -137,7 +137,7 @@ def run_alias(parent: Any, stages: list[Any], rows: int, result: dict[str, Any],
 
     # 1. the parent's side, first: send buffer, landing buffer, the op's intermediate
     send, land = alloc(parent), alloc(parent)
-    ispec = ttnn.p2p_compute_intermediate_tensor_spec(
+    ispec = ttnn._ttnn.operations.point_to_point.p2p_compute_intermediate_tensor_spec(
         send, ttnn.MeshCoordinate(0, 0), ttnn.MeshCoordinate(2, 0), ttnn.Topology.Linear
     )
     inter = ttnn.allocate_tensor_on_device(ispec, parent)
