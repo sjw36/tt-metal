@@ -156,11 +156,15 @@ def payload_shape(mib: float) -> tuple[int, int, int, int]:
     per_shard_tiles = max(1, round(mib * 1024 * 1024 / CHIPS_PER_STAGE / 4 / (32 * 32)))
     rows_in_tiles = max(1, round(per_shard_tiles**0.5))
     cols_in_tiles = max(1, round(per_shard_tiles / rows_in_tiles))
-    return (1, 1, rows_in_tiles * 32 * STAGES, cols_in_tiles * 32 * TP)
+    return (1, 1, rows_in_tiles * 32 * PARENT_SHAPE[0], cols_in_tiles * 32 * PARENT_SHAPE[1])
 
 
 def on_parent(host: torch.Tensor, parent: Any) -> Any:
-    """``host`` sharded (rows over the stages, columns over TP) on the parent, fp32 TILE DRAM.
+    """``host`` sharded over the parent's own (4,8) grid, dim 2 by row and dim 3 by column, fp32 TILE DRAM.
+
+    Over the **parent**, not over a stage: a boundary moves the shards of one
+    stage, but the tensor the shards live in spans every chip, and sharding it
+    (STAGES, TP) left 16 of the 32 chips empty once a stage stopped being a row.
 
     Interleaved, not sharded memory: point_to_point rejects a sharded config
     (point_to_point_device_op.cpp:103).
@@ -171,7 +175,7 @@ def on_parent(host: torch.Tensor, parent: Any) -> Any:
         dtype=ttnn.float32,
         layout=ttnn.TILE_LAYOUT,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        mesh_mapper=ttnn.ShardTensor2dMesh(parent, (STAGES, TP), dims=(2, 3)),
+        mesh_mapper=ttnn.ShardTensor2dMesh(parent, PARENT_SHAPE, dims=(2, 3)),
     )
 
 
@@ -431,7 +435,10 @@ def test_v41_pp4_carve(mesh_device: Any, device_params: Any, pp4_stage_meshes: l
     ttnn.synchronize_device(mesh_device)
     logger.info("reading the source's 32 shards back to the host...")
     sent = shards(source)
-    assert len(sent) == STAGES * TP
+    assert len(sent) == PARENT_SHAPE[0] * PARENT_SHAPE[1], (
+        f"{len(sent)} device tensors for a {PARENT_SHAPE} parent: the payload is sharded over the parent, "
+        "not over a stage"
+    )
     logger.info(f"setup done: {len(sent)} shards read; boundaries to carry: {BOUNDARIES}")
 
     if PATTERNS:
