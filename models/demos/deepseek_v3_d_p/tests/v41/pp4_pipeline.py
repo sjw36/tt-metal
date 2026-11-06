@@ -103,7 +103,10 @@ class Boundary:
             receiver_worker_cores=_WORKERS,
             socket_buffer_type=ttnn.BufferType.L1,
             metadata_size_bytes=0,
-            share_fabric_links=False,
+            # Leased, not owned: an OWN-mode pair holds its fabric link for good, and the stage's own collectives
+            # then never get it (a run waited forever in the first distributed RMS norm once ten pairs were
+            # open). The in-tree prefill runner leases too (models/demos/common/prefill/runners).
+            share_fabric_links=True,
         )
         elem = {ttnn.float32: 4, ttnn.uint32: 4, ttnn.bfloat16: 2}.get(dtype, 0)
         n = 1
@@ -121,7 +124,17 @@ class Boundary:
         consume it before this pair carries again)."""
         sender, receiver = self._pair(name, t, kind)
         ttnn.experimental.deepseek_prefill.outbound_socket_service_sync(sender, t)
-        return ttnn.experimental.deepseek_prefill.inbound_socket_service_sync(receiver)[0]
+        # Lease the links for exactly this transfer, with no collective of either stage in flight: the sending
+        # service forwards only once the outbound op (queued behind the stage's layers) marks the data ready, and
+        # the receiving stage is drained before its link is granted. Both leases are reclaimed before the host
+        # issues anything else, so the next stage's collectives find the links free. Serial, and correct first.
+        ttnn.synchronize_device(self.receiver)
+        sender.release_fabric_links()
+        receiver.release_fabric_links()
+        got = ttnn.experimental.deepseek_prefill.inbound_socket_service_sync(receiver)[0]
+        sender.wait_for_fabric_links()
+        receiver.wait_for_fabric_links()
+        return got
 
     def close(self) -> None:
         for name in list(self.pairs):
