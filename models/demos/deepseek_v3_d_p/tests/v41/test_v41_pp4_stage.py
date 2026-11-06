@@ -60,6 +60,13 @@ from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.v41.weights import resolve_checkpoint
 
 CUT = os.environ.get("V41_PP4_CUT", "literal")
+# A diagnostic override of the stage's layer list, for shaking the harness out
+# before it commits to a real stage. A ten-layer stage converts its routed
+# experts for a new (1,8) cache key first, 1 to 2 minutes and ~14.4 GB a layer
+# cold, so the first run of a new harness uses one or two layers and a short
+# chunk. A run that sets this is diagnostic and is NOT a cut measurement: say so
+# in the action, and never compare the cuts on an overridden layer list.
+LAYERS_OVERRIDE = os.environ.get("V41_PP4_LAYERS", "")
 STAGE = int(os.environ.get("V41_PP4_STAGE", 0))
 SEQ = int(os.environ.get("V41_PP4_SEQ", 10240))
 CHUNK = int(os.environ.get("V41_PP4_CHUNK", 10240))
@@ -72,6 +79,20 @@ OUT = os.environ.get("V41_PP4_OUT")
 def test_v41_pp4_stage(mesh_device, device_params):
     """Build one stage of one cut on its child mesh and time a chunk through its layers."""
     layers = cut_layers(CUT, STAGE)
+    if LAYERS_OVERRIDE:
+        layers = sorted(
+            {
+                int(x)
+                for part in LAYERS_OVERRIDE.split(",")
+                if part.strip()
+                for x in (range(int(part.split("-")[0]), int(part.split("-")[1]) + 1) if "-" in part else [int(part)])
+            }
+        )
+        assert layers and all(0 <= n < C.NUM_LAYERS for n in layers), layers
+        logger.warning(
+            f"V41_PP4_LAYERS overrides cut {CUT} stage {STAGE}: running layers {layers}. "
+            "This is a DIAGNOSTIC run and not a measurement of the cut."
+        )
     ckpt = resolve_checkpoint()
     if ckpt is None:
         pytest.skip("V4.1 checkpoint shards not downloaded")
@@ -85,6 +106,7 @@ def test_v41_pp4_stage(mesh_device, device_params):
 
     result = {
         "label": "PP4_ONE_STAGE_untraced_isolated_timing_and_capacity_not_numerics",
+        "layers_overridden": bool(LAYERS_OVERRIDE),
         "cut": CUT,
         "stage": STAGE,
         "layers": layers,
