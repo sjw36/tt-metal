@@ -19,6 +19,11 @@ carried by ttnn.D2DStreamService child to child.
 * ``V41_PP4_OUT``          JSON destination
 * ``V41_PP4_DUMP``         ``torch.save`` destination for the scored logits and the final stream and pre-mix (fp32,
                            on the host), so two runs -- two cuts in two processes -- can be compared bit for bit
+* ``V41_PP4_TEXT_REPEAT``  1: a sequence longer than the text (A Tale of Two Cities, ~180K tokens) is the text's
+                           first 150,000 tokens repeated (a long-context run; the scored positions are then a
+                           copy of earlier text, and the accuracy a copy-task share, not the memorized text's)
+* ``V41_PP4_CHECK_CROSSING``  1: every carried selection (top-k and candidate list) read back on both stages and
+                           compared chip by chip, bit for bit (pp4_pipeline); the records are in the result
 
 Expert routing and everything else run on the real stream here: unlike the stage harness, every stage after the
 first is fed what the stage before it produced.
@@ -59,6 +64,8 @@ TIMED = os.environ.get("V41_PP4_TIMED", "0") == "1"
 REPEATS = int(os.environ.get("V41_PP4_REPEATS", 1))
 OUT = os.environ.get("V41_PP4_OUT")
 DUMP = os.environ.get("V41_PP4_DUMP")
+TEXT_REPEAT = os.environ.get("V41_PP4_TEXT_REPEAT", "0") == "1"
+TEXT_BASE = 150000  # tokens of the text taken as the repeated unit (it has ~180K)
 
 
 def parse_stages(spec: str) -> list[list[int]]:
@@ -100,7 +107,11 @@ def test_v41_pp4_pipeline(mesh_device, device_params):
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(orc.HF_SNAPSHOT)
-    tokens = orc.text_tokens(SEQ)[0]
+    if TEXT_REPEAT and SEQ > TEXT_BASE:
+        base = orc.text_tokens(TEXT_BASE)[0]
+        tokens = base.repeat(-(-SEQ // TEXT_BASE))[:SEQ]
+    else:
+        tokens = orc.text_tokens(SEQ)[0]
     top = ckpt.read(["embed.weight", "norm.weight", "head.weight"])
     max_seq = -(-SEQ // CHUNK) * CHUNK
     result = {
@@ -113,6 +124,8 @@ def test_v41_pp4_pipeline(mesh_device, device_params):
         "timed": TIMED,
         "plan": stage_plan(per_stage),
         "transport": "ttnn.D2DStreamService child to child",
+        "text_repeat": TEXT_REPEAT,
+        "check_crossing": os.environ.get("V41_PP4_CHECK_CROSSING", "0") == "1",
     }
     meshes = carve_stages(mesh_device)
     root = weight_cache_dir(orc.real_spec(tuple(flat), SEQ, checkpoint=ckpt.root), meshes[0].shape)
@@ -160,6 +173,13 @@ def test_v41_pp4_pipeline(mesh_device, device_params):
             logger.info(f"pipeline rep {rep}: {rec}")
         result["runs"] = runs
         result["boundary_pairs"] = [dict(b.bytes) for b in pipe.boundaries]
+        result["selection_columns"] = [{k: list(v) for k, v in c.items()} for c in pipe.sel_cols]
+        if pipe.crossing_checks:
+            result["crossing_checks"] = pipe.crossing_checks
+            result["crossing_checks_all_equal"] = all(
+                v["equal"] for rec in pipe.crossing_checks for v in rec.values() if isinstance(v, dict)
+            )
+            result["crossing_checks_with_list"] = sum("cand" in rec for rec in pipe.crossing_checks)
         result["dram_after_prefill_bytes"] = [dram_bytes(m) for m in meshes[: len(per_stage)]]
         last = meshes[len(per_stage) - 1]
         x, pre = stream_to_host(final["x"], last), stream_to_host(final["pre"], last)

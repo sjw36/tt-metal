@@ -16,16 +16,24 @@ What crosses a boundary b -> b+1 is read from the implementation, not from a tab
   replica (PP4StageState) -- and that source's index-K cache when an index source of the next stage scores it;
 * the top-k an index source of this stage published, when the next stage's leading consumers reuse it
   (external_topk_source).
-* The candidate source's CandidateBlocks, which hold no tensor (``ids`` None) while every visible block is a
-  candidate -- every length up to CANDIDATE_TOPK_BLOCKS x CANDIDATE_BLOCK_SIZE compressed rows, so every graded
-  length but the longest: a real candidate list across a boundary raises rather than being dropped.
+* the candidate source's published candidate list, across every boundary between the stage that runs the
+  candidate source and the last stage with a candidate index source (``candidates`` in the plan; the literal cut's
+  2 -> 3: source 20's list, read by L32 and L36). While every visible block is a candidate (at most
+  CANDIDATE_TOPK_BLOCKS x CANDIDATE_BLOCK_SIZE = 16,384 compressed rows) ``CandidateBlocks.ids`` is None and the
+  object crosses as it is, holding no tensor. Past that it is ``ids`` [1, 1, S/(sp*tp), CANDIDATE_TOPK_BLOCKS]
+  uint32 row-major, the queries' head->sequence layout, which is the same on both stages: it rides in the
+  boundary's uint32 selection pair (``sel``) beside the top-k, at fixed columns, and is sliced back on the next
+  stage (copies: exact). The top-k and the list share one pair because a chip offers 7 claimable service cores and
+  each pair claims one on every chip of both stages; literal stage 2 already uses all 7.
 
-Each carried quantity is its own D2D pair (a pair is one fixed spec), created at the first chunk. Untraced: the
+Each carried quantity is its own D2D pair (a pair is one fixed spec), created before any traffic, except the
+selection pair, which packs the top-k and the candidate list of a boundary that carries both. Untraced: the
 host issues every stage in turn and the device overlaps what the queues allow. Correctness is judged against the
 same layer schedule run unsplit on one stage's mesh (``prefill_reference``), bit for bit, and at full depth by
 next-token accuracy on the real text.
 """
 
+import os
 import time
 from typing import Any, Sequence
 
@@ -34,6 +42,7 @@ from loguru import logger
 
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41_flash_config import DeepSeekV41FlashConfig as C
+from models.demos.deepseek_v3_d_p.tt.v41.indexer import CandidateBlocks
 from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import (
     PP4Stage,
     external_sources,
@@ -44,6 +53,29 @@ from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand
 
 _WORKERS = ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 1))
 _FIFO = 16384
+# V41_PP4_CHECK_CROSSING=1: after each carry of a selection, read what was sent and what arrived to the host and
+# compare them bit for bit, chip by chip (a unit check of the crossing inside a real pipeline; costs host reads)
+CHECK_CROSSING = os.environ.get("V41_PP4_CHECK_CROSSING", "0") == "1"
+
+
+def selection_columns(plan: dict) -> dict[str, tuple[int, int]]:
+    """The uint32 selection pair's column ranges at a boundary that carries the candidate list: the top-k first
+    (when the boundary carries one), then the CANDIDATE_TOPK_BLOCKS ids. Empty when the boundary carries no list
+    (its top-k, if any, then crosses in its own ``topk`` pair as before)."""
+    if not plan["candidates"]:
+        return {}
+    cols, a = {}, 0
+    if plan["topk"] is not None:
+        cols["topk"] = (0, C.INDEX_TOPK)
+        a = C.INDEX_TOPK
+    cols["cand"] = (a, a + C.CANDIDATE_TOPK_BLOCKS)
+    return cols
+
+
+def chip_tensors(t: Any) -> torch.Tensor:
+    """Every chip's local tensor of ``t``, stacked in the mesh's device order on the host, for a bit-for-bit
+    comparison (the D2D pair carries chip (r, c) of one stage to chip (r, c) of the next)."""
+    return torch.stack([ttnn.to_torch(d) for d in ttnn.get_device_tensors(t)])
 
 
 def _placements(kind: str) -> list[Any]:
@@ -148,9 +180,14 @@ def stage_plan(layers_per_stage: Sequence[Sequence[int]]) -> list[dict[str, Any]
     """Per boundary b -> b+1, what crosses: the KV sources (and which need their index-K) and the top-k source.
 
     Every crossing must be produced in the stage right before its consumer, as it is under both declared cuts; a
-    schedule that would need a crossing to skip a stage is rejected here rather than silently starved.
+    schedule that would need a crossing to skip a stage is rejected here rather than silently starved. The
+    candidate list is the exception that may pass through: it crosses every boundary from the stage that runs the
+    candidate source to the last stage holding a candidate index source (``candidates``), since only the source
+    writes it and a stage in between forwards what it received.
     """
     plan = []
+    src = C.CANDIDATE_SOURCE_LAYER
+    consumers = [l for l in C.INDEX_SOURCE_LAYERS if 0 <= src < l]
     for b in range(len(layers_per_stage) - 1):
         nxt = list(layers_per_stage[b + 1])
         here = set(layers_per_stage[b])
@@ -164,7 +201,12 @@ def stage_plan(layers_per_stage: Sequence[Sequence[int]]) -> list[dict[str, Any]
             last = [l for l in layers_per_stage[b] if l in C.INDEX_SOURCE_LAYERS][-1]
             assert last == topk, f"stage {b} ends on index source {last}, stage {b + 1} needs {topk}'s top-k"
         needs_candidates = any(l in C.INDEX_SOURCE_LAYERS and l > C.CANDIDATE_SOURCE_LAYER for l in nxt)
-        plan.append({"kv": kv, "index_k": idx, "topk": topk, "candidates_possible": needs_candidates})
+        before = {l for st in layers_per_stage[: b + 1] for l in st}
+        after = {l for st in layers_per_stage[b + 1 :] for l in st}
+        carries = src in before and any(l in after for l in consumers)
+        plan.append(
+            {"kv": kv, "index_k": idx, "topk": topk, "candidates_possible": needs_candidates, "candidates": carries}
+        )
     return plan
 
 
@@ -182,6 +224,9 @@ class PP4Pipeline:
         ]
         self.boundaries = [Boundary(meshes[b], meshes[b + 1], b) for b in range(n - 1)]
         self._topk_wide: dict[int, Any] = {}
+        self._sel_wide: dict[int, Any] = {}
+        self.sel_cols = [selection_columns(p) for p in self.plan]
+        self.crossing_checks: list[dict] = []  # V41_PP4_CHECK_CROSSING: one record a carried selection
         self.decode_envelopes: dict[int, dict[str, Any]] = {}
         self._open_pairs()
         self.stage_s: list[list[float]] = [[] for _ in range(n)]  # per stage, per chunk: issue + device, synced
@@ -203,7 +248,20 @@ class PP4Pipeline:
             for source in plan["index_k"]:
                 t = probe.index_k[source]
                 bd.open(f"index_k{source}", tuple(t.shape), t.dtype, t.layout, "replicated")
-            if plan["topk"] is not None:
+            cols = self.sel_cols[b]
+            if cols:
+                # the top-k (if any) and the candidate list, side by side in one uint32 pair (the service-core
+                # budget: the module docstring), written into this fixed sender buffer and sliced back after
+                shape = (1, 1, st.chunk // (sp * tp), max(e for _, e in cols.values()))
+                bd.open("sel", shape, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, "sharded")
+                self._sel_wide[b] = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape(list(shape)),
+                    ttnn.uint32,
+                    ttnn.ROW_MAJOR_LAYOUT,
+                    self.stages[b].mesh_device,
+                    ttnn.DRAM_MEMORY_CONFIG,
+                )
+            elif plan["topk"] is not None:
                 shape = (1, 1, st.chunk // (sp * tp), C.INDEX_TOPK)
                 bd.open("topk", shape, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, "sharded")
                 self._topk_wide[b] = ttnn.allocate_tensor_on_device(
@@ -229,7 +287,9 @@ class PP4Pipeline:
             for source in plan["index_k"]:
                 t = probe.index_k[source]
                 env[f"index_k{source}"] = ttnn.allocate_tensor_on_device(t.spec, mesh)
-            if plan["topk"] is not None:
+            if self.sel_cols[b]:
+                env["sel"] = self._sel_wide[b]
+            elif plan["topk"] is not None:
                 env["topk"] = self._topk_wide[b]
             self.decode_envelopes[b] = env
             del probe
@@ -295,7 +355,9 @@ class PP4Pipeline:
             ttnn.copy(bd.carry(f"kv{source}", state.kv[source], "replicated"), nxt.kv[source])
         for source in plan["index_k"]:
             ttnn.copy(bd.carry(f"index_k{source}", state.index_k[source], "replicated"), nxt.index_k[source])
-        if plan["topk"] is not None:
+        if self.sel_cols[b]:
+            self._carry_selection(b, state, nxt)
+        elif plan["topk"] is not None:
             # a short prompt's source has fewer visible rows than INDEX_TOPK and publishes a narrower top-k: it is
             # written into the pair's fixed-width buffer, carried, and sliced back to its own width (copies: exact)
             topk = state.selection["topk"]
@@ -311,15 +373,9 @@ class PP4Pipeline:
             else:
                 nxt.selection["topk"] = ttnn.clone(bd.carry("topk", topk, "sharded"))
         candidates = state.selection.get("candidates")
-        if plan["candidates_possible"] and candidates is not None:
-            # CandidateBlocks.ids is None while every visible block is a candidate (at most CANDIDATE_TOPK_BLOCKS
-            # of them): the object then holds no device tensor and crosses as it is. A real candidate list is a
-            # per-query tensor this pipeline does not carry yet, so it stops rather than drops it.
-            if candidates.ids is not None:
-                raise NotImplementedError(
-                    f"boundary {b}->{b + 1}: the candidate source published a candidate list and the next stage's "
-                    "index sources need it; this pipeline does not carry it yet"
-                )
+        if plan["candidates_possible"] and not plan["candidates"] and candidates is not None:
+            # a next stage with candidate index sources that runs the candidate source itself: nothing crosses
+            assert candidates.ids is None, f"boundary {b}->{b + 1}: a candidate list the plan does not carry"
             nxt.selection["candidates"] = candidates
         rows, width = int(x.shape[-2]), int(x.shape[-1])
         padded = ttnn.pad(pre, [(0, 0), (0, 0), (0, 0), (0, ttnn.TILE_SIZE - C.HC_MULT)], 0.0)
@@ -330,6 +386,56 @@ class PP4Pipeline:
         ttnn.deallocate(padded)
         ttnn.deallocate(xp)
         return x_next, pre_next
+
+    def _carry_selection(self, b: int, state: Any, nxt: Any) -> None:
+        """The selection pair of a boundary that carries the candidate list: the top-k (narrower ones padded into
+        their columns, as the ``topk`` pair does) and, when the candidate source published one this chunk, the list
+        ``ids``, written into the fixed sender buffer at their columns, carried, and sliced back (copies: exact). A
+        chunk whose every visible block is a candidate publishes ``CandidateBlocks(None)``, which crosses as the
+        object it is; the pair then carries the top-k and stale columns nobody reads."""
+        bd, plan, cols, wide = self.boundaries[b], self.plan[b], self.sel_cols[b], self._sel_wide[b]
+        rows = int(wide.shape[-2])
+        sent = {}
+        if plan["topk"] is not None:
+            topk = state.selection["topk"]
+            r, w = int(topk.shape[-2]), int(topk.shape[-1])
+            a, e = cols["topk"]
+            assert r == rows and w <= e - a, (tuple(topk.shape), tuple(wide.shape))
+            ttnn.experimental.slice_write(topk, wide, [0, 0, 0, a], [1, 1, r, a + w], [1, 1, 1, 1])
+            sent["topk"] = (topk, a, w)
+        candidates = state.selection.get("candidates")
+        live = candidates is not None and candidates.ids is not None
+        if live:
+            ids = candidates.ids
+            a, e = cols["cand"]
+            assert tuple(ids.shape) == (1, 1, rows, e - a), (tuple(ids.shape), rows, e - a)
+            ttnn.experimental.slice_write(ids, wide, [0, 0, 0, a], [1, 1, rows, e], [1, 1, 1, 1])
+            sent["cand"] = (ids, a, e - a)
+        got = bd.carry("sel", wide, "sharded")
+        recv = {name: ttnn.slice(got, [0, 0, 0, a], [1, 1, rows, a + w]) for name, (_, a, w) in sent.items()}
+        if "topk" in recv:
+            nxt.selection["topk"] = recv["topk"]
+        if live:
+            nxt.selection["candidates"] = CandidateBlocks(recv["cand"])
+        elif candidates is not None:
+            nxt.selection["candidates"] = candidates  # CandidateBlocks(None): no tensor to carry
+        if CHECK_CROSSING:
+            self._check(b, sent, recv, "prefill")
+
+    def _check(self, b: int, sent: dict, recv: dict, phase: str) -> None:
+        """V41_PP4_CHECK_CROSSING: what left stage b and what arrived on stage b+1, every chip, bit for bit."""
+        rec = {"boundary": b, "phase": phase}
+        for name, (t, _, _) in sent.items():
+            a, z = chip_tensors(t), chip_tensors(recv[name])
+            rec[name] = {
+                "shape": list(a.shape),
+                "equal": bool(torch.equal(a, z)),
+                "sentinels": int((a.to(torch.int64) & 0xFFFFFFFF).eq(0xFFFFFFFF).sum()),
+                "distinct": int(a.unique().numel()),
+            }
+        self.crossing_checks.append(rec)
+        logger.info(f"crossing check: {rec}")
+        assert all(v["equal"] for k, v in rec.items() if isinstance(v, dict)), rec
 
     def carry_decode(self, b: int, outb: dict) -> dict:
         """Boundary b -> b+1 of a decode step: ``outb`` (pp4_decode.StageDecoder's out-buffers: ``x``, ``pre``
@@ -345,16 +451,33 @@ class PP4Pipeline:
             "x": ttnn.slice(got, [0, 0, 0, 0], [1, 1, rows, width]),
             "pre": ttnn.slice(got, [0, 0, 0, width], [1, 1, rows, width + ttnn.TILE_SIZE]),
         }
+        cols = self.sel_cols[b]
+        groups: dict[str, list] = {}  # envelope (its pair's name) -> the out-buffers it carries, at their columns
         for name, t in outb.items():
             if name in ("x", "pre"):
                 continue
-            key = "topk" if name == "topk" else ("kv" + name[4:] if name.startswith("rows") else "index_k" + name[4:])
-            r, w = int(t.shape[-2]), int(t.shape[-1])
+            if name in cols:  # the top-k and the candidate list, in the selection pair
+                key, (a, e) = "sel", cols[name]
+                assert int(t.shape[-1]) == e - a, (name, tuple(t.shape), cols)
+            else:
+                key = "topk" if name == "topk" else ("kv" + name[4:] if name.startswith("rows") else "index_k" + name[4:])
+                a = 0
+            groups.setdefault(key, []).append((name, t, a))
+        sent, recv = {}, {}
+        for key, items in groups.items():
             buf = env[key]
-            assert w == int(buf.shape[-1]) and r <= int(buf.shape[-2]), (name, tuple(t.shape), tuple(buf.shape))
-            ttnn.experimental.slice_write(t, buf, [0, 0, 0, 0], [1, 1, r, w], [1, 1, 1, 1])
-            got = bd.carry(key, buf, "sharded" if key == "topk" else "replicated")
-            out[name] = ttnn.slice(got, [0, 0, 0, 0], [1, 1, r, w])
+            for name, t, a in items:
+                r, w = int(t.shape[-2]), int(t.shape[-1])
+                assert (key == "sel" or w == int(buf.shape[-1])) and r <= int(buf.shape[-2]), (name, t.shape, buf.shape)
+                ttnn.experimental.slice_write(t, buf, [0, 0, 0, a], [1, 1, r, a + w], [1, 1, 1, 1])
+            got = bd.carry(key, buf, "sharded" if key in ("topk", "sel") else "replicated")
+            for name, t, a in items:
+                r, w = int(t.shape[-2]), int(t.shape[-1])
+                out[name] = ttnn.slice(got, [0, 0, 0, a], [1, 1, r, a + w])
+                if key == "sel":
+                    sent[name], recv[name] = (t, a, w), out[name]
+        if CHECK_CROSSING and sent:
+            self._check(b, sent, recv, "decode")
         return out
 
     @staticmethod

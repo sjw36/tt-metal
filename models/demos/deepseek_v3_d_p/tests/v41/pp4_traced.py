@@ -9,7 +9,7 @@ layers for each chunk of a prompt of one length, as tt/v41/transformer.V41Prefil
 buffers. What a captured graph reads or writes is allocated before the first capture on its mesh (the validate
 skill's trace rules): the stage states (and in them the consumer's replicas of another stage's sources), the
 token and Engram buffers, and, on every stage past the first, the in-buffers the boundary's carry is copied into
-(the stream, the pre-mix and a carried top-k). The carries, the staging and the head stay untraced, between
+(the stream, the pre-mix, a carried top-k and a carried candidate list). The carries, the staging and the head stay untraced, between
 replays, and touch only those fixed tensors or transients consumed before the next replay on their mesh.
 
 Three schedules over the same captures:
@@ -38,6 +38,7 @@ import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41_flash_config import DeepSeekV41FlashConfig as C
 from models.demos.deepseek_v3_d_p.tests.v41.pp4_pipeline import PP4Pipeline
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand
+from models.demos.deepseek_v3_d_p.tt.v41.indexer import CandidateBlocks
 from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
 
 
@@ -57,6 +58,7 @@ class TracedPipeline:
         self.x_in: list[Any] = [None] * n
         self.pre_in: list[Any] = [None] * n
         self.topk_in: list[Any] = [None] * n
+        self.cand_in: list[Any] = [None] * n  # the candidate list's ids, where a boundary carries one
         self.controllers: list[list[Any]] = [[None] * self.chunks for _ in range(n)]
         self.outputs: list[list[Any]] = [[None] * self.chunks for _ in range(n)]
         self.selection: list[list[Any]] = [[None] * self.chunks for _ in range(n)]
@@ -147,6 +149,15 @@ class TracedPipeline:
                 self.topk_in[b + 1] = ttnn.allocate_tensor_on_device(topk.spec, mesh)
             ttnn.copy(topk, self.topk_in[b + 1])
             nxt_state.selection["topk"] = self.topk_in[b + 1]
+        cand = nxt_state.selection.get("candidates")
+        if cand is not None and cand.ids is not None and cand.ids is not self.cand_in[b + 1]:
+            # a chunk past CANDIDATE_TOPK_BLOCKS blocks: the list the pipeline carried, into its fixed in-buffer (the
+            # first such chunk allocates it, in the eager run before any capture; a prompt's chunks before it read
+            # CandidateBlocks(None), which holds no tensor)
+            if self.cand_in[b + 1] is None:
+                self.cand_in[b + 1] = ttnn.allocate_tensor_on_device(cand.ids.spec, mesh)
+            ttnn.copy(cand.ids, self.cand_in[b + 1])
+            nxt_state.selection["candidates"] = CandidateBlocks(self.cand_in[b + 1])
         if timed:
             ttnn.synchronize_device(mesh)
             self.boundary_s[b].append(time.perf_counter() - t0)
