@@ -13,6 +13,9 @@ token, the validate skill's full-depth decode check.
 * ``V41_PP4_STEPS``  decode steps (32); ``V41_PP4_DEC_TRACE`` 1: each stage's step captured after two eager steps
   and replayed (the in-buffers are refreshed between replays)
 * ``V41_PP4_OUT``  JSON destination
+* ``V41_PP4_DEC_DUMP``  ``torch.save`` destination for every step's logits of one slot a mesh row (slots 0 and
+  ``USERS``, fp32 on the host) and every slot's argmax, so two runs in two processes (a bf16 and a bfp8 pool) can
+  be compared on the logits themselves
 """
 
 import json
@@ -20,6 +23,7 @@ import os
 import time
 
 import pytest
+import torch
 from loguru import logger
 
 import ttnn
@@ -47,6 +51,7 @@ USERS = int(os.environ.get("V41_PP4_USERS_PER_RANK", 4))
 STEPS = int(os.environ.get("V41_PP4_STEPS", 32))
 TRACE = os.environ.get("V41_PP4_DEC_TRACE", "0") == "1"
 OUT = os.environ.get("V41_PP4_OUT")
+DUMP = os.environ.get("V41_PP4_DEC_DUMP")
 
 
 @pytest.mark.timeout(int(os.environ.get("V41_PP4_TIMEOUT", 3 * 3600)))
@@ -72,6 +77,7 @@ def test_v41_pp4_decode(mesh_device, device_params):
         "slots_per_stage": 2 * USERS,
         "steps": STEPS,
         "trace": TRACE,
+        "pool_kv_format": os.environ.get("TT_V41_POOL_KV_FORMAT", "") or "the states'",
     }
 
     def build(mesh, layers, embedding, head):
@@ -106,6 +112,8 @@ def test_v41_pp4_decode(mesh_device, device_params):
         result["join_s"] = round(time.time() - t0, 2)
         result["dram_after_join_bytes"] = [dram_bytes(m) for m in meshes]
         steps, hits = [], 0
+        dump_slots = sorted({0, USERS})
+        dump = {"slots": dump_slots, "logits": [], "argmax": [], "targets": []}
         for t in range(STEPS):
             tokens = {slot: int(text[PROMPT + t]) for slot in slots}
             stage_s, hand_s, modes, recv = [], [], [], None
@@ -129,6 +137,10 @@ def test_v41_pp4_decode(mesh_device, device_params):
             argmax = {slot: int(out[slot].argmax()) for slot in slots}
             hit = sum(a == target for a in argmax.values()) / len(slots)
             hits += hit
+            if DUMP:
+                dump["logits"].append(torch.stack([out[s].float().reshape(-1) for s in dump_slots]))
+                dump["argmax"].append([argmax[s] for s in slots])
+                dump["targets"].append(target)
             rec = {
                 "t": t,
                 "modes": modes,
@@ -141,6 +153,17 @@ def test_v41_pp4_decode(mesh_device, device_params):
             steps.append(rec)
             logger.info(f"pp4 decode step {t}: {rec}")
         result["steps_record"] = steps
+        if DUMP:
+            os.makedirs(os.path.dirname(DUMP) or ".", exist_ok=True)
+            torch.save(
+                {
+                    **dump,
+                    "logits": torch.stack(dump["logits"]),
+                    "pool_kv_format": os.environ.get("TT_V41_POOL_KV_FORMAT", ""),
+                },
+                DUMP,
+            )
+            result["dump"] = DUMP
         result["book_top1"] = round(hits / STEPS, 4)
         steady = steps[4:] if len(steps) > 4 else steps
         med = lambda v: sorted(v)[len(v) // 2]
