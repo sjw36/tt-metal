@@ -228,6 +228,15 @@ def test_v41_pp4_decode(mesh_device, device_params):
         result["median_handoff_s"] = [med([r["handoff_s"][b] for r in steady]) for b in range(STAGES - 1)]
         result["median_interval_s"] = med([r["interval_s"] for r in steady])
         result["pairs"] = [dict(b.bytes) for b in pipe.boundaries]
+        result["candidate_list_live"] = [dec.cand_live for dec in decs]
+        result["candidate_buffers"] = [sorted(n for n in ("cand",) if n in dec.inb or n in dec.outb) for dec in decs]
+        if pipe.crossing_checks:
+            result["crossing_checks_all_equal"] = all(
+                v["equal"] for rec in pipe.crossing_checks for v in rec.values() if isinstance(v, dict)
+            )
+            result["crossing_checks"] = len(pipe.crossing_checks)
+            result["crossing_checks_with_list"] = sum("cand" in rec for rec in pipe.crossing_checks)
+            result["crossing_check_last"] = pipe.crossing_checks[-1]
         logger.info("V41_PP4_DECODE_RESULT " + json.dumps({k: v for k, v in result.items() if k != "steps_record"}))
         if OUT:
             save_json(OUT, result)

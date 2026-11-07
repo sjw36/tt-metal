@@ -21,8 +21,15 @@ What crosses a boundary b -> b+1 each token, read from the implementation as the
   slot layouts differ, so the rows are re-scattered, never copied);
 * the top-k the stage's last index source published, ``[1, 1, 32, INDEX_TOPK]`` uint32, when the next stage's
   leading consumers reuse it;
-* the candidate selection holds no tensor at the contexts this harness runs (fewer blocks than the candidate
-  budget); a real candidate list stops the step rather than being dropped.
+* the candidate list the candidate source published for each user, across every boundary the plan's
+  ``candidates`` names (literal: 2 -> 3, read by L32 and L36). A pool whose candidate source holds more than
+  CANDIDATE_TOPK_BLOCKS blocks a slot (16,384 rows, so every pool past ~16K tokens a slot, whatever the prompt)
+  publishes a real list at every step: user ``u``'s ``[1, 1, 1, CANDIDATE_TOPK_BLOCKS]`` uint32 ids (the source's
+  own row of its tile when it scores the whole tile) are written into row ``u`` of the out-buffer ``cand``
+  ``[1, 1, 32, CANDIDATE_TOPK_BLOCKS]`` inside the step, the buffer crosses in the boundary's selection pair beside
+  the top-k (pp4_pipeline.carry_decode), and the next stage's step reads user ``u``'s list as row ``u`` of its
+  in-buffer, so a traced step carries it with no host work. A smaller pool publishes ``CandidateBlocks(None)``
+  (every block a candidate), which holds no tensor and is handed over as the object (``candidates_in``).
 
 Every stage is stepped with the same slots and tokens, so positions, ring slots and write indices stay in lockstep.
 """
@@ -35,6 +42,7 @@ from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand
 from models.demos.deepseek_v3_d_p.tt.v41 import batch_decode as bd
 from models.demos.deepseek_v3_d_p.tt.v41.batch_decode import TtV41BatchDecoder
 from models.demos.deepseek_v3_d_p.tt.v41.decode import ROWS
+from models.demos.deepseek_v3_d_p.tt.v41.indexer import CandidateBlocks
 from models.demos.deepseek_v3_d_p.tt.v41.pool import from_bfp8_rows, is_bfp8_rows, to_bfp8_rows
 
 # the source rows a step writes, copied out for the next stage: id(pool.kv[src]) -> (decoder, comp key, buffer)
@@ -83,6 +91,13 @@ class StageDecoder(TtV41BatchDecoder):
         self.plan_in, self.plan_out = plan_in, plan_out
         self.stepping = False
         self.candidates_out = None
+        # whether this pool's candidate source publishes a real list at every step (its score is a slot's cap + 32
+        # rows wide, TtV41BatchDecoder._index): decided by the pool, the same on every stage (one max_seq)
+        src = C.CANDIDATE_SOURCE_LAYER
+        self.cand_live = (
+            src in self.pool.slots
+            and (self.pool.slots[src].cap + 32) // C.CANDIDATE_BLOCK_SIZE > C.CANDIDATE_TOPK_BLOCKS
+        )
         width = C.HC_MULT * C.EMB_SIZE // tp
         # the crossing rows' buffers: the pool's row format, except a BFP8_ROWS pool's rows cross as bf16 rows
         self.bfp8_rows = self.pool.kv_format.rows_per_row > 1
@@ -101,6 +116,8 @@ class StageDecoder(TtV41BatchDecoder):
                 b[f"keys{src}"] = _alloc(mesh, (1, 1, ROWS, C.INDEX_HEAD_DIM), ttnn.bfloat16, rm)
             if plan["topk"] is not None:
                 b["topk"] = _alloc(mesh, (1, 1, ROWS, C.INDEX_TOPK), ttnn.uint32, rm)
+            if plan["candidates"] and self.cand_live:
+                b["cand"] = _alloc(mesh, (1, 1, ROWS, C.CANDIDATE_TOPK_BLOCKS), ttnn.uint32, rm)
             return b
 
         self.inb = buffers(plan_in) if plan_in is not None else {}
@@ -158,7 +175,13 @@ class StageDecoder(TtV41BatchDecoder):
                     )
             if self.plan_in["topk"] is not None:
                 selection["topk"] = self.inb["topk"]
-            if self.candidates_in is not None:
+            if "cand" in self.inb:
+                # every user's carried list, row u of the in-buffer (slices inside the step: trace-safe)
+                k, ids = C.CANDIDATE_TOPK_BLOCKS, self.inb["cand"]
+                selection["candidates"] = {
+                    u: CandidateBlocks(ttnn.slice(ids, [0, 0, u, 0], [1, 1, u + 1, k])) for u in range(self.users)
+                }
+            elif self.candidates_in is not None:
                 selection["candidates"] = self.candidates_in
         self.stepping = True
         try:
@@ -182,8 +205,18 @@ class StageDecoder(TtV41BatchDecoder):
             if self.plan_out["topk"] is not None:
                 ttnn.copy(selection["topk"], self.outb["topk"])
             candidates = selection.get("candidates")
-            if self.plan_out["candidates_possible"] and not _empty(candidates):
-                raise NotImplementedError("a real candidate list across a decode boundary is not carried yet")
+            if self.plan_out["candidates"]:
+                live = not _empty(candidates)
+                assert live == ("cand" in self.outb), (
+                    f"the step published {'a' if live else 'no'} candidate list against a pool sized for "
+                    f"{'one' if 'cand' in self.outb else 'none'}"
+                )
+                if live:
+                    k, out = C.CANDIDATE_TOPK_BLOCKS, self.outb["cand"]
+                    for u in range(self.users):
+                        ids = candidates[u].ids  # [1, 1, 1, k] (single query) or the tile's [1, 1, ROWS, k]
+                        row = ids if int(ids.shape[2]) == 1 else ttnn.slice(ids, [0, 0, u, 0], [1, 1, u + 1, k])
+                        ttnn.experimental.slice_write(row, out, [0, 0, u, 0], [1, 1, u + 1, k], [1, 1, 1, 1])
             self.candidates_out = candidates
             return ttnn.clone(self.dummy)
         final = ttnn.typecast(model.blocks[-1].residual.final_collapse(x, pre), ttnn.bfloat16)
