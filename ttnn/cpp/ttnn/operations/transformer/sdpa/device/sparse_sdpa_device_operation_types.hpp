@@ -28,6 +28,7 @@ struct SparseSDPAParams {
     std::optional<BlockCyclicLayout> block_cyclic = std::nullopt;
     bool has_block_cyclic() const { return block_cyclic.has_value(); }
     bool has_scaled_kv() const { return kv_format == transformer::SparseKVFormat::SCALED_FP8; }
+    bool has_bfp8_rows_kv() const { return kv_format == transformer::SparseKVFormat::BFP8_ROWS; }
 };
 
 struct SparseSDPAInputs {

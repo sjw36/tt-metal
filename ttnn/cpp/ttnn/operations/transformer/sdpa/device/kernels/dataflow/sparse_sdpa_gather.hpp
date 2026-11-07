@@ -100,4 +100,61 @@ FORCE_INLINE void trid_ring_gather(
     experimental::set_read_trid(noc, 0);  // restore untagged
 }
 
+// BFP8_ROWS gather (see sparse_sdpa_common.hpp for the cache layout): the chunk's keys [lo, hi) are read from their
+// half-tiles into the row staging (key p at stage_l1 + p * BFP8_STAGE_ROW_BYTES: the tile's 64-byte exponent line,
+// then the row's 512 mantissa bytes), then copied byte for byte into the chunk's [Skt, DHt] bfp8 K tiles at
+// tiles_l1: key p is K-tile row p % 32 of tile row p / 32, and its dims 32 j .. 32 j + 31 (staged face pair row j)
+// land in K tile (p / 32, j), faces (p % 32 / 16) * 2 and + 1, face row p % 16. The two RISCs gather disjoint keys,
+// so they write disjoint exponent bytes and mantissa runs of the same tiles.
+template <uint32_t DHt, typename Accessor>
+FORCE_INLINE void bfp8_rows_gather(
+    const Accessor& kv,
+    uint32_t stage_l1,
+    uint32_t tiles_l1,
+    volatile tt_l1_ptr uint32_t* idx_ptr,
+    uint32_t base,
+    uint32_t lo,
+    uint32_t hi) {
+    // DHt * TILE_WIDTH == BFP8_ROWS_K_DIM is validated on the host (an assert here would fire in the discarded
+    // branch of every other format's program, since kernel_main is not a template)
+    for (uint32_t p = lo; p < hi; ++p) {
+        const uint32_t r = idx_ptr[base + p];
+        const uint32_t page = r / BFP8_ROWS_PER_TILE;
+        const uint32_t half = r % BFP8_ROWS_PER_TILE;
+        const uint32_t row_l1 = stage_l1 + p * BFP8_STAGE_ROW_BYTES;
+        noc_async_read(kv.get_noc_addr(page, 0), row_l1, BFP8_EXP_BYTES);
+        noc_async_read(
+            kv.get_noc_addr(page, BFP8_EXP_BYTES + half * BFP8_ROW_MANT_BYTES),
+            row_l1 + BFP8_EXP_BYTES,
+            BFP8_ROW_MANT_BYTES);
+    }
+    noc_async_read_barrier();
+    for (uint32_t p = lo; p < hi; ++p) {
+        const uint32_t half = idx_ptr[base + p] % BFP8_ROWS_PER_TILE;
+        const uint32_t row_l1 = stage_l1 + p * BFP8_STAGE_ROW_BYTES;
+        volatile tt_l1_ptr uint8_t* exps =
+            reinterpret_cast<volatile tt_l1_ptr uint8_t*>(row_l1 + half * BFP8_ROW_EXP_BYTES);
+        volatile tt_l1_ptr uint32_t* mant = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(row_l1 + BFP8_EXP_BYTES);
+        const uint32_t key_tile_row = p / tt::constants::TILE_HEIGHT;
+        const uint32_t in_tile = p % tt::constants::TILE_HEIGHT;
+        const uint32_t face0 = (in_tile / tt::constants::FACE_HEIGHT) * 2;
+        const uint32_t face_row = in_tile % tt::constants::FACE_HEIGHT;
+        for (uint32_t j = 0; j < DHt; ++j) {
+            const uint32_t tile_l1 = tiles_l1 + (key_tile_row * DHt + j) * BFP8_TILE_BYTES;
+            volatile tt_l1_ptr uint8_t* tile_exps = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(tile_l1);
+            for (uint32_t f = 0; f < 2; ++f) {
+                const uint32_t face = face0 + f;
+                tile_exps[face * tt::constants::FACE_HEIGHT + face_row] = exps[f * tt::constants::FACE_HEIGHT + j];
+                volatile tt_l1_ptr uint32_t* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                    tile_l1 + BFP8_EXP_BYTES + face * BFP8_FACE_BYTES + face_row * tt::constants::FACE_WIDTH);
+                volatile tt_l1_ptr uint32_t* src = mant + (f * BFP8_FACE_BYTES + j * tt::constants::FACE_WIDTH) / 4;
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+                dst[3] = src[3];
+            }
+        }
+    }
+}
+
 }  // namespace sparse_sdpa

@@ -15,6 +15,7 @@ enum class SparseKVFormat : uint8_t {
     BF16,
     FP8_E4M3,
     SCALED_FP8,
+    BFP8_ROWS,
 };
 
 // Sparse MLA prefill (DeepSeek DSA), Blackhole single-chip.
@@ -53,6 +54,11 @@ enum class SparseKVFormat : uint8_t {
 //
 // Producer preconditions (NOT validated per-element): sentinels are a contiguous tail, every row has >= 1
 // valid key, and all non-sentinel indices are < T.
+//
+// BFP8_ROWS cache: pass SparseKVFormat::BFP8_ROWS and a bfloat8_b TILE tensor [1, 1, 16 * T, 32] of T rows of 512
+// (K_DIM == v_dim == 512), two rows a tile, row r the 16 x 32 block of face pair (r % 2) of tile r / 2 (layout in
+// device/kernels/sparse_sdpa_common.hpp). The gather moves each selected row's bytes into the bfp8 K tiles directly;
+// no tilize. Indices are logical rows. No cache_batch_idx, no block-cyclic remap.
 //
 // Scaled FP8 cache: pass SparseKVFormat::SCALED_FP8 and one byte-addressed fp8_e4m3 tensor with each token row packed
 // as [v_dim FP8 latent bytes | v_dim/128 FP32 scales | K_DIM-v_dim BF16 RoPE values]. For the DSA 512+64 geometry this

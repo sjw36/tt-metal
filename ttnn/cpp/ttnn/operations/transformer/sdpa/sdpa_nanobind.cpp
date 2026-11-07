@@ -311,7 +311,8 @@ void bind_sdpa(nb::module_& mod) {
     nb::enum_<ttnn::transformer::SparseKVFormat>(mod, "SparseKVFormat")
         .value("BF16", ttnn::transformer::SparseKVFormat::BF16)
         .value("FP8_E4M3", ttnn::transformer::SparseKVFormat::FP8_E4M3)
-        .value("SCALED_FP8", ttnn::transformer::SparseKVFormat::SCALED_FP8);
+        .value("SCALED_FP8", ttnn::transformer::SparseKVFormat::SCALED_FP8)
+        .value("BFP8_ROWS", ttnn::transformer::SparseKVFormat::BFP8_ROWS);
 
     const auto* const doc =
         R"doc(

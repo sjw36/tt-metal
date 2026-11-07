@@ -53,21 +53,39 @@ void validate_non_hashed(const SparseSDPAParams& attrs, const SparseSDPAInputs& 
     // kv: ROW_MAJOR and unpadded; may be interleaved OR ND-sharded DRAM (the accessor resolves the per-page
     // bank/shard either way — kv's DRAM/shard layout is pinned via the hashed kv.memory_config(), its
     // ROW_MAJOR layout and padding are not).
-    TT_FATAL(kv.layout() == Layout::ROW_MAJOR, "sparse_sdpa KV cache must be ROW_MAJOR");
+    // BFP8_ROWS: a bfloat8_b TILE cache of half-tile rows (sparse_sdpa_common.hpp), every other format ROW_MAJOR
+    if (attrs.has_bfp8_rows_kv()) {
+        TT_FATAL(kv.layout() == Layout::TILE, "sparse_sdpa BFP8_ROWS KV cache must be TILE");
+        TT_FATAL(!kv.memory_config().is_sharded(), "sparse_sdpa BFP8_ROWS KV cache must be interleaved");
+    } else {
+        TT_FATAL(kv.layout() == Layout::ROW_MAJOR, "sparse_sdpa KV cache must be ROW_MAJOR");
+    }
     TT_FATAL(kv.padded_shape() == kv.logical_shape(), "sparse_sdpa KV cache must not be padded");
     TT_FATAL(kv.memory_config().buffer_type() == BufferType::DRAM, "sparse_sdpa KV cache must be in DRAM");
     const uint32_t K_DIM = q.logical_shape()[3];
     const auto kvs = kv.logical_shape();
     // kv is [B,1,T,K_DIM]: B == 1 normally; when indexed (cache_batch_idx set) B is the cache's batch slots
     // and cache_batch_idx selects one. q is always batch-1, so the selected slot serves the whole query.
-    const uint32_t expected_kv_width =
-        attrs.has_scaled_kv() ? ::sparse_sdpa::packed_kv_payload_bytes(K_DIM, attrs.v_dim) : K_DIM;
+    const uint32_t expected_kv_width = attrs.has_scaled_kv()
+                                           ? ::sparse_sdpa::packed_kv_payload_bytes(K_DIM, attrs.v_dim)
+                                       : attrs.has_bfp8_rows_kv() ? tt::constants::TILE_WIDTH
+                                                                  : K_DIM;
     TT_FATAL(
         kvs.rank() == 4 && kvs[1] == 1 && kvs[3] == expected_kv_width,
         "kv must be [B,1,T,{}] (got {})",
         expected_kv_width,
         kvs);
     TT_FATAL(kvs[2] > 0, "kv T (cache length) must be > 0");
+    if (attrs.has_bfp8_rows_kv()) {
+        // 16 tensor rows a logical row, two logical rows a tile: whole tiles, unpadded
+        TT_FATAL(
+            kvs[2] % (::sparse_sdpa::BFP8_BLOCK_ROWS * ::sparse_sdpa::BFP8_ROWS_PER_TILE) == 0,
+            "BFP8_ROWS kv rows ({}) must be a multiple of {}",
+            kvs[2],
+            ::sparse_sdpa::BFP8_BLOCK_ROWS * ::sparse_sdpa::BFP8_ROWS_PER_TILE);
+        TT_FATAL(!attrs.cache_batch_idx.has_value(), "BFP8_ROWS kv does not support cache_batch_idx");
+        TT_FATAL(!attrs.has_block_cyclic(), "BFP8_ROWS kv does not support the block-cyclic remap");
+    }
     const uint32_t B = kvs[0];
     if (attrs.cache_batch_idx.has_value()) {
         TT_FATAL(
@@ -98,7 +116,9 @@ void SparseSDPAOperation::validate_on_program_cache_miss(const SparseSDPAParams&
     const bool kv_is_fp8 = (kv.dtype() == DataType::FP8_E4M3);
     const bool q_is_fp8 = (q.dtype() == DataType::FP8_E4M3);
     TT_FATAL(q.dtype() == DataType::BFLOAT16 || q_is_fp8, "q must be bf16 or fp8_e4m3");
-    TT_FATAL(kv.dtype() == DataType::BFLOAT16 || kv_is_fp8, "kv must be bf16 or fp8_e4m3");
+    TT_FATAL(
+        kv.dtype() == DataType::BFLOAT16 || kv_is_fp8 || attrs.has_bfp8_rows_kv(),
+        "kv must be bf16 or fp8_e4m3 (or bfloat8_b for BFP8_ROWS)");
     switch (attrs.kv_format) {
         case transformer::SparseKVFormat::BF16:
             TT_FATAL(kv.dtype() == DataType::BFLOAT16, "BF16 sparse KV format requires bfloat16 storage");
@@ -108,6 +128,9 @@ void SparseSDPAOperation::validate_on_program_cache_miss(const SparseSDPAParams&
             break;
         case transformer::SparseKVFormat::SCALED_FP8:
             TT_FATAL(kv_is_fp8, "SCALED_FP8 sparse KV format requires fp8_e4m3 byte storage");
+            break;
+        case transformer::SparseKVFormat::BFP8_ROWS:
+            TT_FATAL(kv.dtype() == DataType::BFLOAT8_B, "BFP8_ROWS sparse KV format requires bfloat8_b storage");
             break;
     }
     if (attrs.has_scaled_kv()) {
@@ -191,7 +214,15 @@ void SparseSDPAOperation::validate_on_program_cache_miss(const SparseSDPAParams&
     // matches q (compute_output_specs), so its row width uses q's element size.
     const uint32_t dram_align = tt::tt_metal::hal::get_dram_alignment();
     TT_FATAL((K_DIM * q.element_size()) % dram_align == 0, "Q row bytes must be {}B aligned", dram_align);
-    if (!attrs.has_scaled_kv()) {
+    if (attrs.has_bfp8_rows_kv()) {
+        // the half-tile rows hold exactly 512 dims, V the whole row
+        TT_FATAL(
+            K_DIM == ::sparse_sdpa::BFP8_ROWS_K_DIM && attrs.v_dim == K_DIM,
+            "BFP8_ROWS kv needs K_DIM == v_dim == {} (got {}, {})",
+            ::sparse_sdpa::BFP8_ROWS_K_DIM,
+            K_DIM,
+            attrs.v_dim);
+    } else if (!attrs.has_scaled_kv()) {
         TT_FATAL(
             (kv.logical_shape()[3] * kv.element_size()) % dram_align == 0,
             "K row bytes must be {}B aligned",

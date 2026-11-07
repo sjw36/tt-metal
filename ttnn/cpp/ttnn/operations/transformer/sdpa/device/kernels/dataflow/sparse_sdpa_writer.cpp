@@ -44,6 +44,7 @@ void kernel_main() {
     constexpr uint32_t cb_kreq = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::CB_KREQ);
     constexpr uint32_t cb_kack = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::CB_KACK);
     constexpr uint32_t packed_row_bytes = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::PACKED_ROW_BYTES);
+    constexpr bool bfp8_kv = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::BFP8_KV) != 0;
     constexpr bool use_attention_sink = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::USE_ATTENTION_SINK) != 0;
     constexpr uint32_t cb_attention_sink = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::CB_ATTENTION_SINK);
     constexpr uint32_t cb_sink_scratch = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::CB_SINK_SCRATCH);
@@ -152,7 +153,7 @@ void kernel_main() {
                 split = request[sparse_sdpa::gather_request::SPLIT];
                 last = request[sparse_sdpa::gather_request::IS_LAST] != 0;
                 dst_l1 = request[sparse_sdpa::gather_request::DST_L1];
-                if constexpr (scaled_kv) {
+                if constexpr (scaled_kv || bfp8_kv) {
                     scale_dst_l1 = request[sparse_sdpa::gather_request::SCALE_DST_L1];
                 }
             }
@@ -168,6 +169,10 @@ void kernel_main() {
                     noc, kv, dst_l1, idx_ptr, base, 0, split, packed_row_bytes, kv_batch_page_offset);
                 sparse_sdpa::scatter_packed_scales<scale_blocks>(
                     dst_l1, scale_dst_l1, 0, split, packed_row_bytes, latent_row_bytes);
+            } else if constexpr (bfp8_kv) {
+                // BFP8_ROWS: keys [0, split) into the reader's staging and K tiles (scale_dst_l1 carries the tiles)
+                sparse_sdpa::bfp8_rows_gather<k_dim / tt::constants::TILE_WIDTH>(
+                    kv, dst_l1, scale_dst_l1, idx_ptr, base, 0, split);
             } else {
                 sparse_sdpa::trid_ring_gather<
                     block_cyclic,
