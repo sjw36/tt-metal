@@ -41,7 +41,7 @@ def test_bfp8_rows_round_trip_is_exact(device):
     print(f"bfp8 rows: median relative error {err:.4f} against the fp32 values")
 
 
-@pytest.mark.parametrize("dst_rows, n, stride, dst_base", [(96, 32, 0, 0), (2 * 1152, 16, 1152, 130)])
+@pytest.mark.parametrize("dst_rows, n, stride, dst_base", [(96, 32, 0, 0), (2 * 1152, 16, 128, 130)])
 def test_scatter_rows_bfp8_half_tiles(device, dst_rows, n, stride, dst_base):
     gen = torch.Generator().manual_seed(11)
     src_vals = torch.randn(32, K_DIM, generator=gen)
