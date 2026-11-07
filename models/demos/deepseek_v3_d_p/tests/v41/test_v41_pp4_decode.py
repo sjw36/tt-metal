@@ -13,6 +13,9 @@ token, the validate skill's full-depth decode check.
 * ``V41_PP4_STEPS``  decode steps (32); ``V41_PP4_DEC_TRACE`` 1: each stage's step captured after two eager steps
   and replayed (the in-buffers are refreshed between replays)
 * ``V41_PP4_OUT``  JSON destination
+* ``V41_PP4_TEXT_REPEAT``  1: a prompt longer than the text (A Tale of Two Cities, ~180K tokens) is the text
+  repeated; the steps are still teacher-forced on its next tokens (a long-context timing and capacity run; its
+  ``book_top1`` is then a copy-task share, not the memorized text's)
 * ``V41_PP4_DEC_DUMP``  ``torch.save`` destination for every step's logits of one slot a mesh row (slots 0 and
   ``USERS``, fp32 on the host) and every slot's argmax, so two runs in two processes (a bf16 and a bfp8 pool) can
   be compared on the logits themselves
@@ -52,6 +55,8 @@ STEPS = int(os.environ.get("V41_PP4_STEPS", 32))
 TRACE = os.environ.get("V41_PP4_DEC_TRACE", "0") == "1"
 OUT = os.environ.get("V41_PP4_OUT")
 DUMP = os.environ.get("V41_PP4_DEC_DUMP")
+TEXT_REPEAT = os.environ.get("V41_PP4_TEXT_REPEAT", "0") == "1"
+TEXT_BASE = 150000  # tokens of the text taken as the repeated unit (it has ~180K)
 
 
 @pytest.mark.timeout(int(os.environ.get("V41_PP4_TIMEOUT", 3 * 3600)))
@@ -62,7 +67,12 @@ def test_v41_pp4_decode(mesh_device, device_params):
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(orc.HF_SNAPSHOT)
-    text = orc.text_tokens(PROMPT + STEPS + 1)[0]
+    need = PROMPT + STEPS + 1
+    if TEXT_REPEAT and need > TEXT_BASE:
+        base = orc.text_tokens(TEXT_BASE)[0]
+        text = base.repeat(-(-need // TEXT_BASE))[:need]
+    else:
+        text = orc.text_tokens(need)[0]
     prompt = text[:PROMPT]
     top = ckpt.read(["embed.weight", "norm.weight", "head.weight"])
     max_seq = -(-(PROMPT + STEPS + 32) // CHUNK) * CHUNK
@@ -77,6 +87,7 @@ def test_v41_pp4_decode(mesh_device, device_params):
         "slots_per_stage": 2 * USERS,
         "steps": STEPS,
         "trace": TRACE,
+        "text_repeat": TEXT_REPEAT,
         "pool_kv_format": os.environ.get("TT_V41_POOL_KV_FORMAT", "") or "the states'",
     }
 
