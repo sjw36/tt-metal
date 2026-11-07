@@ -13,7 +13,13 @@ and the same log lines, so the gate checks judge them unchanged.
                           repeated prefill, per-layer free-running drift against the oracle, and for the long
                           cases the teacher-forced block and carry acceptance at the last chunk) or ``trace``
                           (test_v41_trace.test_v41_prefill_trace: traced replay == untraced, bit for bit, logits
-                          and every state tensor, and no host transfer in the chunk forward)
+                          and every state tensor, and no host transfer in the chunk forward) or ``moe``
+                          (test_moe_v41.test_v41_moe on the real layer-2 weights: the G1 bars on gate logits,
+                          selected scores, top-6 recall, the routed and shared outputs and the final output, and
+                          bit-identical repeats; its cases are the routed experts' dtypes, ``bfp8`` and ``bfp4``.
+                          The MoE converts its experts in process and writes no weight cache. Run one dtype a
+                          process: a routed-expert FFN program compiled after the first reduce-scatter is
+                          rejected at compile)
 * ``V41_PP4_GATE_CASES``  comma-separated cases of that gate (default: all of them)
 * ``V41_PP4_STAGE``       which of the four children (default 0)
 """
@@ -22,6 +28,7 @@ import os
 
 import pytest
 
+from models.demos.deepseek_v3_d_p.tests.v41 import test_moe_v41 as tm
 from models.demos.deepseek_v3_d_p.tests.v41 import test_transformer_v41 as tt
 from models.demos.deepseek_v3_d_p.tests.v41 import test_v41_trace as tr
 from models.demos.deepseek_v3_d_p.tests.v41.galaxy_meshes import galaxy_meshes
@@ -32,6 +39,7 @@ STAGE = int(os.environ.get("V41_PP4_STAGE", 0))
 _DEFAULT = {
     "production": list(tt.PRODUCTION_CASES),
     "trace": [c for c, v in tr.PREFILL_CASES.items() if v[0] == "real"],
+    "moe": ["bfp4"],
 }
 CASES = [c for c in os.environ.get("V41_PP4_GATE_CASES", ",".join(_DEFAULT[GATE])).split(",") if c.strip()]
 
@@ -96,7 +104,11 @@ def test_v41_pp4_gates(mesh_device, device_params, monkeypatch):
                 monkeypatch.setattr(tr, "HostWriteGuard", _StackGuard)
                 monkeypatch.setattr(tr, "_differences", _differences)
                 tr.test_v41_prefill_trace(stage, device_params, case, monkeypatch)
+            elif GATE == "moe":
+                assert case in tm.EXPERT_DTYPES, case
+                assert len(CASES) == 1, f"one routed-expert dtype a process, not {CASES}"
+                tm.test_v41_moe(stage, device_params, "real", case)
             else:
-                raise AssertionError(f"V41_PP4_GATE={GATE!r}: production or trace")
+                raise AssertionError(f"V41_PP4_GATE={GATE!r}: production, trace or moe")
     finally:
         release_stages(mesh_device, stages)
