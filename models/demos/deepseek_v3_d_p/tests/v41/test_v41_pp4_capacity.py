@@ -89,13 +89,15 @@ def pool_bytes(layers, users: int, ctx: int, fmt) -> dict:
     """V41DecodePool's per-chip bytes by its own construction rules (tt/v41/pool.py), with no device."""
     geo = MlaKvCacheGeometry(latent_dim=C.HEAD_DIM, rope_dim=0)
     width, elem = fmt.storage_width(geo), 2  # bf16 storage
+    if fmt == MlaKvCacheFormat.BFP8_ROWS:  # 16 rows of 32 bfp8 elements a row: 1,088-byte tiles of two rows
+        width, elem = 512, 544 / 512
     sources = sorted({C.kv_source(l) for l in layers if C.compress_ratio(l)})
     out = {}
     for src in sources:
         ratio = C.compress_ratio(src)
         consumers = [l for l in layers if C.compress_ratio(l) and C.kv_source(l) == src]
         cap = ctx // ratio
-        kv = users * (128 * len(consumers) + cap) * width * elem
+        kv = int(users * (128 * len(consumers) + cap) * width * elem)
         keys = users * (cap + 32) * C.INDEX_HEAD_DIM * 2
         blocks = keys if src == C.CANDIDATE_SOURCE_LAYER else 0
         out[f"source{src}"] = {"kv": kv, "index_k": keys, "index_k_blocks": blocks, "consumers": len(consumers)}
@@ -140,12 +142,15 @@ def test_v41_pp4_capacity(mesh_device, device_params):
     meshes = carve_stages(mesh_device)
     root = weight_cache_dir(orc.real_spec(tuple(range(C.NUM_LAYERS)), 10240, checkpoint=ckpt.root), meshes[0].shape)
     fmt = MlaKvCacheFormat(os.environ.get("TT_V41_KV_FORMAT", "bf16_rm"))
+    # TT_V41_POOL_KV_FORMAT: the decode pools' row format, if not the states'
+    pool_fmt = MlaKvCacheFormat(os.environ.get("TT_V41_POOL_KV_FORMAT") or fmt.value)
     result = {
         "label": "PP4_STAGE_CAPACITY",
         "trace_region_size": TRACE_REGION,
         "chunk": CHUNK,
         "weight_cache": str(root),
         "kv_format": str(fmt),
+        "pool_kv_format": str(pool_fmt),
         "stages": [],
     }
     built = []
@@ -218,9 +223,9 @@ def test_v41_pp4_capacity(mesh_device, device_params):
             for users, ctx in POOLS:
                 base = dram_bytes(mesh)
                 entry = {"users_per_rank": users, "residents": users * 2, "context": ctx}
-                entry["analytic"] = pool_bytes(layers, users, ctx, fmt)
+                entry["analytic"] = pool_bytes(layers, users, ctx, pool_fmt)
                 try:
-                    p = V41DecodePool(mesh, C, ctx, layers, users, fmt)
+                    p = V41DecodePool(mesh, C, ctx, layers, users, pool_fmt)
                     ttnn.synchronize_device(mesh)
                     entry["bytes"] = dram_bytes(mesh) - base
                     entry["fits"] = True
