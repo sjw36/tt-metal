@@ -63,3 +63,35 @@ def test_scatter_rows_bfp8_half_tiles(device, dst_rows, n, stride, dst_base):
         if int(targets[i]) != SENTINEL:
             want[dst_base + i * stride + int(targets[i])] = exact[i]
     assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("rows", [64, 65536 * 2 + 1024])
+def test_replicated_zeros_bfp8_rows(device, rows):
+    """cache.replicated_zeros keeps bfloat8_b only up to one block: past it, its slice_write leaves the tensor
+    labelled bf16 (the pool allocates BFP8_ROWS with ttnn.zeros instead). Recorded as
+    an expected failure past one block, so the behaviour stays visible."""
+    from models.demos.deepseek_v3_d_p.tt.v41.cache import replicated_zeros
+
+    t = replicated_zeros(device, rows, 32, ttnn.bfloat8_b, ttnn.TILE_LAYOUT)
+    print(f"replicated_zeros({rows}, 32, bfloat8_b, TILE) -> {t.dtype} {t.layout} {tuple(t.shape)}")
+    if rows > 65536 and t.dtype != ttnn.bfloat8_b:
+        pytest.xfail("replicated_zeros past one block: labelled bf16")
+    assert t.dtype == ttnn.bfloat8_b and t.layout == ttnn.TILE_LAYOUT, (t.dtype, t.layout)
+
+
+def test_bfp8_allocation_routes(device):
+    """Which device-side allocation keeps bfloat8_b (diagnostic for replicated_zeros)."""
+    shape = [1, 1, 132096, 32]
+    a = ttnn.allocate_tensor_on_device(
+        ttnn.Shape(shape), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+    )
+    print(f"allocate_tensor_on_device -> {a.dtype}")
+    block = ttnn.from_torch(torch.zeros(1, 1, 65536, 32), device=device, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)
+    piece = ttnn.slice(block, [0, 0, 0, 0], [1, 1, 1024, 32])
+    print(f"from_torch -> {block.dtype}; slice -> {piece.dtype}")
+    ttnn.experimental.slice_write(block, a, [0, 0, 0, 0], [1, 1, 65536, 32], [1, 1, 1, 1])
+    print(f"after slice_write -> {a.dtype}")
+    z = ttnn.zeros(
+        shape, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    print(f"ttnn.zeros -> {z.dtype}; all zero {bool((ttnn.to_torch(z) == 0).all())}")

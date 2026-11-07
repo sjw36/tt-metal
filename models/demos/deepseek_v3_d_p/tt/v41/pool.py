@@ -253,9 +253,20 @@ class V41DecodePool:
         for src, slot in self.slots.items():
             fmt = kv_format if src >= 0 else MlaKvCacheFormat.BF16_RM
             w = fmt.storage_width(self.kv_geometry) if src >= 0 else config.HEAD_DIM
-            self.kv[src] = replicated_zeros(
-                mesh_device, users_per_rank * slot.rows * fmt.rows_per_row, w, fmt.storage_dtype, fmt.storage_layout
-            )
+            rows = users_per_rank * slot.rows * fmt.rows_per_row
+            if fmt == MlaKvCacheFormat.BFP8_ROWS:
+                # zeros filled on device: replicated_zeros' slice_write of its block leaves a bfloat8_b tensor
+                # labelled bf16 (test_v41_bfp8_rows.py::test_bfp8_allocation_routes)
+                self.kv[src] = ttnn.zeros(
+                    [1, 1, rows, w],
+                    dtype=fmt.storage_dtype,
+                    layout=fmt.storage_layout,
+                    device=mesh_device,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+            else:
+                self.kv[src] = replicated_zeros(mesh_device, rows, w, fmt.storage_dtype, fmt.storage_layout)
+            assert self.kv[src].dtype == fmt.storage_dtype, (src, self.kv[src].dtype, fmt)
             if src >= 0:
                 # cap + 32 rows per slot: the indexer's causal window starts past the slot's rows, the last tile
                 # (never written, zero keys) is what it scores there
