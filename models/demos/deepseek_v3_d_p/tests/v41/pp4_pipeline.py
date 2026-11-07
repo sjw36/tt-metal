@@ -74,8 +74,13 @@ def selection_columns(plan: dict) -> dict[str, tuple[int, int]]:
 
 def chip_tensors(t: Any) -> torch.Tensor:
     """Every chip's local tensor of ``t``, stacked in the mesh's device order on the host, for a bit-for-bit
-    comparison (the D2D pair carries chip (r, c) of one stage to chip (r, c) of the next)."""
-    return torch.stack([ttnn.to_torch(d) for d in ttnn.get_device_tensors(t)])
+    comparison (the D2D pair carries chip (r, c) of one stage to chip (r, c) of the next). An integer tensor comes
+    back as int64 holding its uint32 values: torch reads a uint32 device tensor as torch.uint32, which sorts and
+    reduces in almost no kernel."""
+    chips = [ttnn.to_torch(d) for d in ttnn.get_device_tensors(t)]
+    if not chips[0].is_floating_point():
+        chips = [c.to(torch.int64) & 0xFFFFFFFF for c in chips]
+    return torch.stack(chips)
 
 
 def _placements(kind: str) -> list[Any]:
@@ -430,7 +435,7 @@ class PP4Pipeline:
             rec[name] = {
                 "shape": list(a.shape),
                 "equal": bool(torch.equal(a, z)),
-                "sentinels": int((a.to(torch.int64) & 0xFFFFFFFF).eq(0xFFFFFFFF).sum()),
+                "sentinels": int(a.eq(0xFFFFFFFF).sum()),
                 "distinct": int(a.unique().numel()),
             }
         self.crossing_checks.append(rec)

@@ -89,7 +89,7 @@ def _to_mesh(t: torch.Tensor, mesh) -> ttnn.Tensor:
 
 def _host(t: ttnn.Tensor) -> torch.Tensor:
     """Per-chip [chips, r, w] int64 (uint32 values) of a device tensor."""
-    return pp.chip_tensors(t).to(torch.int64).reshape(-1, int(t.shape[-2]), int(t.shape[-1])) & 0xFFFFFFFF
+    return pp.chip_tensors(t).reshape(-1, int(t.shape[-2]), int(t.shape[-1]))
 
 
 @pytest.mark.timeout(int(os.environ.get("V41_PP4_TIMEOUT", 1800)))
