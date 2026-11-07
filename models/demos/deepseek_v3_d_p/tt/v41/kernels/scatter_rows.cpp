@@ -18,8 +18,13 @@
 //      Blackhole DRAM writes need 16-byte alignment (NOC_DRAM_WRITE_ALIGNMENT_BYTES), reads 64.
 //   2  block pages: ROWS_PER_PAGE consecutive logical rows per page (page r / ROWS_PER_PAGE, byte offset
 //      (r % ROWS_PER_PAGE) * ROW_BYTES), the layout ``candidate_scores`` reads a block from: one write.
+//   3  bfp8 half-tile rows (sparse_sdpa's BFP8_ROWS cache): a bfloat8_b TILE tensor of 1,088-byte
+//      tiles, two 512-wide logical rows a tile; row r is the 32 exponent bytes at 32 * (r % 2) and the 512 mantissa
+//      bytes at 64 + 512 * (r % 2) of tile r / 2. Two writes. Only with SRC_MODE 3.
 //
-// SRC_MODE says how ``src`` stores its rows: 0 one page per row (as before); 2 block pages of ROWS_PER_PAGE rows
+// SRC_MODE says how ``src`` stores its rows: 3 bfp8 half-tile rows (as DST_MODE 3: the tile's 64-byte exponent line
+// and the row's 512 mantissa bytes are read, ROW_BYTES = 576 staged bytes); 0 one page per row (as before); 2 block
+// pages of ROWS_PER_PAGE rows
 // (the restore of a parked prefix: the FP8 rows travel over the SP axis in 64-byte-aligned
 // pages of eight rows, and come out of them here). A block-page source is read a whole page at a time (a DRAM
 // read must start 64-byte aligned, and a row inside a page is not), and the rows are written from that L1 page.
@@ -103,11 +108,23 @@ void kernel_main() {
                 cur_page = page;
             }
             src_l1 = page_l1 + (s % ROWS_PER_PAGE) * ROW_BYTES;
+        } else if constexpr (SRC_MODE == 3) {
+            const uint32_t s = src_base + i;
+            noc_async_read(src.get_noc_addr(s / 2, 0), src_l1, 64);
+            noc_async_read(src.get_noc_addr(s / 2, 64 + (s % 2) * 512), src_l1 + 64, 512);
+            noc_async_read_barrier();
+            src_l1 += (s % 2) * 32;  // this row's exponents in the staged line; its mantissas at src_l1 + 64 - that
         } else {
             noc_async_read(src.get_noc_addr(src_base + i, 0), src_l1, ROW_BYTES);
             noc_async_read_barrier();
         }
-        if constexpr (DST_MODE == 1) {
+        if constexpr (DST_MODE == 3) {
+            // SRC_MODE is 3 here (pool.py asserts it: kernel_main is not a template, so no static_assert)
+            const uint32_t s_odd = (src_base + i) % 2;
+            const uint32_t line = src_l1 - s_odd * 32;
+            noc_async_write(src_l1, dst.get_noc_addr(r / 2, (r % 2) * 32), 32);
+            noc_async_write(line + 64, dst.get_noc_addr(r / 2, 64 + (r % 2) * 512), 512);
+        } else if constexpr (DST_MODE == 1) {
             const uint32_t ri = r & 31u;
             const uint32_t face_off = (ri >> 4) * 2 * FACE_BYTES + (ri & 15u) * FACE_ROW_BYTES;
             const uint32_t page0 = (r >> 5) * TILES_PER_ROW;

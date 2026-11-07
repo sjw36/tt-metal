@@ -49,6 +49,9 @@ class MlaKvCacheFormat(str, Enum):
     BFP8_TILE = "bfp8_tile"
     BF16_RM = "bf16_rm"
     SCALED_FP8 = "scaled_fp8"
+    # DeepSeek-V4.1 decode pool only (tt/v41/pool.py): 512-wide rows as bfloat8_b half-tiles, a
+    # TILE tensor [1, 1, 16 * rows, 32], two rows a tile (sparse_sdpa's SparseKVFormat.BFP8_ROWS)
+    BFP8_ROWS = "bfp8_rows"
 
     @property
     def storage_dtype(self):
@@ -56,14 +59,23 @@ class MlaKvCacheFormat(str, Enum):
             MlaKvCacheFormat.BFP8_TILE: ttnn.bfloat8_b,
             MlaKvCacheFormat.BF16_RM: ttnn.bfloat16,
             MlaKvCacheFormat.SCALED_FP8: ttnn.fp8_e4m3,
+            MlaKvCacheFormat.BFP8_ROWS: ttnn.bfloat8_b,
         }[self]
 
     @property
     def storage_layout(self):
-        return ttnn.TILE_LAYOUT if self == MlaKvCacheFormat.BFP8_TILE else ttnn.ROW_MAJOR_LAYOUT
+        tiled = (MlaKvCacheFormat.BFP8_TILE, MlaKvCacheFormat.BFP8_ROWS)
+        return ttnn.TILE_LAYOUT if self in tiled else ttnn.ROW_MAJOR_LAYOUT
 
     def storage_width(self, geometry: "MlaKvCacheGeometry") -> int:
+        if self == MlaKvCacheFormat.BFP8_ROWS:
+            return 32  # a logical row is 16 tensor rows of 32 (rows_per_row)
         return geometry.packed_row_bytes if self == MlaKvCacheFormat.SCALED_FP8 else geometry.logical_width
+
+    @property
+    def rows_per_row(self) -> int:
+        """Tensor rows a logical KV row occupies: 16 for BFP8_ROWS (512 / 32), else 1."""
+        return 16 if self == MlaKvCacheFormat.BFP8_ROWS else 1
 
     @property
     def sparse_sdpa_format(self):
@@ -71,6 +83,7 @@ class MlaKvCacheFormat(str, Enum):
             return {
                 MlaKvCacheFormat.BF16_RM: ttnn.transformer.SparseKVFormat.BF16,
                 MlaKvCacheFormat.SCALED_FP8: ttnn.transformer.SparseKVFormat.SCALED_FP8,
+                MlaKvCacheFormat.BFP8_ROWS: ttnn.transformer.SparseKVFormat.BFP8_ROWS,
             }[self]
         except KeyError as error:
             raise ValueError(f"{self} is not a sparse-SDPA cache format") from error

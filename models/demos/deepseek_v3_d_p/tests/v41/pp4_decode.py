@@ -35,6 +35,7 @@ from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand
 from models.demos.deepseek_v3_d_p.tt.v41 import batch_decode as bd
 from models.demos.deepseek_v3_d_p.tt.v41.batch_decode import TtV41BatchDecoder
 from models.demos.deepseek_v3_d_p.tt.v41.decode import ROWS
+from models.demos.deepseek_v3_d_p.tt.v41.pool import from_bfp8_rows, is_bfp8_rows, to_bfp8_rows
 
 # the source rows a step writes, copied out for the next stage: id(pool.kv[src]) -> (decoder, comp key, buffer)
 _EXPORT_ROWS: dict[int, tuple[Any, str, Any]] = {}
@@ -44,7 +45,14 @@ _scatter = bd.scatter_rows
 def _scatter_exporting(src, dst, idx, *args, **kwargs):  # ``rows`` is scatter_rows' own keyword: not a name here
     hit = _EXPORT_ROWS.get(id(dst))
     if hit is not None and hit[0].stepping and idx is hit[0].inputs.get(hit[1]):
-        ttnn.copy(src, hit[2])
+        if is_bfp8_rows(src):
+            # a BFP8_ROWS pool's rows cross as bf16 logical rows (exact), in the bf16 envelopes, and are encoded
+            # again on the next stage
+            rows = from_bfp8_rows(src)
+            ttnn.copy(rows, hit[2])
+            ttnn.deallocate(rows)
+        else:
+            ttnn.copy(src, hit[2])
     return _scatter(src, dst, idx, *args, **kwargs)
 
 
@@ -76,8 +84,10 @@ class StageDecoder(TtV41BatchDecoder):
         self.stepping = False
         self.candidates_out = None
         width = C.HC_MULT * C.EMB_SIZE // tp
-        kvw = self.pool.kv_format.storage_width(self.pool.kv_geometry)
-        kvd = self.pool.kv_format.storage_dtype
+        # the crossing rows' buffers: the pool's row format, except a BFP8_ROWS pool's rows cross as bf16 rows
+        self.bfp8_rows = self.pool.kv_format.rows_per_row > 1
+        kvw = C.HEAD_DIM if self.bfp8_rows else self.pool.kv_format.storage_width(self.pool.kv_geometry)
+        kvd = ttnn.bfloat16 if self.bfp8_rows else self.pool.kv_format.storage_dtype
         rm, tile = ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT
 
         def buffers(plan):
@@ -135,7 +145,7 @@ class StageDecoder(TtV41BatchDecoder):
             for src in self.plan_in["kv"]:
                 idx = self.inputs[f"comp{C.compress_ratio(src)}"]
                 _scatter(
-                    self.inb[f"rows{src}"],
+                    to_bfp8_rows(self.inb[f"rows{src}"]) if self.bfp8_rows else self.inb[f"rows{src}"],
                     pool.kv[src],
                     idx,
                     dst_base=pool.comp_row(src),

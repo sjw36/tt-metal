@@ -50,7 +50,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.layout import TP_AXIS
 from models.demos.deepseek_v3_d_p.tt.v41.moe import TtV41Moe
 from models.demos.deepseek_v3_d_p.tt.v41.moe_c1 import _SENTINEL as C1_ONEHOT_SENTINEL
 from models.demos.deepseek_v3_d_p.tt.v41.moe_c1 import C1Moe
-from models.demos.deepseek_v3_d_p.tt.v41.pool import RING, V41DecodePool, scatter_rows
+from models.demos.deepseek_v3_d_p.tt.v41.pool import RING, V41DecodePool, scatter_rows, to_bfp8_rows
 from models.demos.deepseek_v3_d_p.tt.v41.qdq import fp4_e4m3_qdq, fp8_qdq
 from models.demos.deepseek_v3_d_p.tt.v41.rope import RopeTables, cos_sin
 from models.demos.deepseek_v3_d_p.tt.v41.transformer import TtV41Transformer
@@ -403,13 +403,18 @@ class TtV41BatchDecoder(TtV41Decoder):
         self.users = users_per_rank  # before the decoder builds the MoEs: their decode routing takes the real rows
         super().__init__(model, weight_cache_path, routed_expert_weights_dtype, trace=trace, warmup=warmup)
         real_rows = self.moe_real_rows()
+        # TT_V41_POOL_KV_FORMAT: the pool's compressed-KV row format, if not the states' own;
+        # ``bfp8_rows`` keeps the states bf16 and the pool's rows bfp8 half-tiles. Unset: the states' format.
+        pool_format = os.environ.get("TT_V41_POOL_KV_FORMAT")
+        pool_format = MlaKvCacheFormat(pool_format) if pool_format else model.kv_format
+        assert pool_format != MlaKvCacheFormat.BFP8_ROWS or model.kv_format == MlaKvCacheFormat.BF16_RM, model.kv_format
         self.pool = V41DecodePool(
             self.mesh_device,
             self.config,
             max_seq_len or model.max_seq_len,
             model.layers,
             users_per_rank,
-            model.kv_format,
+            pool_format,
             ring_slots=self.POOL_RING_SLOTS,
             parking=parking,
         )
@@ -455,6 +460,9 @@ class TtV41BatchDecoder(TtV41Decoder):
         # here, before any capture; one merge slot a core: the c1 capture's live rows are 1 + K <= 8)
         self.sdpa_local = attention_module._SDPA in ("local", "flash")
         self.flash = None
+        assert not (
+            attention_module._SDPA == "flash" and os.environ.get("TT_V41_POOL_KV_FORMAT") == "bfp8_rows"
+        ), "the flash decode program reads bf16 or fp8 rows only; BFP8_ROWS is read by sparse_sdpa"
         if attention_module._SDPA == "flash":
             attn0 = model.blocks[0].attn
             self.flash = FlashSdpa(
@@ -1049,7 +1057,8 @@ class TtV41BatchDecoder(TtV41Decoder):
         q = attn._dense(fp8_qdq(qr), "wq_b")  # [1, 1, ROWS, H/tp * head_dim]
         kv = ttnn.rms_norm(attn.ccl.tp_all_reduce(attn._dense(xq, "wkv")), weight=attn.kv_norm, epsilon=attn.eps)
         kv_format = pool.kv_format if attn.ratio else MlaKvCacheFormat.BF16_RM
-        reference_values = kv_format == MlaKvCacheFormat.BF16_RM
+        # the reference's QDQ values in bf16 rows, and the same values encoded in bfp8 rows (BFP8_ROWS)
+        reference_values = kv_format in (MlaKvCacheFormat.BF16_RM, MlaKvCacheFormat.BFP8_ROWS)
         kv = attn._rope(kv, cos, sin)
         kv_tensor = pool.kv_tensor(layer)
         rows = self._encode(fp8_qdq(kv) if reference_values else kv, kv_format)
@@ -1162,6 +1171,8 @@ class TtV41BatchDecoder(TtV41Decoder):
 
     def _encode(self, rows, fmt: MlaKvCacheFormat):
         """Logical ``[1, 1, ROWS, 512]`` rows -> the row-major rows of ``fmt`` (as ``V41PrefillState._encode``)."""
+        if fmt == MlaKvCacheFormat.BFP8_ROWS:
+            return to_bfp8_rows(rows)
         rows = ttnn.to_layout(rows, ttnn.ROW_MAJOR_LAYOUT)
         if fmt == MlaKvCacheFormat.BF16_RM:
             return rows
