@@ -16,6 +16,9 @@ token, the validate skill's full-depth decode check.
 * ``V41_PP4_TEXT_REPEAT``  1: a prompt longer than the text (A Tale of Two Cities, ~180K tokens) is the text
   repeated; the steps are still teacher-forced on its next tokens (a long-context timing and capacity run; its
   ``book_top1`` is then a copy-task share, not the memorized text's)
+* ``V41_PP4_MAX_SEQ``  the context the stages' prefill states and decode pools are sized for (default: the prompt
+  and the steps, rounded up to the chunk); a larger value allocates every slot's pool at that context while the
+  prompt stays short (the capacity of a long-context pool, live; the step's timing is the short prompt's)
 * ``V41_PP4_DEC_DUMP``  ``torch.save`` destination for every step's logits of one slot a mesh row (slots 0 and
   ``USERS``, fp32 on the host) and every slot's argmax, so two runs in two processes (a bf16 and a bfp8 pool) can
   be compared on the logits themselves
@@ -76,6 +79,7 @@ def test_v41_pp4_decode(mesh_device, device_params):
     prompt = text[:PROMPT]
     top = ckpt.read(["embed.weight", "norm.weight", "head.weight"])
     max_seq = -(-(PROMPT + STEPS + 32) // CHUNK) * CHUNK
+    max_seq = max(max_seq, -(-int(os.environ.get("V41_PP4_MAX_SEQ", 0)) // CHUNK) * CHUNK)
     meshes = carve_stages(mesh_device)
     root = weight_cache_dir(orc.real_spec(tuple(range(40)), max_seq, checkpoint=ckpt.root), meshes[0].shape)
     result = {
@@ -87,6 +91,7 @@ def test_v41_pp4_decode(mesh_device, device_params):
         "slots_per_stage": 2 * USERS,
         "steps": STEPS,
         "trace": TRACE,
+        "max_seq": max_seq,
         "text_repeat": TEXT_REPEAT,
         "pool_kv_format": os.environ.get("TT_V41_POOL_KV_FORMAT", "") or "the states'",
     }

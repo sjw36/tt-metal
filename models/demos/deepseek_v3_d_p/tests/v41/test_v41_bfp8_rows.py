@@ -95,3 +95,71 @@ def test_bfp8_allocation_routes(device):
         shape, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
     )
     print(f"ttnn.zeros -> {z.dtype}; all zero {bool((ttnn.to_torch(z) == 0).all())}")
+
+
+def _rss_gb():
+    with open("/proc/self/status") as f:
+        for line in f:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) / 1e6
+    return 0.0
+
+
+def _peak_gb():
+    with open("/proc/self/status") as f:
+        for line in f:
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) / 1e6
+    return 0.0
+
+
+def test_bfp8_allocation_host_memory(device):
+    """Host memory of the bfp8 pool's allocation routes for a 2.2 GB bfloat8_b tensor: the pool
+    must not stage its whole size on the host."""
+    import gc
+
+    shape = [1, 1, 2048 * 1024, 32]  # 2,228 MB of bfp8 tiles
+    for name, make in (
+        (
+            "ttnn.zeros",
+            lambda: ttnn.zeros(
+                shape,
+                dtype=ttnn.bfloat8_b,
+                layout=ttnn.TILE_LAYOUT,
+                device=device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            ),
+        ),
+        (
+            "ttnn.full",
+            lambda: ttnn.full(
+                shape,
+                0.0,
+                dtype=ttnn.bfloat8_b,
+                layout=ttnn.TILE_LAYOUT,
+                device=device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            ),
+        ),
+        (
+            "allocate+zeros_like",
+            lambda: ttnn.zeros_like(
+                ttnn.allocate_tensor_on_device(
+                    ttnn.Shape(shape), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+                )
+            ),
+        ),
+    ):
+        gc.collect()
+        before = _rss_gb()
+        try:
+            t = make()
+            ttnn.synchronize_device(device)
+            after = _rss_gb()
+            print(
+                f"{name}: dtype {t.dtype}, host RSS {before:.2f} -> {after:.2f} GB, process peak so far {_peak_gb():.2f} GB"
+            )
+            ttnn.deallocate(t)
+            del t
+        except Exception as e:
+            print(f"{name}: failed {type(e).__name__}: {str(e)[:200]}")
