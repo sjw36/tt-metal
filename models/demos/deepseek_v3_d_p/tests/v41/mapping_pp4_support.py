@@ -282,7 +282,15 @@ class PP4Stage(TtV41Transformer):  # type: ignore[misc]
         self.engram, self.engram_hash = build_engram_modules(mesh, C, ckpt, layers, tokenizer)
         self.embedding = TtV41Embedding(mesh, C, top["embed.weight"]) if embedding else None
         self.head = TtV41Head(mesh, C, top["norm.weight"], top["head.weight"]) if head else None
-        root.mkdir(parents=True, exist_ok=True)
+        # V41_PP4_WEIGHT_CACHE_READ_ONLY=1: the cache is another branch's (or shared) and is only read: a layer it does
+        # not hold complete stops the build before anything is converted into it (begin_layer would also remove an
+        # incomplete layer's files), and a cached layer's marker is not touched again (complete_layer)
+        read_only = os.environ.get("V41_PP4_WEIGHT_CACHE_READ_ONLY", "0") == "1"
+        if read_only:
+            missing = [l for l in layers if not (root / f"layer_{l}.complete").exists()]
+            assert not missing, f"weight cache {root} is read only here and lacks layers {missing}"
+        else:
+            root.mkdir(parents=True, exist_ok=True)
         init_checker(root)
         self.blocks: list[Any] = []
         for layer in layers:
@@ -299,7 +307,8 @@ class PP4Stage(TtV41Transformer):  # type: ignore[misc]
                     weight_cache_path=root,
                 )
             )
-            complete_layer(root, layer)
+            if not read_only:
+                complete_layer(root, layer)
         # A stage past the first would receive the carried delayed pre-mix here; this
         # harness installs the one-hot on every stage, which is a content difference
         # and not a shape one. See the module docstring: timing and capacity only.
