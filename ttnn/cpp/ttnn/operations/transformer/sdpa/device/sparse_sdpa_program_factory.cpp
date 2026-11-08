@@ -73,7 +73,8 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     // Element sizes come from the tensors (no hardcoded byte counts); passed to the kernels as compile args.
     const uint32_t q_elem_bytes = t.q.element_size();
     const bool scaled_kv = attrs.has_scaled_kv();
-    // BFP8_ROWS: the cache is bfloat8_b half-tiles (sparse_sdpa_common.hpp); the reader/writer build bfp8 K tiles
+    // BFP8_ROWS: the cache is bfloat8_b half-tiles (sparse_sdpa_common.hpp); the reader/writer stage them two to a
+    // tile and compute untilizes and tilizes them into the bf16 K tiles
     const bool bfp8_kv = attrs.has_bfp8_rows_kv();
     // a block-float element has no byte size; the BFP8_ROWS kernels never use it
     const uint32_t kv_elem_bytes = bfp8_kv ? 1u : t.kv.element_size();
@@ -98,7 +99,8 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     const bool plain_kv_is_fp8 = !scaled_kv && kv_storage_is_fp8;
     // When K arrives as fp8, tilize it into bfp8_b cb_k_in (fp8->bfp8 is near-lossless, PCC 0.99998) to
     // halve cb_k_in's L1 footprint and cheapen both matmuls. bf16 K keeps bf16 cb_k_in (no precision loss).
-    const tt::DataFormat k_in_df = (scaled_kv || plain_kv_is_fp8 || bfp8_kv) ? tt::DataFormat::Bfp8_b : bf;
+    // BFP8_ROWS: compute untilizes the gathered pairs to bf16 rows and tilizes them, so cb_k_in is the bf16 path's
+    const tt::DataFormat k_in_df = (scaled_kv || plain_kv_is_fp8) ? tt::DataFormat::Bfp8_b : bf;
     const uint32_t k_in_tile_bytes = tt::tile_size(k_in_df);
     const uint32_t k_in_width_tiles = scaled_kv ? vDHt : DHt;
     // Q is handled symmetrically: fp8 Q -> bfp8_b cb_q_in (halves cb_q_in L1, which scales with H), bf16
@@ -150,17 +152,21 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         }
         desc.cbs.push_back(std::move(packed_cb));
     } else if (bfp8_kv) {
-        // the row staging (one spare page so it can start 64-byte aligned); never pushed to compute
-        cb(cb_k_rm, ::sparse_sdpa::BFP8_STAGE_ROW_BYTES, k_chunk + 1, tt::DataFormat::Bfp8_b);
+        // BFP8_ROWS: the reader and writer stage the chunk's keys two to a bfp8 pair tile (cb_k_latent_tile,
+        // double-buffered so the gather of chunk N+1 runs beside the compute of chunk N), with each key's 64-byte
+        // exponent line in a staging of their own (cb_k_scale_bcast, one spare page so it starts 64-byte aligned,
+        // never pushed); compute untilizes the pairs into cb_k_rm's tile-sized bf16 pages (two keys a page) and
+        // tilizes those into cb_k_in as the plain path does
+        cb(cb_k_scale_bcast, ::sparse_sdpa::BFP8_EXP_BYTES, k_chunk + 1, tt::DataFormat::Bfp8_b);
+        cb(cb_k_latent_tile,
+           ::sparse_sdpa::BFP8_TILE_BYTES,
+           (k_chunk / ::sparse_sdpa::BFP8_ROWS_PER_TILE) * ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH,
+           tt::DataFormat::Bfp8_b);
+        cb(cb_k_rm, tile_bytes, k_chunk / ::sparse_sdpa::BFP8_ROWS_PER_TILE, bf);
     } else {
         cb(cb_k_rm, k_row_bytes, k_chunk, native_kv_df);
     }
-    // BFP8_ROWS: the reader writes the K tiles itself, so double-buffer them to keep the gather of chunk N+1 beside
-    // the compute of chunk N (the plain path gets that overlap from cb_k_rm)
-    cb(cb_k_in,
-       k_in_tile_bytes,
-       Skt * k_in_width_tiles * (bfp8_kv ? ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH : 1),
-       k_in_df);
+    cb(cb_k_in, k_in_tile_bytes, Skt * k_in_width_tiles, k_in_df);
     cb(cb_neginf, tile_bytes, 1, bf);
     cb(cb_mask_part, tile_bytes, 1, bf);
     cb(cb_scale, tile_bytes, 1, bf);
@@ -226,7 +232,9 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     reader_ct.insert(
         reader_ct.end(),
         {static_cast<uint32_t>(scaled_kv), v_dim, cb_k_scale_bcast, packed_page_bytes, cb_kreq, cb_kack});
-    reader_ct.insert(reader_ct.end(), {static_cast<uint32_t>(bfp8_kv), cb_k_in});
+    // BFP8_ROWS: the reader fills the pair tiles, not cb_k_in, so their CB rides in this slot
+    reader_ct.insert(
+        reader_ct.end(), {static_cast<uint32_t>(bfp8_kv), static_cast<uint32_t>(bfp8_kv ? cb_k_latent_tile : cb_k_in)});
     TT_FATAL(
         reader_ct.size() == ::sparse_sdpa::reader_ct_arg::END,
         "sparse_sdpa reader compile-time argument layout is out of sync");

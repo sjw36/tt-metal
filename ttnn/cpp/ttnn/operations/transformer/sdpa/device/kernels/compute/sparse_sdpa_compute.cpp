@@ -122,8 +122,9 @@ void kernel_main() {
     constexpr uint32_t cb_col_identity = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_COL_IDENTITY);
     constexpr uint32_t cb_recip_scratch = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_RECIP_SCRATCH);
     constexpr bool scaled_kv = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::SCALED_KV) != 0;
-    // BFP8_ROWS cache: the reader and writer assemble the chunk's bfp8 K tiles in cb_k_in themselves (byte copies
-    // of the cache's half-tiles), so there is no K tilize; QK and PV read cb_k_in as on the plain path
+    // BFP8_ROWS cache: the reader and writer stage the chunk's keys two to a bfp8 tile (cb_k_latent_tile, each key's
+    // half-tile as cached); compute untilizes them into bf16 rows in cb_k_rm and tilizes those as the plain path does,
+    // so QK and PV read the same bf16 cb_k_in
     constexpr bool bfp8_kv = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::BFP8_KV) != 0;
     constexpr uint32_t cb_k_rope_rm = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_K_ROPE_RM);
     constexpr uint32_t cb_k_scale_bcast = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_K_SCALE_BCAST);
@@ -247,7 +248,14 @@ void kernel_main() {
                     k_rm_cb.pop_front(tt::constants::TILE_HEIGHT);
                 }
                 k_in_cb.push_back(Skt * vDHt);
-            } else if constexpr (!bfp8_kv) {
+            } else if constexpr (bfp8_kv) {
+                // untilize the chunk's pair tiles (waits on the reader's gather) into bf16 rows: one tile-sized
+                // cb_k_rm page a pair, each key's 512 dims in order, so 16 pages are one 32-key tile row; then
+                // tilize them into [Skt, DHt] as below. Both move values only: the K tiles are the plain path's.
+                compute_kernel_lib::untilize<1, cb_k_latent_tile, cb_k_rm>(
+                    /*num_blocks=*/Skt * tt::constants::TILE_HEIGHT / sparse_sdpa::BFP8_ROWS_PER_TILE);
+                compute_kernel_lib::tilize<DHt, cb_k_rm, cb_k_in>(/*num_blocks=*/Skt);
+            } else {
                 // tilize K rows -> [Skt, DHt] (waits on reader cb_k_rm -> absorbs the K-read stall)
                 compute_kernel_lib::tilize<DHt, cb_k_rm, cb_k_in>(
                     /*num_blocks=*/Skt, /*total_input_pages=*/Skt * tt::constants::TILE_HEIGHT);

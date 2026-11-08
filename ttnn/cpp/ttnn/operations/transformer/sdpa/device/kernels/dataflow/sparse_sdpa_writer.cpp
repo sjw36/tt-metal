@@ -170,9 +170,9 @@ void kernel_main() {
                 sparse_sdpa::scatter_packed_scales<scale_blocks>(
                     dst_l1, scale_dst_l1, 0, split, packed_row_bytes, latent_row_bytes);
             } else if constexpr (bfp8_kv) {
-                // BFP8_ROWS: keys [0, split) into the reader's staging and K tiles (scale_dst_l1 carries the tiles)
-                sparse_sdpa::bfp8_rows_gather<k_dim / tt::constants::TILE_WIDTH>(
-                    kv, dst_l1, scale_dst_l1, idx_ptr, base, 0, split);
+                // BFP8_ROWS: keys [0, split) into the reader's exponent staging and the pair tiles (scale_dst_l1
+                // carries the pair tiles)
+                sparse_sdpa::bfp8_rows_gather(kv, dst_l1, scale_dst_l1, idx_ptr, base, 0, split);
             } else {
                 sparse_sdpa::trid_ring_gather<
                     block_cyclic,

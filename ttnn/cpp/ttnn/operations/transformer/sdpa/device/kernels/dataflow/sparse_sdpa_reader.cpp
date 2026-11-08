@@ -61,7 +61,8 @@ void kernel_main() {
     constexpr uint32_t packed_row_bytes = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::PACKED_ROW_BYTES);
     constexpr uint32_t cb_kreq = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::CB_KREQ);
     constexpr uint32_t cb_kack = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::CB_KACK);
-    // BFP8_ROWS cache: the gathered rows go straight into the bfp8 K tiles (cb_k_in); cb_k_rm is the row staging
+    // BFP8_ROWS cache: the gathered keys go two to a bfp8 tile into the pair tiles (the factory passes their CB,
+    // cb_k_latent_tile, in this slot) for compute to untilize; cb_k_scale_bcast is the exponent-line staging
     constexpr bool bfp8_kv = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::BFP8_KV) != 0;
     constexpr uint32_t cb_k_in = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::CB_K_IN);
 
@@ -102,10 +103,10 @@ void kernel_main() {
     experimental::CB k_in_cb(cb_k_in);
     uint32_t bfp8_stage_l1 = 0;
     if constexpr (bfp8_kv) {
-        // the staging is reserved once and never pushed (compute does not read cb_k_rm on this path); one spare
-        // page lets the staging start 64-byte aligned, as a DRAM read's destination must
-        k_cb.reserve_back(k_chunk + 1);
-        bfp8_stage_l1 = (k_cb.get_write_ptr() + 63) & ~63u;
+        // the exponent staging is reserved once and never pushed (it is the reader's and writer's alone); one spare
+        // page lets it start 64-byte aligned, as a DRAM read's destination must
+        scale_bcast_cb.reserve_back(k_chunk + 1);
+        bfp8_stage_l1 = (scale_bcast_cb.get_write_ptr() + 63) & ~63u;
     }
 
     for (uint32_t tok = tok_start; tok < tok_start + tok_count; ++tok) {
@@ -207,10 +208,10 @@ void kernel_main() {
                     scale_bcast_cb.push_back(scale_blocks);
                 }
             } else if constexpr (bfp8_kv) {
-                // The chunk's K tiles [Skt, DHt] in bfp8, written here and by the writer (keys [0, half) on its NoC):
-                // zeros first when the chunk has a sentinel suffix (a zero mantissa is a zero), then the keys.
-                constexpr uint32_t DHt = k_dim / tt::constants::TILE_WIDTH;
-                constexpr uint32_t k_tiles = (k_chunk / tt::constants::TILE_HEIGHT) * DHt;
+                // The chunk's keys two to a bfp8 pair tile, written here and by the writer (keys [0, half) on its
+                // NoC): zeros first when the chunk has a sentinel suffix (a zero mantissa is a zero, and compute's
+                // untilize and tilize carry the zeros into K), then the keys.
+                constexpr uint32_t k_tiles = k_chunk / sparse_sdpa::BFP8_ROWS_PER_TILE;
                 k_in_cb.reserve_back(k_tiles);
                 const uint32_t tiles_l1 = k_in_cb.get_write_ptr();
                 if (valid < k_chunk) {
@@ -229,7 +230,7 @@ void kernel_main() {
                     request[sparse_sdpa::gather_request::SCALE_DST_L1] = tiles_l1;
                 }
                 kreq_cb.push_back(1);
-                sparse_sdpa::bfp8_rows_gather<DHt>(kv, bfp8_stage_l1, tiles_l1, idx_ptr, base, half, valid);
+                sparse_sdpa::bfp8_rows_gather(kv, bfp8_stage_l1, tiles_l1, idx_ptr, base, half, valid);
                 kack_cb.wait_front(1);  // the writer's keys are in the tiles
                 kack_cb.pop_front(1);
                 k_in_cb.push_back(k_tiles);
