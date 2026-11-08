@@ -22,6 +22,12 @@ token, the validate skill's full-depth decode check.
 * ``V41_PP4_DEC_DUMP``  ``torch.save`` destination for every step's logits of one slot a mesh row (slots 0 and
   ``USERS``, fp32 on the host) and every slot's argmax, so two runs in two processes (a bf16 and a bfp8 pool) can
   be compared on the logits themselves
+* ``V41_PP4_PROFILE_STAGE``  under the device profiler (``TT_METAL_DEVICE_PROFILER=1``): after the ``STEPS`` steps
+  (which must include the capture, so at least three), ``V41_PP4_PROFILE_REPLAYS`` (3) more steps of that stage
+  alone, its captured step replayed on the in-buffers the last step left (kernel durations do not depend on their
+  values), each between Tracy signposts ``B pp4 profile stage <s> replay <r>`` / ``E ...``; the device profiler is
+  read on every stage's mesh after the prefill, after the joins and after every stage step and handoff, so the
+  device buffer never holds more than one of them (the optimize skill's "Profiling" rules)
 """
 
 import json
@@ -60,6 +66,17 @@ OUT = os.environ.get("V41_PP4_OUT")
 DUMP = os.environ.get("V41_PP4_DEC_DUMP")
 TEXT_REPEAT = os.environ.get("V41_PP4_TEXT_REPEAT", "0") == "1"
 TEXT_BASE = 150000  # tokens of the text taken as the repeated unit (it has ~180K)
+PROFILE_STAGE = os.environ.get("V41_PP4_PROFILE_STAGE")
+PROFILE_STAGE = int(PROFILE_STAGE) if PROFILE_STAGE not in (None, "") else None
+PROFILE_REPLAYS = int(os.environ.get("V41_PP4_PROFILE_REPLAYS", 3))
+PROFILED = os.environ.get("TT_METAL_DEVICE_PROFILER") == "1"
+
+
+def _drain(meshes):
+    """Read the device profiler of every stage's mesh (mid-run dump), so no phase accumulates in its buffer."""
+    if PROFILED:
+        for m in meshes:
+            ttnn.ReadDeviceProfiler(m)
 
 
 @pytest.mark.timeout(int(os.environ.get("V41_PP4_TIMEOUT", 3 * 3600)))
@@ -105,6 +122,7 @@ def test_v41_pp4_decode(mesh_device, device_params):
     try:
         pipe = PP4Pipeline(meshes, per_stage, build)
         plogits, _ = pipe.prefill(prompt, 1)
+        _drain(meshes)
         states = pipe.last_states
         result["prefill_next_token"] = int(plogits[-1].argmax())
         decs = [
@@ -126,6 +144,7 @@ def test_v41_pp4_decode(mesh_device, device_params):
         for m in meshes:
             ttnn.synchronize_device(m)
         result["join_s"] = round(time.time() - t0, 2)
+        _drain(meshes)
         result["dram_after_join_bytes"] = [dram_bytes(m) for m in meshes]
         steps, hits = [], 0
         dump_slots = sorted({0, USERS})
@@ -144,11 +163,13 @@ def test_v41_pp4_decode(mesh_device, device_params):
                 ttnn.synchronize_device(meshes[s])
                 stage_s.append(time.perf_counter() - t0)
                 modes.append(dec.last["mode"])
+                _drain([meshes[s]])
                 if s < STAGES - 1:
                     t0 = time.perf_counter()
                     recv = pipe.carry_decode(s, dec.outb)
                     ttnn.synchronize_device(meshes[s + 1])
                     hand_s.append(time.perf_counter() - t0)
+                    _drain([meshes[s], meshes[s + 1]])
             target = int(text[PROMPT + t + 1])
             argmax = {slot: int(out[slot].argmax()) for slot in slots}
             hit = sum(a == target for a in argmax.values()) / len(slots)
@@ -169,6 +190,26 @@ def test_v41_pp4_decode(mesh_device, device_params):
             steps.append(rec)
             logger.info(f"pp4 decode step {t}: {rec}")
         result["steps_record"] = steps
+        if PROFILE_STAGE is not None:
+            from tracy import signpost
+
+            s, dec = PROFILE_STAGE, decs[PROFILE_STAGE]
+            assert (
+                dec.captures.get("full") is not None
+            ), "the profiled replays need the step's capture: V41_PP4_STEPS >= 3"
+            tokens = {slot: int(text[PROMPT + STEPS - 1]) for slot in slots}
+            prof = []
+            for r in range(PROFILE_REPLAYS):
+                ttnn.synchronize_device(meshes[s])
+                signpost(f"B pp4 profile stage {s} replay {r}")
+                t0 = time.perf_counter()
+                dec.decode(tokens)
+                ttnn.synchronize_device(meshes[s])
+                prof.append({"replay": r, "mode": dec.last["mode"], "stage_s": round(time.perf_counter() - t0, 4)})
+                signpost(f"E pp4 profile stage {s} replay {r}")
+                _drain([meshes[s]])
+            result["profile"] = {"stage": s, "replays": prof}
+            logger.info(f"pp4 decode profile: {result['profile']}")
         if DUMP:
             os.makedirs(os.path.dirname(DUMP) or ".", exist_ok=True)
             torch.save(
