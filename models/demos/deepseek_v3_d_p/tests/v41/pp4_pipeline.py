@@ -105,6 +105,13 @@ def delta_columns(plan: dict, probe: Any) -> tuple[dict[str, tuple[int, int]], A
     return cols, dtype, layout
 
 
+def _free_slice(part: Any, whole: Any) -> None:
+    """Free a ``ttnn.slice`` result, unless it spans the whole tensor: a full-range slice is the input itself (the last
+    chunk's window of a source's index keys is all of them), and freeing it would free the state."""
+    if tuple(part.shape) != tuple(whole.shape):
+        ttnn.deallocate(part)
+
+
 def _bits(t: torch.Tensor) -> torch.Tensor:
     """A host tensor's bit pattern, so a comparison is bit for bit (NaN payloads and signed zeros included)."""
     if t.dtype in (torch.float32, torch.int32):
@@ -514,13 +521,13 @@ class PP4Pipeline:
                 assert n <= int(env.shape[-2]), (name, n, tuple(env.shape))
                 rows = ttnn.slice(src, [0, 0, so, 0], [1, 1, so + n, w])
                 ttnn.experimental.slice_write(rows, env, [0, 0, 0, a], [1, 1, n, a + w], [1, 1, 1, 1])
-                ttnn.deallocate(rows)
+                _free_slice(rows, src)
                 landing.append((dst, do, n, a, w))
         got = bd.carry("delta", env, "replicated")
         for dst, do, n, a, w in landing:
             rows = ttnn.slice(got, [0, 0, 0, a], [1, 1, n, a + w])
             ttnn.experimental.slice_write(rows, dst, [0, 0, do, 0], [1, 1, do + n, w], [1, 1, 1, 1])
-            ttnn.deallocate(rows)
+            _free_slice(rows, got)
 
     def _check_replica(self, b: int, state: Any, nxt: Any) -> None:
         """V41_PP4_CHECK_CROSSING, prefill: after the carry, the consuming stage's replica of every crossing source
@@ -553,8 +560,8 @@ class PP4Pipeline:
                     if chips == 0:  # the chunk's window on the first chip: rows the sender holds non-zero
                         nonzero = int(ha[0, 0, first:end].ne(0).any(-1).sum())
                     chips += 1
-                ttnn.deallocate(sa)
-                ttnn.deallocate(sz)
+                _free_slice(sa, a)
+                _free_slice(sz, z)
                 rec[name] = {
                     "rows": end,
                     "window": [first, end],
