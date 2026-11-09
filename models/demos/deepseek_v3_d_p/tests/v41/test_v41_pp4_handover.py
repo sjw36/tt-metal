@@ -69,6 +69,8 @@ from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import (
 MODE = os.environ.get("V41_PP4_HO_MODE", "alias")
 ROWS = [int(r) for r in os.environ.get("V41_PP4_HO_ROWS", "32,10240").split(",") if r.strip()]
 REPS = int(os.environ.get("V41_PP4_HO_REPS", "3"))
+# d2d only: boundary 3 is stage 3 -> stage 0, which no pipeline carries (the next token goes through the host); it
+# measures the wrap (2 hops under V41_PP4_LAYOUT=rowpair, 4 under the declared layout).
 BOUNDARIES = [int(b) for b in os.environ.get("V41_PP4_HO_BOUNDARIES", "0,1,2").split(",") if b.strip()]
 # alias only: ask for the child-side waits found hanging (a hang ends the job; it runs last)
 CHILD_WAITS = os.environ.get("V41_PP4_HO_CHILD_WAITS", "1") not in ("0", "", "no")
@@ -254,7 +256,7 @@ def run_d2d(stages: list[Any], rows: int, result: dict[str, Any]) -> None:
     workers = ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 1))
     rec["boundaries"] = []
     for b in BOUNDARIES:
-        snd, rcv = stages[b], stages[b + 1]
+        snd, rcv = stages[b], stages[(b + 1) % STAGES]
         t0 = time.perf_counter()
         sender, receiver = ttnn.D2DStreamService.create_pair(
             sender_mesh=snd,
@@ -283,13 +285,15 @@ def run_d2d(stages: list[Any], rows: int, result: dict[str, Any]) -> None:
                 times.append(time.perf_counter() - t0)
                 checks.append(compare([ttnn.to_torch(t) for t in ttnn.get_device_tensors(got)], expect))
                 ttnn.deallocate(out)
-                logger.info(f"d2d rows={rows} {b}->{b + 1} rep {rep}: {times[-1] * 1e3:.2f} ms, {checks[-1]}")
+                logger.info(
+                    f"d2d rows={rows} {b}->{(b + 1) % STAGES} rep {rep}: {times[-1] * 1e3:.2f} ms, {checks[-1]}"
+                )
         finally:
             del receiver
             del sender
         rec["boundaries"].append(
             {
-                "boundary": f"{b}->{b + 1}",
+                "boundary": f"{b}->{(b + 1) % STAGES}",
                 "setup_s": round(setup, 3),
                 "s": [round(t, 5) for t in times],
                 "checks": checks,
