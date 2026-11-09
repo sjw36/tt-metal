@@ -20,9 +20,10 @@ Three schedules over the same captures:
   per-stage chunk time and the boundaries, the cadence term taken traced;
 * ``overlapped(requests)`` -- a stream of requests of the traced length, item ``(r, c)`` entering stage ``s`` at
   wave ``r * chunks + c + s``. Every wave issues each busy stage's replay without waiting, then carries each
-  boundary in order (a carry drains its receiving stage first, so it lands after that stage's replay of the
-  wave), so the four stages run at once on their disjoint meshes and a wave costs about the slowest replay plus
-  the carries. The wave time in steady state is the pipelined prefill rate.
+  boundary in reverse order, each stage advancing after its own outgoing carry (a carry drains its receiving
+  stage first, so it lands after that stage's replay of the wave), so the four stages run at once on their
+  disjoint meshes and a wave costs about the slowest replay plus the carries. The wave time in steady state is
+  the pipelined prefill rate.
 
 Every request's state is its stage's one state, reset when the request's first chunk reaches that stage: a stage
 processes the items in order, so a state is never shared by two requests in flight.
@@ -213,8 +214,7 @@ class TracedPipeline:
         for w in range(waves):
             t0 = time.perf_counter()
             busy = {}
-            # issue: every busy stage's replay, not awaited. A state's host bookkeeping advances here, before any
-            # carry of the wave, because advance() clears the selection a carry into that stage delivers
+            # issue: every busy stage's replay, not awaited
             for s in range(n):
                 i = w - s
                 if 0 <= i < len(items):
@@ -222,16 +222,6 @@ class TracedPipeline:
                     if s == 0 and c == 0:
                         self._reset(0)
                     busy[s] = (r, c, self._step(s, c, "replay", timed=False))
-                    self.states[s].advance(self.hosts[s][c].length)
-            # carry: boundary by boundary; each drains its receiving stage, so it lands after that stage's replay.
-            # A request's first chunk resets the receiving stage's state first (its previous request is done there)
-            for b in range(n - 1):
-                if b in busy:
-                    _, c, (x, pre) = busy[b]
-                    if c == 0:
-                        self._reset(b + 1)
-                    self.states[b].selection = dict(self.selection[b][c])
-                    self._hand_over(b, x, pre, timed=False)
             if n - 1 in busy:
                 r, c, (x, pre) = busy[n - 1]
                 rows += self._score(c, x, pre)
@@ -240,6 +230,21 @@ class TracedPipeline:
                     ttnn.synchronize_device(last.mesh_device)
                     logits.append(last._logits(rows))  # read now: nothing allocated here may outlive a replay
                     rows = []
+                self.states[n - 1].advance(self.hosts[n - 1][c].length)
+            # carry: boundary by boundary in reverse, each drains its receiving stage, so it lands after that
+            # stage's replay. A stage advances right after its own outgoing carry and before the carry into it:
+            # the delta carry reads the sender's chunk window at its start and requires the receiver to have reached
+            # the same start (advancing at issue, as this loop did before the delta crossings,
+            # put the sender a chunk ahead), and advance() clears the selection the carry into it delivers. A
+            # request's first chunk resets the receiving stage's state first (its previous request is done there)
+            for b in reversed(range(n - 1)):
+                if b in busy:
+                    _, c, (x, pre) = busy[b]
+                    if c == 0:
+                        self._reset(b + 1)
+                    self.states[b].selection = dict(self.selection[b][c])
+                    self._hand_over(b, x, pre, timed=False)
+                    self.states[b].advance(self.hosts[b][c].length)
             for s in busy:
                 ttnn.synchronize_device(self.stages[s].mesh_device)
             wave_s.append(time.perf_counter() - t0)
