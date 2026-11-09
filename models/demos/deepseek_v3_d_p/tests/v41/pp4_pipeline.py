@@ -50,6 +50,17 @@ which pack a boundary's sources. Untraced: the
 host issues every stage in turn and the device overlaps what the queues allow. Correctness is judged against the
 same layer schedule run unsplit on one stage's mesh (``prefill_reference``), bit for bit, and at full depth by
 next-token accuracy on the real text.
+
+**The schedule** (``V41_PP4_SCHEDULE``). ``serial`` (the default): a chunk
+crosses every stage and boundary before the next chunk starts, as above. ``microbatch``: the chunks fill the pipeline.
+At tick ``k`` stage ``s`` runs chunk ``k - s``; the host issues every busy stage's chunk without waiting, so the four
+child meshes compute at once, then synchronizes them all and carries 2->3, 1->2, 0->1. A carry drains both of its
+stages (the D2D lease: ``release_fabric_links`` only once the stage's queue is finished), so a tick is the slowest
+stage's chunk plus the carries. The carries run in reverse order, each stage's own outgoing carry before the carry
+into it, because ``advance`` clears the selection a carry delivers: a stage sends its top-k, advances, then receives
+the next chunk's. The chunks' arithmetic and carries are the serial schedule's; only their order in time changes, so
+the two are bit-identical. ``prefill(timed=True)`` then records each tick: every stage's issue time (host), the time
+its synchronize returned, the carries and the tick (``tick_records``).
 """
 
 import os
@@ -81,6 +92,9 @@ CROSSING = os.environ.get("V41_PP4_CROSSING", "delta")
 # synchronizes each stage after its layers and each boundary after its carry, and logs both, so a hang names its place
 PREFILL_STEP_LOG = os.environ.get("V41_PP4_PREFILL_STEP_LOG", "0") == "1"
 assert CROSSING in ("delta", "whole"), f"V41_PP4_CROSSING must be delta or whole, not {CROSSING!r}"
+# V41_PP4_SCHEDULE: ``serial`` (default) or ``microbatch`` (the module docstring, "The schedule")
+SCHEDULE = os.environ.get("V41_PP4_SCHEDULE", "serial")
+assert SCHEDULE in ("serial", "microbatch"), f"V41_PP4_SCHEDULE must be serial or microbatch, not {SCHEDULE!r}"
 ROWS = ttnn.TILE_SIZE  # the decode tile
 
 
@@ -309,6 +323,7 @@ class PP4Pipeline:
         self._open_pairs()
         self.stage_s: list[list[float]] = [[] for _ in range(n)]  # per stage, per chunk: issue + device, synced
         self.boundary_s: list[list[float]] = [[] for _ in range(n - 1)]
+        self.tick_records: list[dict] = []  # the microbatch schedule's, per tick (timed)
 
     def _open_pairs(self) -> None:
         """Every boundary's pairs, from the stage geometry and a consuming stage's own state tensors, before any
@@ -395,13 +410,22 @@ class PP4Pipeline:
             b.close()
 
     def prefill(
-        self, tokens: torch.Tensor, scored: int = 1, timed: bool = False, states: list | None = None
+        self,
+        tokens: torch.Tensor,
+        scored: int = 1,
+        timed: bool = False,
+        states: list | None = None,
+        schedule: str | None = None,
     ) -> tuple[torch.Tensor, dict]:
         """tokens [S] -> (fp32 logits [scored, vocab] of the last ``scored`` positions, the final x / pre on host).
 
         ``timed``: synchronize each stage after its layers and each boundary after its carry, so the per-stage
         and per-boundary seconds are isolated -- a serial pipeline, the right instrument for cadence, not for
-        overlap."""
+        overlap. ``schedule``: ``serial`` or ``microbatch`` (default ``V41_PP4_SCHEDULE``; the module docstring);
+        under ``microbatch`` ``timed`` synchronizes each carry's receiving stage after it, and every tick is
+        recorded in ``tick_records``."""
+        schedule = schedule or SCHEDULE
+        assert schedule in ("serial", "microbatch"), schedule
         n = len(self.stages)
         gens = [stage_chunks(st, tokens, scored) for st in self.stages]
         if states is None:
@@ -410,6 +434,12 @@ class PP4Pipeline:
             for st, state in zip(self.stages, states, strict=True):
                 st.reset_state(state)
         first_scored = int(tokens.numel()) - scored
+        if schedule == "microbatch":
+            scored_rows, final = self._prefill_ticks(gens, states, tokens, first_scored, timed)
+            last = self.stages[-1]
+            ttnn.synchronize_device(last.mesh_device)
+            self.last_states = states
+            return last._logits(scored_rows), final
         scored_rows: list = []
         final: dict = {}
         for inputs in zip(*gens, strict=True):
@@ -459,6 +489,74 @@ class PP4Pipeline:
             logger.info("PP4 prefill step: prefill done")
         self.last_states = states  # each stage's prefill state, for a decode pool's join
         return last._logits(scored_rows), final
+
+    def _prefill_ticks(self, gens: list, states: list, tokens: torch.Tensor, first_scored: int, timed: bool):
+        """The microbatch schedule of ``prefill`` (the module docstring): chunk ``k - s`` on stage ``s`` at tick
+        ``k``, every busy stage issued before any is awaited, then the carries in reverse order. -> (the scored rows,
+        the final x / pre)."""
+        n = len(self.stages)
+        chunks = -(-int(tokens.numel()) // self.stages[0].chunk)
+        hosts: list = [None] * n
+        outs: list = [None] * n  # (x, pre) each busy stage produced this tick
+        recv: list = [None] * n  # (x, pre) the carry into stage s landed, for its next chunk
+        scored_rows: list = []
+        final: dict = {}
+        self.tick_records = []
+        for k in range(chunks + n - 1):
+            k0 = time.perf_counter()
+            busy = [s for s in range(n) if 0 <= k - s < chunks]
+            issue, staging, done = [None] * n, [None] * n, [None] * n
+            for s in busy:
+                st, state = self.stages[s], states[s]
+                i0 = time.perf_counter()
+                host, ids, engram, staged = next(gens[s])  # the host staging, then a sync of this (idle) stage
+                hosts[s] = host
+                if s == 0:
+                    x = mhc_expand(ttnn.typecast(st.embedding(ids), ttnn.float32), C.HC_MULT)
+                    pre = st.pre_mix
+                else:
+                    (x, pre), recv[s] = recv[s], None
+                for layer, block in zip(st.layers, st.blocks, strict=True):
+                    if layer in st.engram:
+                        x = st.engram[layer](x, engram[layer])
+                    x, pre = block(x, pre, state, host.length)
+                if s == n - 1:
+                    scored_rows += self._head(st, x, pre, host.start, host.length, first_scored)
+                    if host.start + host.length >= int(tokens.numel()):
+                        final = {"x": x, "pre": pre}
+                outs[s] = (x, pre)
+                issue[s] = round(time.perf_counter() - i0, 4)
+                staging[s] = round(staged, 4)
+            for s in busy:
+                ttnn.synchronize_device(self.stages[s].mesh_device)
+                done[s] = round(time.perf_counter() - k0, 4)
+            if n - 1 in busy:
+                states[n - 1].advance(hosts[n - 1].length)
+            carry = [None] * (n - 1)
+            for b in reversed(range(n - 1)):  # each stage sends, then advances, then receives
+                if b in busy:
+                    c0 = time.perf_counter()
+                    x, pre = outs[b]
+                    recv[b + 1] = self._carry(b, x, pre, states[b], states[b + 1])
+                    if timed:
+                        ttnn.synchronize_device(self.stages[b + 1].mesh_device)
+                    carry[b] = round(time.perf_counter() - c0, 4)
+                    states[b].advance(hosts[b].length)
+            outs = [None] * n
+            rec = {
+                "k": k,
+                "chunks": [k - s if s in busy else None for s in range(n)],
+                "issue_s": issue,
+                "staging_s": staging,
+                "done_s": done,
+                "carry_s": carry,
+                "tick_s": round(time.perf_counter() - k0, 4),
+            }
+            self.tick_records.append(rec)
+            logger.info(f"pp4 prefill tick {k}: {rec}")
+        for s, gen in enumerate(gens):  # every stage consumed exactly ``chunks`` chunks
+            assert next(gen, None) is None, f"stage {s}: chunks left after {chunks}"
+        return scored_rows, final
 
     def _carry(self, b: int, x: Any, pre: Any, state: Any, nxt: Any) -> tuple[Any, Any]:
         """Boundary b -> b+1: the stream, the pre-mix and the crossings, into the next stage."""

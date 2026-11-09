@@ -27,6 +27,10 @@ carried by ttnn.D2DStreamService child to child.
                            source, the consuming stage's replica against the sender's state, every compressed row
                            written so far, chip by chip; the records are in the result
 * ``V41_PP4_CROSSING``     ``delta`` (default) or ``whole``: the crossing form (pp4_pipeline's docstring)
+* ``V41_PP4_SCHEDULE``     ``serial`` (default) or ``microbatch``: chunk ``k - s`` on stage ``s`` at tick ``k``, the
+                           four stages computing at once (pp4_pipeline's docstring, "The schedule"); every tick's
+                           record (each stage's issue, staging and synchronize times, the carries) is in the run's
+                           ``ticks``
 
 Expert routing and everything else run on the real stream here: unlike the stage harness, every stage after the
 first is fed what the stage before it produced.
@@ -53,7 +57,7 @@ from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import (
     release_stages,
     save_json,
 )
-from models.demos.deepseek_v3_d_p.tests.v41.pp4_pipeline import PP4Pipeline, stage_plan, stream_to_host
+from models.demos.deepseek_v3_d_p.tests.v41.pp4_pipeline import SCHEDULE, PP4Pipeline, stage_plan, stream_to_host
 from models.demos.deepseek_v3_d_p.tests.v41.weight_cache import weight_cache_dir
 from models.demos.deepseek_v3_d_p.tt.v41.weights import resolve_checkpoint
 
@@ -119,6 +123,7 @@ def test_v41_pp4_pipeline(mesh_device, device_params):
     max_seq = -(-SEQ // CHUNK) * CHUNK
     result = {
         "label": "PP4_PIPELINE_prefill_untraced",
+        "schedule": SCHEDULE,
         "stages": per_stage,
         "cut": None if SPEC else CUT,
         "seq": SEQ,
@@ -166,6 +171,7 @@ def test_v41_pp4_pipeline(mesh_device, device_params):
         for rep in range(REPEATS + 1):
             pipe.stage_s = [[] for _ in per_stage]
             pipe.boundary_s = [[] for _ in per_stage[1:]]
+            pipe.tick_records = []
             t0 = time.time()
             logits, final = pipe.prefill(tokens, SCORED, timed=TIMED)
             wall = time.time() - t0
@@ -173,8 +179,10 @@ def test_v41_pp4_pipeline(mesh_device, device_params):
             if TIMED:
                 rec["stage_s"] = [[round(t, 4) for t in ts] for ts in pipe.stage_s]
                 rec["boundary_s"] = [[round(t, 4) for t in ts] for ts in pipe.boundary_s]
+            if SCHEDULE == "microbatch":
+                rec["ticks"] = pipe.tick_records
             runs.append(rec)
-            logger.info(f"pipeline rep {rep}: {rec}")
+            logger.info(f"pipeline rep {rep}: {({k: v for k, v in rec.items() if k != 'ticks'})}")
         result["runs"] = runs
         result["boundary_pairs"] = [dict(b.bytes) for b in pipe.boundaries]
         result["selection_columns"] = [{k: list(v) for k, v in c.items()} for c in pipe.sel_cols]
