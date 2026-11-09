@@ -26,8 +26,27 @@ What crosses a boundary b -> b+1 is read from the implementation, not from a tab
   stage (copies: exact). The top-k and the list share one pair because a chip offers 7 claimable service cores and
   each pair claims one on every chip of both stages; literal stage 2 already uses all 7.
 
+**The crossing form** (``V41_PP4_CROSSING``). ``delta`` (the default): a
+boundary carries only the rows of each crossing source that the chunk or the step wrote, into the consuming stage's
+replica, through two pairs whose size does not depend on ``max_seq``:
+
+* ``delta`` (prefill) ``[1, 1, chunk / r_min, sum of widths]`` row-major, replicated: a chunk's new compressed rows of
+  every crossing source side by side in fixed columns (``delta_columns``: the KV rows, then the index keys when the
+  next stage scores the source), the rows ``[start / r, start / r + chunk / r)`` of each (the chunk's own window of
+  the source's compressed rows, which holds every row the chunk wrote), written into the replica at the same rows;
+* ``ddelta`` (decode) ``[1, 1, 32, the same widths]``: the step's 32-row tile of each source's new row and index
+  keys (``rows<src>``, ``keys<src>`` of pp4_decode.StageDecoder) in the same columns.
+
+The two take one service core each, where the whole form takes one a crossing tensor (``kv<src>``, ``index_k<src>``)
+and borrows them for decode: at the literal cut that is 7 of 7 on stages 1 and 2 either way. The window region of a
+source's KV tensor (its first WINDOW_SLOT + chunk rows) is not carried: every consumer layer rewrites it with its own
+window before its attention reads it (V41PrefillState.write_window). ``whole``: the form before this branch, every
+crossing tensor carried whole each chunk, and each decode crossing carried in an envelope of the whole prefill
+state's size. The two must give bit-identical logits and selections (copies either way).
+
 Each carried quantity is its own D2D pair (a pair is one fixed spec), created before any traffic, except the
-selection pair, which packs the top-k and the candidate list of a boundary that carries both. Untraced: the
+selection pair, which packs the top-k and the candidate list of a boundary that carries both, and the delta pairs,
+which pack a boundary's sources. Untraced: the
 host issues every stage in turn and the device overlaps what the queues allow. Correctness is judged against the
 same layer schedule run unsplit on one stage's mesh (``prefill_reference``), bit for bit, and at full depth by
 next-token accuracy on the real text.
@@ -42,7 +61,6 @@ from loguru import logger
 
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41_flash_config import DeepSeekV41FlashConfig as C
-from models.demos.deepseek_v3_d_p.tt.v41.indexer import CandidateBlocks
 from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import (
     PP4Stage,
     external_sources,
@@ -50,12 +68,50 @@ from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import (
     stage_chunks,
 )
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand
+from models.demos.deepseek_v3_d_p.tt.v41.indexer import CandidateBlocks
 
 _WORKERS = ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 1))
 _FIFO = 16384
 # V41_PP4_CHECK_CROSSING=1: after each carry of a selection, read what was sent and what arrived to the host and
 # compare them bit for bit, chip by chip (a unit check of the crossing inside a real pipeline; costs host reads)
 CHECK_CROSSING = os.environ.get("V41_PP4_CHECK_CROSSING", "0") == "1"
+# V41_PP4_CROSSING: ``delta`` (default) or ``whole`` (the module docstring, "The crossing form")
+CROSSING = os.environ.get("V41_PP4_CROSSING", "delta")
+assert CROSSING in ("delta", "whole"), f"V41_PP4_CROSSING must be delta or whole, not {CROSSING!r}"
+ROWS = ttnn.TILE_SIZE  # the decode tile
+
+
+def delta_columns(plan: dict, probe: Any) -> tuple[dict[str, tuple[int, int]], Any, Any]:
+    """The delta pairs' columns at one boundary: ``kv<src>`` (the source's KV row width) then ``index_k<src>`` (when
+    the next stage scores the source), per crossing source in plan order; and the one dtype and layout they share,
+    read from the consuming stage's own state tensors (``probe``). Empty when the boundary carries no source."""
+    cols, a, kinds = {}, 0, set()
+    for source in plan["kv"]:
+        names = [(f"kv{source}", probe.kv[source])]
+        if source in plan["index_k"]:
+            names.append((f"index_k{source}", probe.index_k[source]))
+        for name, t in names:
+            w = int(t.shape[-1])
+            cols[name] = (a, w)
+            a += w
+            kinds.add((t.dtype, t.layout))
+    if not cols:
+        return {}, None, None
+    if len(kinds) != 1:
+        # e.g. TT_V41_KV_FORMAT=scaled_fp8 states (uint8 KV rows beside bf16 index keys): one pair holds one dtype
+        raise NotImplementedError(f"the delta pair packs one dtype, the crossing has {sorted(map(str, kinds))}")
+    (dtype, layout) = kinds.pop()
+    assert layout == ttnn.ROW_MAJOR_LAYOUT, layout
+    return cols, dtype, layout
+
+
+def _bits(t: torch.Tensor) -> torch.Tensor:
+    """A host tensor's bit pattern, so a comparison is bit for bit (NaN payloads and signed zeros included)."""
+    if t.dtype in (torch.float32, torch.int32):
+        return t.view(torch.int32)
+    if t.dtype in (torch.bfloat16, torch.float16, torch.int16):
+        return t.view(torch.int16)
+    return t
 
 
 def selection_columns(plan: dict) -> dict[str, tuple[int, int]]:
@@ -81,6 +137,10 @@ def chip_tensors(t: Any) -> torch.Tensor:
     if not chips[0].is_floating_point():
         chips = [c.to(torch.int64) & 0xFFFFFFFF for c in chips]
     return torch.stack(chips)
+
+
+def _alloc(mesh: Any, shape: Sequence[int], dtype: Any, layout: Any) -> Any:
+    return ttnn.allocate_tensor_on_device(ttnn.Shape(list(shape)), dtype, layout, mesh, ttnn.DRAM_MEMORY_CONFIG)
 
 
 def _placements(kind: str) -> list[Any]:
@@ -233,6 +293,9 @@ class PP4Pipeline:
         self.sel_cols = [selection_columns(p) for p in self.plan]
         self.crossing_checks: list[dict] = []  # V41_PP4_CHECK_CROSSING: one record a carried selection
         self.decode_envelopes: dict[int, dict[str, Any]] = {}
+        self.crossing = CROSSING
+        self.delta_cols: list[dict[str, tuple[int, int]]] = [{} for _ in self.plan]  # the delta form's columns
+        self._delta_env: dict[int, Any] = {}  # the prefill delta's fixed sender buffer, per boundary
         self._open_pairs()
         self.stage_s: list[list[float]] = [[] for _ in range(n)]  # per stage, per chunk: issue + device, synced
         self.boundary_s: list[list[float]] = [[] for _ in range(n - 1)]
@@ -247,12 +310,25 @@ class PP4Pipeline:
             rows = st.chunk // sp
             probe = st.new_state()
             plan = self.plan[b]
-            for source in plan["kv"]:
-                t = probe.kv[source]
-                bd.open(f"kv{source}", tuple(t.shape), t.dtype, t.layout, "replicated")
-            for source in plan["index_k"]:
-                t = probe.index_k[source]
-                bd.open(f"index_k{source}", tuple(t.shape), t.dtype, t.layout, "replicated")
+            mesh = self.stages[b].mesh_device
+            if self.crossing == "whole":
+                for source in plan["kv"]:
+                    t = probe.kv[source]
+                    bd.open(f"kv{source}", tuple(t.shape), t.dtype, t.layout, "replicated")
+                for source in plan["index_k"]:
+                    t = probe.index_k[source]
+                    bd.open(f"index_k{source}", tuple(t.shape), t.dtype, t.layout, "replicated")
+            else:
+                dcols, dtype, layout = delta_columns(plan, probe)
+                self.delta_cols[b] = dcols
+                if dcols:
+                    # a chunk's new rows of the boundary's lowest-ratio source bound the delta's rows; the decode
+                    # step's are the 32-row tile. Both are fixed: neither depends on max_seq
+                    rows_p = st.chunk // min(C.compress_ratio(s) for s in plan["kv"])
+                    width = max(a + w for a, w in dcols.values())
+                    bd.open("delta", (1, 1, rows_p, width), dtype, layout, "replicated")
+                    bd.open("ddelta", (1, 1, ROWS, width), dtype, layout, "replicated")
+                    self._delta_env[b] = _alloc(mesh, (1, 1, rows_p, width), dtype, layout)
             cols = self.sel_cols[b]
             if cols:
                 # the top-k (if any) and the candidate list, side by side in one uint32 pair (the service-core
@@ -281,17 +357,22 @@ class PP4Pipeline:
             # HC_MULT = 4 wide in a 32-wide tile and a pair's spec must fill its buffer, so it rides padded to a tile
             width = C.HC_MULT * C.EMB_SIZE // tp + ttnn.TILE_SIZE
             bd.open("xp", (1, 1, rows, width), ttnn.float32, ttnn.TILE_LAYOUT, "sharded")
-            # the decode step's own: the 32-row tile's stream and pre-mix; its crossings travel in the prefill pairs
-            # of the same name, written into these sender-side envelopes (decode_envelopes, carry_decode)
+            # the decode step's own: the 32-row tile's stream and pre-mix; its crossings travel in the ``ddelta`` pair
+            # (the delta form) or in the prefill pairs of the same name (the whole form), written into these
+            # sender-side envelopes (decode_envelopes, carry_decode)
             bd.open("dxp", (1, 1, ttnn.TILE_SIZE, width), ttnn.float32, ttnn.TILE_LAYOUT, "sharded")
-            mesh = self.stages[b].mesh_device
             env = {}
-            for source in plan["kv"]:
-                t = probe.kv[source]
-                env[f"kv{source}"] = ttnn.allocate_tensor_on_device(t.spec, mesh)
-            for source in plan["index_k"]:
-                t = probe.index_k[source]
-                env[f"index_k{source}"] = ttnn.allocate_tensor_on_device(t.spec, mesh)
+            if self.crossing == "whole":
+                # the envelopes of the whole form: the decode's 32 rows ride at the head of a whole prefill state
+                for source in plan["kv"]:
+                    t = probe.kv[source]
+                    env[f"kv{source}"] = ttnn.allocate_tensor_on_device(t.spec, mesh)
+                for source in plan["index_k"]:
+                    t = probe.index_k[source]
+                    env[f"index_k{source}"] = ttnn.allocate_tensor_on_device(t.spec, mesh)
+            elif self.delta_cols[b]:
+                dwidth = max(a + w for a, w in self.delta_cols[b].values())
+                env["ddelta"] = _alloc(mesh, (1, 1, ROWS, dwidth), dtype, layout)
             if self.sel_cols[b]:
                 env["sel"] = self._sel_wide[b]
             elif plan["topk"] is not None:
@@ -356,10 +437,15 @@ class PP4Pipeline:
     def _carry(self, b: int, x: Any, pre: Any, state: Any, nxt: Any) -> tuple[Any, Any]:
         """Boundary b -> b+1: the stream, the pre-mix and the crossings, into the next stage."""
         bd, plan = self.boundaries[b], self.plan[b]
-        for source in plan["kv"]:
-            ttnn.copy(bd.carry(f"kv{source}", state.kv[source], "replicated"), nxt.kv[source])
-        for source in plan["index_k"]:
-            ttnn.copy(bd.carry(f"index_k{source}", state.index_k[source], "replicated"), nxt.index_k[source])
+        if self.crossing == "whole":
+            for source in plan["kv"]:
+                ttnn.copy(bd.carry(f"kv{source}", state.kv[source], "replicated"), nxt.kv[source])
+            for source in plan["index_k"]:
+                ttnn.copy(bd.carry(f"index_k{source}", state.index_k[source], "replicated"), nxt.index_k[source])
+        elif self.delta_cols[b]:
+            self._carry_delta(b, state, nxt)
+        if CHECK_CROSSING and plan["kv"]:
+            self._check_replica(b, state, nxt)
         if self.sel_cols[b]:
             self._carry_selection(b, state, nxt)
         elif plan["topk"] is not None:
@@ -391,6 +477,94 @@ class PP4Pipeline:
         ttnn.deallocate(padded)
         ttnn.deallocate(xp)
         return x_next, pre_next
+
+    @staticmethod
+    def _delta_rows(state: Any, source: int) -> tuple[int, int]:
+        """(first, count) of the compressed rows of ``source`` a chunk starting at ``state.start`` may write: the
+        chunk's own window of them, ``chunk / ratio`` rows from ``start / ratio`` (V41CacheGeometry.new_compressed_rows
+        writes a subset of it: the complete groups of the chunk's valid length)."""
+        r, g = C.compress_ratio(source), state.geometry
+        assert r >= 1 and state.start % r == 0, (source, r, state.start)
+        first = state.start // r
+        return first, min(g.chunk // r, g.compressed_rows(r) - first)
+
+    def _carry_delta(self, b: int, state: Any, nxt: Any) -> None:
+        """The delta form's prefill crossing: each crossing source's rows of this chunk's window (``_delta_rows``),
+        KV and index keys, sliced from the sender's state into the fixed sender buffer at their columns, carried once
+        in the ``delta`` pair, and written into the consuming stage's replica at the same rows (copies: exact)."""
+        bd, plan, cols, env = self.boundaries[b], self.plan[b], self.delta_cols[b], self._delta_env[b]
+        assert nxt.start == state.start, (b, nxt.start, state.start)  # the stages advance in lockstep
+        landing = []
+        for source in plan["kv"]:
+            first, n = self._delta_rows(state, source)
+            items = [
+                (
+                    f"kv{source}",
+                    state.kv[source],
+                    nxt.kv[source],
+                    state.geometry.kv_row_of_compressed(first),
+                    nxt.geometry.kv_row_of_compressed(first),
+                )
+            ]
+            if source in plan["index_k"]:
+                items.append((f"index_k{source}", state.index_k[source], nxt.index_k[source], first, first))
+            for name, src, dst, so, do in items:
+                a, w = cols[name]
+                assert int(src.shape[-1]) == w == int(dst.shape[-1]), (name, tuple(src.shape), tuple(dst.shape), w)
+                assert n <= int(env.shape[-2]), (name, n, tuple(env.shape))
+                rows = ttnn.slice(src, [0, 0, so, 0], [1, 1, so + n, w])
+                ttnn.experimental.slice_write(rows, env, [0, 0, 0, a], [1, 1, n, a + w], [1, 1, 1, 1])
+                ttnn.deallocate(rows)
+                landing.append((dst, do, n, a, w))
+        got = bd.carry("delta", env, "replicated")
+        for dst, do, n, a, w in landing:
+            rows = ttnn.slice(got, [0, 0, 0, a], [1, 1, n, a + w])
+            ttnn.experimental.slice_write(rows, dst, [0, 0, do, 0], [1, 1, do + n, w], [1, 1, 1, 1])
+            ttnn.deallocate(rows)
+
+    def _check_replica(self, b: int, state: Any, nxt: Any) -> None:
+        """V41_PP4_CHECK_CROSSING, prefill: after the carry, the consuming stage's replica of every crossing source
+        against the sender's state, every chip, bit for bit, over every compressed row up to the end of this chunk's
+        window (KV and index keys). The window region is each consumer layer's own scratch and is not compared."""
+        rec = {"boundary": b, "phase": "prefill-replica", "crossing": self.crossing, "start": int(state.start)}
+        plan = self.plan[b]
+        for source in plan["kv"]:
+            first, n = self._delta_rows(state, source)
+            end = first + n
+            items = [
+                (
+                    f"kv{source}",
+                    state.kv[source],
+                    nxt.kv[source],
+                    state.geometry.kv_row_of_compressed(0),
+                    nxt.geometry.kv_row_of_compressed(0),
+                )
+            ]
+            if source in plan["index_k"]:
+                items.append((f"index_k{source}", state.index_k[source], nxt.index_k[source], 0, 0))
+            for name, a, z, oa, oz in items:
+                w = int(a.shape[-1])
+                sa = ttnn.slice(a, [0, 0, oa, 0], [1, 1, oa + end, w])
+                sz = ttnn.slice(z, [0, 0, oz, 0], [1, 1, oz + end, w])
+                equal, chips, nonzero = True, 0, 0
+                for da, dz in zip(ttnn.get_device_tensors(sa), ttnn.get_device_tensors(sz), strict=True):
+                    ha, hz = _bits(ttnn.to_torch(da)), _bits(ttnn.to_torch(dz))
+                    equal &= bool(torch.equal(ha, hz))
+                    if chips == 0:  # the chunk's window on the first chip: rows the sender holds non-zero
+                        nonzero = int(ha[0, 0, first:end].ne(0).any(-1).sum())
+                    chips += 1
+                ttnn.deallocate(sa)
+                ttnn.deallocate(sz)
+                rec[name] = {
+                    "rows": end,
+                    "window": [first, end],
+                    "window_rows_nonzero": nonzero,
+                    "chips": chips,
+                    "equal": equal,
+                }
+        self.crossing_checks.append(rec)
+        logger.info(f"crossing check: {rec}")
+        assert all(v["equal"] for v in rec.values() if isinstance(v, dict)), rec
 
     def _carry_selection(self, b: int, state: Any, nxt: Any) -> None:
         """The selection pair of a boundary that carries the candidate list: the top-k (narrower ones padded into
@@ -432,22 +606,24 @@ class PP4Pipeline:
         rec = {"boundary": b, "phase": phase}
         for name, (t, _, _) in sent.items():
             a, z = chip_tensors(t), chip_tensors(recv[name])
-            rec[name] = {
-                "shape": list(a.shape),
-                "equal": bool(torch.equal(a, z)),
-                "sentinels": int(a.eq(0xFFFFFFFF).sum()),
-                "distinct": int(a.unique().numel()),
-            }
+            rec[name] = {"shape": list(a.shape), "equal": bool(torch.equal(_bits(a), _bits(z)))}
+            if a.is_floating_point():  # a source's rows or index keys (decode): how many rows hold anything
+                rec[name]["nonzero_rows"] = int(a.reshape(-1, a.shape[-1]).ne(0).any(-1).sum())
+            else:
+                rec[name].update({"sentinels": int(a.eq(0xFFFFFFFF).sum()), "distinct": int(a.unique().numel())})
         self.crossing_checks.append(rec)
         logger.info(f"crossing check: {rec}")
         assert all(v["equal"] for k, v in rec.items() if isinstance(v, dict)), rec
 
     def carry_decode(self, b: int, outb: dict) -> dict:
         """Boundary b -> b+1 of a decode step: ``outb`` (pp4_decode.StageDecoder's out-buffers: ``x``, ``pre``
-        padded to a tile, ``rows<src>``, ``keys<src>``, ``topk``) -> the same names on the next stage. The stream
-        and pre-mix cross in their own pair; each crossing is written into the head of its prefill pair's envelope,
-        carried, and sliced back (copies: exact)."""
+        padded to a tile, ``rows<src>``, ``keys<src>``, ``topk``, ``cand``) -> the same names on the next stage. The
+        stream and pre-mix cross in their own pair. The delta form: every source's rows and keys at their columns of
+        the ``ddelta`` envelope (32 rows), carried once; the whole form: each written into the head of its prefill
+        pair's whole-state envelope and carried. The top-k and the list ride the selection pair as before. Sliced back
+        either way (copies: exact)."""
         bd, env = self.boundaries[b], self.decode_envelopes[b]
+        dcols = self.delta_cols[b] if getattr(self, "crossing", "whole") == "delta" else {}
         xp = ttnn.concat([outb["x"], outb["pre"]], dim=3)
         got = bd.carry("dxp", xp, "sharded")
         ttnn.deallocate(xp)
@@ -461,26 +637,35 @@ class PP4Pipeline:
         for name, t in outb.items():
             if name in ("x", "pre"):
                 continue
+            # the prefill pair a source's crossing is named for: rows<src> -> kv<src>, keys<src> -> index_k<src>
+            crossing = (
+                "kv" + name[4:]
+                if name.startswith("rows")
+                else ("index_k" + name[4:] if name.startswith("keys") else None)
+            )
             if name in cols:  # the top-k and the candidate list, in the selection pair
                 key, (a, e) = "sel", cols[name]
                 assert int(t.shape[-1]) == e - a, (name, tuple(t.shape), cols)
+            elif crossing is not None and dcols:  # the delta form: the step's rows and keys, side by side
+                key, (a, w) = "ddelta", dcols[crossing]
+                assert int(t.shape[-1]) == w and t.dtype == env[key].dtype, (name, tuple(t.shape), t.dtype, dcols)
             else:
-                key = "topk" if name == "topk" else ("kv" + name[4:] if name.startswith("rows") else "index_k" + name[4:])
+                key = "topk" if name == "topk" else crossing
                 a = 0
             groups.setdefault(key, []).append((name, t, a))
         sent, recv = {}, {}
         for key, items in groups.items():
             buf = env[key]
+            packed = key in ("sel", "ddelta")
             for name, t, a in items:
                 r, w = int(t.shape[-2]), int(t.shape[-1])
-                assert (key == "sel" or w == int(buf.shape[-1])) and r <= int(buf.shape[-2]), (name, t.shape, buf.shape)
+                assert (packed or w == int(buf.shape[-1])) and r <= int(buf.shape[-2]), (name, t.shape, buf.shape)
                 ttnn.experimental.slice_write(t, buf, [0, 0, 0, a], [1, 1, r, a + w], [1, 1, 1, 1])
             got = bd.carry(key, buf, "sharded" if key in ("topk", "sel") else "replicated")
             for name, t, a in items:
                 r, w = int(t.shape[-2]), int(t.shape[-1])
                 out[name] = ttnn.slice(got, [0, 0, 0, a], [1, 1, r, a + w])
-                if key == "sel":
-                    sent[name], recv[name] = (t, a, w), out[name]
+                sent[name], recv[name] = (t, a, w), out[name]  # every crossing is checked, in either form
         if CHECK_CROSSING and sent:
             self._check(b, sent, recv, "decode")
         return out
