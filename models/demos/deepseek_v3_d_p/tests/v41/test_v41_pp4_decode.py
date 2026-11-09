@@ -33,8 +33,24 @@ token, the validate skill's full-depth decode check.
   and compared chip by chip, bit for bit, as is every prefill carry; and after the last step, every crossing
   source's pool on the receiving stage against the sending stage's: each slot's compressed rows (and the index keys
   and, for the candidate source, its block pages), every chip, bit for bit (``pool_replica_check``)
+* ``V41_PP4_SCHEDULE``  ``serial`` (default: the loop above, unchanged) or ``microbatch``
+  (overlapped): the ``2 x USERS`` residents as ``V41_PP4_MICROBATCHES`` (4) microbatches,
+  each a StageDecoder of ``USERS / MICROBATCHES`` slots a mesh row on every stage (the stage's decode MoEs shared).
+  Steps 0 to 2 of every microbatch run serially, one microbatch after another (eager, eager, capture); from step 3
+  the pipeline is filled: at tick ``k`` stage ``s`` runs microbatch ``(k - s) mod M`` at its step ``3 + (k - s) div M``;
+  a tick issues every busy stage's replay without waiting (and stages the next tick's inputs of stages 1 to 3 while the
+  devices run), synchronizes them all, reads stage 3's logits, stages stage 0's next inputs, and carries 2->3, 1->2,
+  0->1 (each carry drains both of its stages: the D2D lease). Needs ``V41_PP4_DEC_TRACE=1``.
+  User ``r * USERS + m * (USERS / M) + u`` (rank r, row u of microbatch m) is the serial driver's slot of that number,
+  so the two schedules' dumps compare user by user.
+* Both schedules record each stage's host and device split of every step (``inputs_s``, ``stage_s`` / ``issue_s``,
+  ``read_s``: the decoder's own ``last``) and the step's or tick's wall time; ``V41_PP4_DEC_DUMP`` adds, for every
+  user and step, a SHA-1 of its fp32 logits (``sha``), so bit-identity is judged for every user, not only the dumped
+  ones
+* ``V41_PP4_TRACE_REGION_MB``  the trace region a device (512, the default the test always had)
 """
 
+import hashlib
 import json
 import os
 import time
@@ -76,6 +92,25 @@ PROFILE_STAGE = int(PROFILE_STAGE) if PROFILE_STAGE not in (None, "") else None
 PROFILE_REPLAYS = int(os.environ.get("V41_PP4_PROFILE_REPLAYS", 3))
 PROFILED = os.environ.get("TT_METAL_DEVICE_PROFILER") == "1"
 CHECK = os.environ.get("V41_PP4_CHECK_CROSSING", "0") == "1"
+SCHEDULE = os.environ.get("V41_PP4_SCHEDULE", "serial")
+assert SCHEDULE in ("serial", "microbatch"), f"V41_PP4_SCHEDULE must be serial or microbatch, not {SCHEDULE!r}"
+MICRO = int(os.environ.get("V41_PP4_MICROBATCHES", 4))
+WARM = 3  # a microbatch's steps before the overlap: two eager and the capture, one microbatch at a time
+TRACE_REGION_MB = int(os.environ.get("V41_PP4_TRACE_REGION_MB", TRACE_REGION // (1024 * 1024)))
+_LAST_KEYS = ("mode", "inputs_s", "stage_s", "sync_s", "issue_s", "device_s", "read_s")
+
+
+def _sha(logits: torch.Tensor) -> str:
+    """A user's fp32 logits as a short digest of their bytes: equal iff bit-identical (to a 64-bit collision)."""
+    return hashlib.sha1(logits.float().contiguous().numpy().tobytes()).hexdigest()[:16]
+
+
+def _last(dec) -> dict:
+    return {k: dec.last[k] for k in _LAST_KEYS if k in dec.last}
+
+
+def _med(v: list) -> float:
+    return sorted(v)[len(v) // 2]
 
 
 def _host_bits(t) -> list:
@@ -146,7 +181,9 @@ def _drain(meshes):
 
 
 @pytest.mark.timeout(int(os.environ.get("V41_PP4_TIMEOUT", 3 * 3600)))
-@pytest.mark.parametrize("mesh_device, device_params", galaxy_meshes(trace_region_size=TRACE_REGION), indirect=True)
+@pytest.mark.parametrize(
+    "mesh_device, device_params", galaxy_meshes(trace_region_size=TRACE_REGION_MB * 1024 * 1024), indirect=True
+)
 def test_v41_pp4_decode(mesh_device, device_params):
     per_stage = [cut_layers(CUT, s) for s in range(STAGES)]
     ckpt = resolve_checkpoint()
@@ -166,7 +203,10 @@ def test_v41_pp4_decode(mesh_device, device_params):
     meshes = carve_stages(mesh_device)
     root = weight_cache_dir(orc.real_spec(tuple(range(40)), max_seq, checkpoint=ckpt.root), meshes[0].shape)
     result = {
-        "label": "PP4_DECODE_teacher_forced_serial" + ("_traced" if TRACE else "_eager"),
+        "label": f"PP4_DECODE_teacher_forced_{SCHEDULE}" + ("_traced" if TRACE else "_eager"),
+        "schedule": SCHEDULE,
+        "microbatches": MICRO if SCHEDULE == "microbatch" else 1,
+        "trace_region_mb": TRACE_REGION_MB,
         "cut": CUT,
         "chunk": CHUNK,
         "prompt": PROMPT,
@@ -184,53 +224,78 @@ def test_v41_pp4_decode(mesh_device, device_params):
             mesh, layers, ckpt, top, root, tokenizer, max_seq=max_seq, chunk=CHUNK, embedding=embedding, head=head
         )
 
-    pipe, decs = None, []
+    def stage_decoders(users: int, moes: list | None) -> list:
+        """One StageDecoder a stage, ``users`` slots a mesh row; ``moes`` one dict a stage to share decode MoEs."""
+        return [
+            StageDecoder(
+                st,
+                root,
+                users,
+                plan_in=pipe.plan[s - 1] if s else None,
+                plan_out=pipe.plan[s] if s < STAGES - 1 else None,
+                trace=TRACE,
+                moes=None if moes is None else moes[s],
+            )
+            for s, st in enumerate(pipe.stages)
+        ]
+
+    pipe, decs, groups = None, [], []
     try:
         pipe = PP4Pipeline(meshes, per_stage, build)
         result["crossing"] = pipe.crossing
         result["dram_after_pipeline_bytes"] = [dram_bytes(m) for m in meshes]
-        plogits, _ = pipe.prefill(prompt, 1)
+        # the prompt's prefill is the serial one under either decode schedule, so both decode from the same states
+        plogits, _ = pipe.prefill(prompt, 1, schedule="serial")
         _drain(meshes)
         states = pipe.last_states
         result["prefill_next_token"] = int(plogits[-1].argmax())
-        decs = [
-            StageDecoder(
-                st,
-                root,
-                USERS,
-                plan_in=pipe.plan[s - 1] if s else None,
-                plan_out=pipe.plan[s] if s < STAGES - 1 else None,
-                trace=TRACE,
-            )
-            for s, st in enumerate(pipe.stages)
-        ]
-        slots = list(range(decs[0].num_slots))
+        if SCHEDULE == "microbatch":
+            assert TRACE, "V41_PP4_SCHEDULE=microbatch replays every stage's capture: set V41_PP4_DEC_TRACE=1"
+            assert USERS % MICRO == 0 and STEPS > WARM + 1, (USERS, MICRO, STEPS)
+            assert PROFILE_STAGE is None, "the profiled replays are the serial schedule's"
+            shared = [{} for _ in range(STAGES)]
+            groups = [stage_decoders(USERS // MICRO, shared) for _ in range(MICRO)]  # groups[m][s]
+            result["shared_moes_a_stage"] = [len(d) for d in shared]
+        else:
+            groups = [stage_decoders(USERS, None)]
+        decs = [d for g in groups for d in g]
+        um = groups[0][0].users  # slots a mesh row of one microbatch (USERS when serial)
+
+        def user(m: int, slot: int) -> int:
+            """The serial driver's slot of microbatch m's ``slot``: rank r, row ``m * um + u`` of the rank."""
+            r, u = divmod(slot, um)
+            return r * USERS + m * um + u
+
         t0 = time.time()
-        for slot in slots:
-            for dec, state in zip(decs, states, strict=True):
-                dec.join(slot, prompt, state)
+        for g in groups:
+            for slot in range(g[0].num_slots):
+                for dec, state in zip(g, states, strict=True):
+                    dec.join(slot, prompt, state)
         for m in meshes:
             ttnn.synchronize_device(m)
         result["join_s"] = round(time.time() - t0, 2)
         _drain(meshes)
         result["dram_after_join_bytes"] = [dram_bytes(m) for m in meshes]
-        steps, hits = [], 0
+        outs = {}  # (step, user) -> fp32 logits on the host; judged after the loop, off the timed path
         dump_slots = sorted({0, USERS})
-        dump = {"slots": dump_slots, "logits": [], "argmax": [], "targets": []}
-        for t in range(STEPS):
-            tokens = {slot: int(text[PROMPT + t]) for slot in slots}
-            stage_s, hand_s, modes, recv = [], [], [], None
-            for s, dec in enumerate(decs):
+
+        def serial_step(g: list, tokens: dict) -> tuple[dict, dict]:
+            """One token for ``tokens`` through the stages of ``g``, serially, each stage and boundary synchronized:
+            the loop this test always ran -> (the last stage's output, the step's record)."""
+            stage_s, hand_s, modes, last, recv = [], [], [], [], None
+            w0 = time.perf_counter()
+            for s, dec in enumerate(g):
                 if s:
                     for name, buf in dec.inb.items():
                         ttnn.copy(recv[name], buf)
-                    dec.candidates_in = decs[s - 1].candidates_out
+                    dec.candidates_in = g[s - 1].candidates_out
                 ttnn.synchronize_device(meshes[s])
                 t0 = time.perf_counter()
                 out = dec.decode(tokens)
                 ttnn.synchronize_device(meshes[s])
                 stage_s.append(time.perf_counter() - t0)
                 modes.append(dec.last["mode"])
+                last.append(_last(dec))
                 _drain([meshes[s]])
                 if s < STAGES - 1:
                     t0 = time.perf_counter()
@@ -238,29 +303,45 @@ def test_v41_pp4_decode(mesh_device, device_params):
                     ttnn.synchronize_device(meshes[s + 1])
                     hand_s.append(time.perf_counter() - t0)
                     _drain([meshes[s], meshes[s + 1]])
-            target = int(text[PROMPT + t + 1])
-            argmax = {slot: int(out[slot].argmax()) for slot in slots}
-            hit = sum(a == target for a in argmax.values()) / len(slots)
-            hits += hit
-            if DUMP:
-                dump["logits"].append(torch.stack([out[s].float().reshape(-1) for s in dump_slots]))
-                dump["argmax"].append([argmax[s] for s in slots])
-                dump["targets"].append(target)
             rec = {
-                "t": t,
                 "modes": modes,
                 "stage_s": [round(x, 4) for x in stage_s],
                 "handoff_s": [round(x, 4) for x in hand_s],
                 "interval_s": round(sum(stage_s) + sum(hand_s), 4),
-                "top1_share": hit,
-                "same_argmax_all_slots": len(set(argmax.values())) == 1,
+                "wall_s": round(time.perf_counter() - w0, 4),
+                "stage_last": last,
             }
-            steps.append(rec)
-            logger.info(f"pp4 decode step {t}: {rec}")
-        result["steps_record"] = steps
+            return out, rec
+
+        steps, hits = [], 0
+        if SCHEDULE == "serial":
+            slots = list(range(groups[0][0].num_slots))
+            for t in range(STEPS):
+                tokens = {slot: int(text[PROMPT + t]) for slot in slots}
+                out, rec = serial_step(groups[0], tokens)
+                target = int(text[PROMPT + t + 1])
+                argmax = {slot: int(out[slot].argmax()) for slot in slots}
+                hit = sum(a == target for a in argmax.values()) / len(slots)
+                hits += hit
+                for slot in slots:
+                    outs[(t, slot)] = out[slot]
+                rec = {"t": t, **rec, "top1_share": hit, "same_argmax_all_slots": len(set(argmax.values())) == 1}
+                steps.append(rec)
+                logger.info(f"pp4 decode step {t}: {rec}")
+            result["steps_record"] = steps
+            steady = steps[4:] if len(steps) > 4 else steps
+            result["median_stage_s"] = [_med([r["stage_s"][s] for r in steady]) for s in range(STAGES)]
+            result["median_handoff_s"] = [_med([r["handoff_s"][b] for r in steady]) for b in range(STAGES - 1)]
+            result["median_interval_s"] = _med([r["interval_s"] for r in steady])
+            result["median_wall_s"] = _med([r["wall_s"] for r in steady])
+            result["book_top1"] = round(hits / STEPS, 4)
+        else:
+            run_microbatches(groups, pipe, meshes, text, user, outs, result)
+
+        sl = groups[0]
         if CHECK:
             t0 = time.time()
-            result["pool_replica_checks"] = pool_replica_check(decs, pipe.plan)
+            result["pool_replica_checks"] = [rec for g in groups for rec in pool_replica_check(g, pipe.plan)]
             result["pool_replica_all_equal"] = all(
                 v["equal"] is not False
                 for rec in result["pool_replica_checks"]
@@ -271,11 +352,11 @@ def test_v41_pp4_decode(mesh_device, device_params):
         if PROFILE_STAGE is not None:
             from tracy import signpost
 
-            s, dec = PROFILE_STAGE, decs[PROFILE_STAGE]
+            s, dec = PROFILE_STAGE, sl[PROFILE_STAGE]
             assert (
                 dec.captures.get("full") is not None
             ), "the profiled replays need the step's capture: V41_PP4_STEPS >= 3"
-            tokens = {slot: int(text[PROMPT + STEPS - 1]) for slot in slots}
+            tokens = {slot: int(text[PROMPT + STEPS - 1]) for slot in range(dec.num_slots)}
             prof = []
             for r in range(PROFILE_REPLAYS):
                 ttnn.synchronize_device(meshes[s])
@@ -288,28 +369,35 @@ def test_v41_pp4_decode(mesh_device, device_params):
                 _drain([meshes[s]])
             result["profile"] = {"stage": s, "replays": prof}
             logger.info(f"pp4 decode profile: {result['profile']}")
+        if TRACE:
+            result["trace_bytes"] = [
+                [dec.captures["full"].controller.trace_bytes() if dec.captures.get("full") else None for dec in g]
+                for g in groups
+            ]
         if DUMP:
+            users = sorted({u for (_, u) in outs})
+            assert users == list(range(2 * USERS)), users
             os.makedirs(os.path.dirname(DUMP) or ".", exist_ok=True)
             torch.save(
                 {
-                    **dump,
-                    "logits": torch.stack(dump["logits"]),
+                    "slots": dump_slots,
+                    "logits": torch.stack(
+                        [torch.stack([outs[(t, u)].float().reshape(-1) for u in dump_slots]) for t in range(STEPS)]
+                    ),
+                    "argmax": [[int(outs[(t, u)].argmax()) for u in users] for t in range(STEPS)],
+                    "targets": [int(text[PROMPT + t + 1]) for t in range(STEPS)],
+                    "sha": [[_sha(outs[(t, u)]) for u in users] for t in range(STEPS)],
                     "prefill_logits": plogits,
                     "crossing": pipe.crossing,
+                    "schedule": SCHEDULE,
                     "pool_kv_format": os.environ.get("TT_V41_POOL_KV_FORMAT", ""),
                 },
                 DUMP,
             )
             result["dump"] = DUMP
-        result["book_top1"] = round(hits / STEPS, 4)
-        steady = steps[4:] if len(steps) > 4 else steps
-        med = lambda v: sorted(v)[len(v) // 2]
-        result["median_stage_s"] = [med([r["stage_s"][s] for r in steady]) for s in range(STAGES)]
-        result["median_handoff_s"] = [med([r["handoff_s"][b] for r in steady]) for b in range(STAGES - 1)]
-        result["median_interval_s"] = med([r["interval_s"] for r in steady])
         result["pairs"] = [dict(b.bytes) for b in pipe.boundaries]
-        result["candidate_list_live"] = [dec.cand_live for dec in decs]
-        result["candidate_buffers"] = [sorted(n for n in ("cand",) if n in dec.inb or n in dec.outb) for dec in decs]
+        result["candidate_list_live"] = [dec.cand_live for dec in sl]
+        result["candidate_buffers"] = [sorted(n for n in ("cand",) if n in dec.inb or n in dec.outb) for dec in sl]
         if pipe.crossing_checks:
             result["crossing_checks_all_equal"] = all(
                 v["equal"] for rec in pipe.crossing_checks for v in rec.values() if isinstance(v, dict)
@@ -317,7 +405,12 @@ def test_v41_pp4_decode(mesh_device, device_params):
             result["crossing_checks"] = len(pipe.crossing_checks)
             result["crossing_checks_with_list"] = sum("cand" in rec for rec in pipe.crossing_checks)
             result["crossing_check_last"] = pipe.crossing_checks[-1]
-        logger.info("V41_PP4_DECODE_RESULT " + json.dumps({k: v for k, v in result.items() if k != "steps_record"}))
+        logger.info(
+            "V41_PP4_DECODE_RESULT "
+            + json.dumps(
+                {k: v for k, v in result.items() if k not in ("steps_record", "ticks_record", "warmup_record")}
+            )
+        )
         if OUT:
             save_json(OUT, result)
         assert result["book_top1"] >= 0.9, result["book_top1"]
@@ -333,6 +426,170 @@ def test_v41_pp4_decode(mesh_device, device_params):
             dec.release()
         if pipe is not None:
             pipe.close()
-        if OUT and "steps_record" not in result:
+        if OUT and "book_top1" not in result:
             save_json(OUT, result)
         release_stages(mesh_device, meshes)
+
+
+def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, result: dict) -> None:
+    """The four-microbatch schedule (the module docstring): ``groups[m][s]`` microbatch m's decoder on stage s.
+    Fills ``outs`` and the result's records and medians."""
+    um = groups[0][0].users
+
+    def tokens_at(t: int) -> dict:
+        return {slot: int(text[PROMPT + t]) for slot in range(2 * um)}
+
+    # steps 0 .. WARM-1 serially, one microbatch after another (eager, eager, the capture)
+    warm = []
+    for t in range(WARM):
+        for m, g in enumerate(groups):
+            stage_s, hand_s, modes, last, recv = [], [], [], [], None
+            w0 = time.perf_counter()
+            for s, dec in enumerate(g):
+                if s:
+                    for name, buf in dec.inb.items():
+                        ttnn.copy(recv[name], buf)
+                    dec.candidates_in = g[s - 1].candidates_out
+                ttnn.synchronize_device(meshes[s])
+                t0 = time.perf_counter()
+                out = dec.decode(tokens_at(t))
+                ttnn.synchronize_device(meshes[s])
+                stage_s.append(time.perf_counter() - t0)
+                modes.append(dec.last["mode"])
+                last.append(_last(dec))
+                if s < STAGES - 1:
+                    t0 = time.perf_counter()
+                    recv = pipe.carry_decode(s, dec.outb)
+                    ttnn.synchronize_device(meshes[s + 1])
+                    hand_s.append(time.perf_counter() - t0)
+            for slot, lg in out.items():
+                outs[(t, user(m, slot))] = lg
+            rec = {
+                "t": t,
+                "microbatch": m,
+                "modes": modes,
+                "stage_s": [round(x, 4) for x in stage_s],
+                "handoff_s": [round(x, 4) for x in hand_s],
+                "interval_s": round(sum(stage_s) + sum(hand_s), 4),
+                "wall_s": round(time.perf_counter() - w0, 4),
+                "stage_last": last,
+            }
+            warm.append(rec)
+            logger.info(f"pp4 decode warm-up step {t} microbatch {m}: {rec}")
+    result["warmup_record"] = warm
+
+    # the filled pipeline, from step WARM
+    width = MICRO * (STEPS - WARM)
+    n_ticks = width + STAGES - 1
+
+    def work(k: int, s: int):
+        i = k - s
+        return (i % MICRO, WARM + i // MICRO) if 0 <= i < width else None
+
+    for m in meshes:
+        ttnn.synchronize_device(m)
+    m, t = work(0, 0)
+    groups[m][0].prepare(tokens_at(t))
+    ticks, emerged = [], {}
+    start = time.perf_counter()
+    for k in range(n_ticks):
+        k0 = time.perf_counter()
+        busy = {s: work(k, s) for s in range(STAGES) if work(k, s) is not None}
+        late = []
+        for s, (m, t) in busy.items():
+            if groups[m][s].prepared is None:  # every stage's inputs are staged a tick ahead; this is the fallback
+                groups[m][s].prepare(tokens_at(t))
+                late.append(s)
+        launch = [None] * STAGES
+        for s, (m, t) in busy.items():
+            groups[m][s].launch()
+            launch[s] = round(time.perf_counter() - k0, 4)
+        # the next tick's inputs of stages 1..: their microbatches entered stage 0 a tick or more ago, their tokens
+        # are known; staged behind this tick's replays while the devices run
+        prep = [None] * STAGES
+        for s in range(1, STAGES):
+            nxt = work(k + 1, s)
+            if nxt is not None:
+                m, t = nxt
+                groups[m][s].prepare(tokens_at(t))
+                prep[s] = round(time.perf_counter() - k0, 4)
+        done = [None] * STAGES
+        for s in busy:
+            ttnn.synchronize_device(meshes[s])
+            done[s] = round(time.perf_counter() - k0, 4)
+        last = [None] * STAGES
+        for s, (m, t) in busy.items():
+            out = groups[m][s].finish()
+            last[s] = _last(groups[m][s])
+            if s == STAGES - 1:
+                for slot, lg in out.items():
+                    outs[(t, user(m, slot))] = lg
+                emerged[(m, t)] = time.perf_counter() - start
+        read = round(time.perf_counter() - k0, 4)
+        # stage 0's next microbatch is the one stage 3 just finished: its token is known only now (served, it is
+        # the logits' sample), so its inputs are staged after the read
+        nxt = work(k + 1, 0)
+        if nxt is not None:
+            m, t = nxt
+            groups[m][0].prepare(tokens_at(t))
+        prep0 = round(time.perf_counter() - k0, 4)
+        carry = [None] * (STAGES - 1)
+        for b in reversed(range(STAGES - 1)):
+            if b in busy:
+                m, _ = busy[b]
+                c0 = time.perf_counter()
+                recv = pipe.carry_decode(b, groups[m][b].outb)
+                nxt_dec = groups[m][b + 1]
+                for name, buf in nxt_dec.inb.items():
+                    ttnn.copy(recv[name], buf)
+                nxt_dec.candidates_in = groups[m][b].candidates_out
+                carry[b] = round(time.perf_counter() - c0, 4)
+        rec = {
+            "k": k,
+            "busy": [list(busy[s]) if s in busy else None for s in range(STAGES)],
+            "launch_s": launch,
+            "prepare_next_s": prep,
+            "done_s": done,
+            "read_s": read,
+            "prepare0_s": prep0,
+            "carry_s": carry,
+            "tick_s": round(time.perf_counter() - k0, 4),
+            "late": late,
+            "stage_last": last,
+        }
+        ticks.append(rec)
+        logger.info(f"pp4 decode tick {k}: {rec}")
+    for mesh in meshes:
+        ttnn.synchronize_device(mesh)
+    result["overlap_s"] = round(time.perf_counter() - start, 4)
+    result["ticks_record"] = ticks
+    result["emerged_s"] = {f"{m},{t}": round(v, 4) for (m, t), v in sorted(emerged.items())}
+
+    # medians: the full ticks (every stage busy), a user's interval over steps 4.., the aggregate
+    full = [r for r in ticks if all(b is not None for b in r["busy"])]
+    pct = lambda v, q: sorted(v)[min(len(v) - 1, int(q * len(v)))]
+    tick = [r["tick_s"] for r in full]
+    compute = [max(r["done_s"]) for r in full]
+    carries = [sum(r["carry_s"]) for r in full]
+    intervals = [emerged[(m, t)] - emerged[(m, t - 1)] for (m, t) in emerged if t >= max(4, WARM + 1)]
+    result["full_ticks"] = len(full)
+    result["median_tick_s"] = _med(tick)
+    result["tick_p10_p90_s"] = [pct(tick, 0.1), pct(tick, 0.9)]
+    result["median_compute_s"] = _med(compute)
+    result["median_carries_s"] = _med(carries)
+    result["median_carry_s"] = [_med([r["carry_s"][b] for r in full]) for b in range(STAGES - 1)]
+    result["median_read_s"] = _med([r["read_s"] - max(r["done_s"]) for r in full])
+    result["median_prepare0_s"] = _med([r["prepare0_s"] - r["read_s"] for r in full])
+    result["median_launch_all_s"] = _med([max(x for x in r["launch_s"] if x is not None) for r in full])
+    result["median_prepare_next_s"] = _med([max(x for x in r["prepare_next_s"] if x is not None) for r in full])
+    result["median_done_s"] = [_med([r["done_s"][s] for r in full]) for s in range(STAGES)]
+    result["late_prepares"] = sum(len(r["late"]) for r in ticks)
+    result["median_interval_s"] = _med(intervals)
+    result["interval_p10_p90_s"] = [pct(intervals, 0.1), pct(intervals, 0.9)]
+    result["intervals"] = len(intervals)
+    first, last = (MICRO - 1, max(4, WARM + 1) - 1), max(emerged, key=lambda mt: emerged[mt])
+    span = emerged[last] - emerged[first]
+    tokens = sum(1 for mt in emerged if emerged[mt] > emerged[first]) * 2 * um
+    result["aggregate_tokens_s"] = round(tokens / span, 2)
+    hits = [int(outs[(t, u)].argmax()) == int(text[PROMPT + t + 1]) for (t, u) in outs]
+    result["book_top1"] = round(sum(hits) / len(hits), 4)

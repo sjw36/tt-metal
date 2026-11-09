@@ -32,8 +32,18 @@ What crosses a boundary b -> b+1 each token, read from the implementation as the
   (every block a candidate), which holds no tensor and is handed over as the object (``candidates_in``).
 
 Every stage is stepped with the same slots and tokens, so positions, ring slots and write indices stay in lockstep.
+
+**The four-microbatch schedule** (``V41_PP4_SCHEDULE=microbatch`` in test_v41_pp4_decode.py;
+see there): a stage holds one StageDecoder a microbatch, each with its own pool, buffers
+and capture, and ``moes`` (one dict a stage) shares the stage's decode MoEs between them: they never run at once on
+one stage, so one set of gate and shared-expert weights serves all four. A replayed step can be split so the host
+issues every stage before it waits for any: ``prepare`` (the host inputs, staged on this stage's command queue behind
+whatever it runs), ``launch`` (the replay, not awaited) and, once the caller has synchronized the stage, ``finish``
+(the logits read on the last stage, the slots advanced). Together they are ``decode()``'s replay path without its two
+synchronizations, which the stage's one command queue makes unnecessary for ordering.
 """
 
+import time
 from typing import Any
 
 import ttnn
@@ -83,7 +93,20 @@ class StageDecoder(TtV41BatchDecoder):
     """The batch decoder of one pipeline stage. ``plan_in`` / ``plan_out``: the boundary plans (stage_plan entries)
     of the boundary into and out of this stage, or None at the ends."""
 
-    def __init__(self, model, root, users_per_rank: int, plan_in: dict | None, plan_out: dict | None, **kw):
+    def __init__(
+        self,
+        model,
+        root,
+        users_per_rank: int,
+        plan_in: dict | None,
+        plan_out: dict | None,
+        moes: dict | None = None,
+        **kw,
+    ):
+        # ``moes``: the stage's shared decode MoEs (layer -> TtV41Moe), filled by the first decoder built with it; set
+        # before the base class builds them (``_decode_moe``)
+        self._shared_moes = moes
+        self.prepared = None  # the tokens of a step ``prepare`` staged and ``finish`` has not yet closed
         super().__init__(model, root, users_per_rank=users_per_rank, sample_on_device=False, **kw)
         mesh, tp = self.mesh_device, tuple(self.mesh_device.shape)[1]
         # not self.last: the batch decoder's own step record
@@ -135,6 +158,60 @@ class StageDecoder(TtV41BatchDecoder):
                 return write(source, keys, idx, *a, **k)
 
             self.pool.write_index_keys = write_exporting
+
+    def _decode_moe(self, block, layer: int, root, dtype):
+        """The base class's decode MoE, or the one the stage's first decoder built (``moes``): its padding is the
+        slots' real rows, so only decoders with the same ``users_per_rank`` share."""
+        shared = self._shared_moes
+        if shared is None:
+            return super()._decode_moe(block, layer, root, dtype)
+        key = (layer, self.moe_real_rows())
+        if key not in shared:
+            shared[key] = super()._decode_moe(block, layer, root, dtype)
+        return shared[key]
+
+    # --- a replayed step, split (the microbatch schedule) ----------------------------------------------------------
+    def prepare(self, tokens: dict) -> None:
+        """``decode()``'s host half for a replayed step: the step's host inputs, staged into the fixed buffers (copies
+        enqueued on this stage's command queue, behind what it runs). No synchronization."""
+        assert self.prepared is None, "prepare: the last prepared step has not been finished"
+        assert self.trace and self.captures.get("full") is not None, "prepare: only a captured step is split"
+        assert self.variant(tokens) == "full"
+        for slot in tokens:
+            assert self.slots[slot].position < self.pool.max_seq_len, f"slot {slot}: the pool is full"
+        self.items = {}
+        t0 = time.perf_counter()
+        inputs = self._host_inputs(tokens, None)
+        t1 = time.perf_counter()
+        self._stage(inputs)
+        t2 = time.perf_counter()
+        self.prepared = dict(tokens)
+        self.last = {"mode": "replay", "variant": "full", "inputs_s": round(t1 - t0, 4), "stage_s": round(t2 - t1, 4)}
+
+    def launch(self) -> None:
+        """The captured step on the staged buffers, not awaited."""
+        assert self.prepared is not None, "launch: nothing prepared"
+        t0 = time.perf_counter()
+        self.captures["full"].controller.replay(blocking=False)
+        self.last["issue_s"] = round(time.perf_counter() - t0, 4)
+
+    def finish(self) -> dict:
+        """After the caller synchronized this stage: ``decode()``'s closing half -> its result (slot -> logits on the
+        last stage, ``{}`` elsewhere); the slots' positions, Engram histories and the pool's step advance."""
+        tokens, self.prepared = self.prepared, None
+        assert tokens is not None, "finish: nothing launched"
+        t0 = time.perf_counter()
+        out = self._logits_to_host(self.captures["full"].logits, tokens)
+        self.last["read_s"] = round(time.perf_counter() - t0, 4)
+        if self.model.engram and tokens:
+            assert set(self.next_histories) == set(tokens), (set(self.next_histories), set(tokens))
+            for slot, history in self.next_histories.items():
+                self.slots[slot].engram_history = history
+            self.next_histories = {}
+        for slot in tokens:
+            self.slots[slot].position += 1
+        self.pool.step += 1
+        return out
 
     # --- the two ends of the step ---------------------------------------------------------------------------------
     def variant(self, tokens: dict) -> str:
