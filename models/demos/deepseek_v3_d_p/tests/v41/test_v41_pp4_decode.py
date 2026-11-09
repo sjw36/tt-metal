@@ -48,6 +48,9 @@ token, the validate skill's full-depth decode check.
   user and step, a SHA-1 of its fp32 logits (``sha``), so bit-identity is judged for every user, not only the dumped
   ones
 * ``V41_PP4_TRACE_REGION_MB``  the trace region a device (512, the default the test always had)
+* ``V41_PP4_CARRY``  ``turn`` (default) or ``paired``: the microbatch tick's carries one after another (2->3, 1->2,
+  0->1), or 2->3 and 0->1 (disjoint stages) started and finished together, then 1->2
+  (pp4_pipeline.PP4Pipeline.carry_decode_together)
 * ``V41_PP4_READ``  ``logits`` (default) or ``argmax``: what the last stage's step reads to the host
   (pp4_decode.StageDecoder._logits_to_host); either way the result holds every user's argmax at every step
   (``argmax``), so an argmax-read run is judged against a logits one; the dump needs ``logits``
@@ -99,6 +102,8 @@ SCHEDULE = os.environ.get("V41_PP4_SCHEDULE", "serial")
 assert SCHEDULE in ("serial", "microbatch"), f"V41_PP4_SCHEDULE must be serial or microbatch, not {SCHEDULE!r}"
 MICRO = int(os.environ.get("V41_PP4_MICROBATCHES", 4))
 WARM = 3  # a microbatch's steps before the overlap: two eager and the capture, one microbatch at a time
+CARRY = os.environ.get("V41_PP4_CARRY", "turn")
+assert CARRY in ("turn", "paired"), f"V41_PP4_CARRY must be turn or paired, not {CARRY!r}"
 TRACE_REGION_MB = int(os.environ.get("V41_PP4_TRACE_REGION_MB", TRACE_REGION // (1024 * 1024)))
 _LAST_KEYS = ("mode", "inputs_s", "stage_s", "sync_s", "issue_s", "device_s", "read_s")
 
@@ -546,16 +551,31 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
             groups[m][0].prepare(tokens_at(t))
         prep0 = round(time.perf_counter() - k0, 4)
         carry = [None] * (STAGES - 1)
-        for b in reversed(range(STAGES - 1)):
-            if b in busy:
-                m, _ = busy[b]
-                c0 = time.perf_counter()
-                recv = pipe.carry_decode(b, groups[m][b].outb)
-                nxt_dec = groups[m][b + 1]
-                for name, buf in nxt_dec.inb.items():
-                    ttnn.copy(recv[name], buf)
-                nxt_dec.candidates_in = groups[m][b].candidates_out
-                carry[b] = round(time.perf_counter() - c0, 4)
+
+        def land(b: int, recv: dict) -> None:
+            m, _ = busy[b]
+            nxt_dec = groups[m][b + 1]
+            for name, buf in nxt_dec.inb.items():
+                ttnn.copy(recv[name], buf)
+            nxt_dec.candidates_in = groups[m][b].candidates_out
+
+        # V41_PP4_CARRY=paired: the boundaries over disjoint stages (2->3 and 0->1) carried together, then 1->2;
+        # ``turn`` (default): 2->3, 1->2, 0->1, one after another
+        rounds = [[2, 0], [1]] if CARRY == "paired" else [[b] for b in reversed(range(STAGES - 1))]
+        carries0 = time.perf_counter()
+        for group in rounds:
+            group = [b for b in group if b in busy]
+            if not group:
+                continue
+            c0 = time.perf_counter()
+            if len(group) == 1:
+                land(group[0], pipe.carry_decode(group[0], groups[busy[group[0]][0]][group[0]].outb))
+            else:
+                got = pipe.carry_decode_together([(b, groups[busy[b][0]][b].outb) for b in group])
+                for b, recv in zip(group, got, strict=True):
+                    land(b, recv)
+            for b in group:
+                carry[b] = round(time.perf_counter() - c0, 4)  # a paired round's time, on both boundaries
         rec = {
             "k": k,
             "busy": [list(busy[s]) if s in busy else None for s in range(STAGES)],
@@ -565,6 +585,7 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
             "read_s": read,
             "prepare0_s": prep0,
             "carry_s": carry,
+            "carries_s": round(time.perf_counter() - carries0, 4),
             "tick_s": round(time.perf_counter() - k0, 4),
             "late": late,
             "stage_last": last,
@@ -582,7 +603,8 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
     pct = lambda v, q: sorted(v)[min(len(v) - 1, int(q * len(v)))]
     tick = [r["tick_s"] for r in full]
     compute = [max(r["done_s"]) for r in full]
-    carries = [sum(r["carry_s"]) for r in full]
+    carries = [r["carries_s"] for r in full]  # the carry phase's wall time (a paired round counted once)
+    result["carry"] = CARRY
     intervals = [emerged[(m, t)] - emerged[(m, t - 1)] for (m, t) in emerged if t >= max(4, WARM + 1)]
     result["full_ticks"] = len(full)
     result["median_tick_s"] = _med(tick)

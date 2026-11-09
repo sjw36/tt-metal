@@ -244,6 +244,12 @@ class Boundary:
     def carry(self, name: str, t: Any, kind: str) -> Any:
         """Push ``t`` from the sender stage and return the receiver's tensor (the pair's backing tensor: copy or
         consume it before this pair carries again)."""
+        return self.carry_finish(self.carry_start(name, t, kind))
+
+    def carry_start(self, name: str, t: Any, kind: str) -> tuple:
+        """``carry``'s first half: the outbound op, the receiver drained, both leases granted, the inbound op. The
+        transfer runs from here; ``carry_finish`` waits for it. Two boundaries over disjoint stages may be started
+        together and finished together (V41_PP4_CARRY=paired)."""
         sender, receiver = self._pair(name, t, kind)
         ttnn.experimental.deepseek_prefill.outbound_socket_service_sync(sender, t)
         # Lease the links for exactly this transfer, with no collective of either stage in flight: the sending
@@ -254,6 +260,12 @@ class Boundary:
         sender.release_fabric_links()
         receiver.release_fabric_links()
         got = ttnn.experimental.deepseek_prefill.inbound_socket_service_sync(receiver)[0]
+        return sender, receiver, got
+
+    @staticmethod
+    def carry_finish(handle: tuple) -> Any:
+        """``carry``'s second half: both leases back -> the receiver's tensor."""
+        sender, receiver, got = handle
         sender.wait_for_fabric_links()
         receiver.wait_for_fabric_links()
         return got
@@ -746,10 +758,39 @@ class PP4Pipeline:
         the ``ddelta`` envelope (32 rows), carried once; the whole form: each written into the head of its prefill
         pair's whole-state envelope and carried. The top-k and the list ride the selection pair as before. Sliced back
         either way (copies: exact)."""
+        steps = self._carry_decode_steps(b, outb)
+        for _ in steps:
+            pass
+        return self._carried
+
+    def carry_decode_together(self, items: list) -> list:
+        """``carry_decode`` of several boundaries over disjoint stages (``items``: (b, outb) pairs), their pairs
+        started together and finished together, one round a pair (V41_PP4_CARRY=paired in the microbatch decode).
+        Each boundary's own pairs keep their order. -> each boundary's received tensors, in ``items``' order."""
+        gens = [self._carry_decode_steps(b, outb) for b, outb in items]
+        results: list = [None] * len(gens)
+        live = list(range(len(gens)))
+        while live:
+            nxt = []
+            for i in live:  # start every live boundary's next pair (or finish the boundary)
+                try:
+                    next(gens[i])
+                    nxt.append(i)
+                except StopIteration as stop:
+                    results[i] = stop.value
+            live = nxt
+        return results
+
+    def _carry_decode_steps(self, b: int, outb: dict):
+        """``carry_decode`` as a generator: it yields once a pair, between ``carry_start`` and ``carry_finish``, so a
+        caller may start another boundary's pair in between; its return value (and ``self._carried``) is the
+        received tensors."""
         bd, env = self.boundaries[b], self.decode_envelopes[b]
         dcols = self.delta_cols[b] if getattr(self, "crossing", "whole") == "delta" else {}
         xp = ttnn.concat([outb["x"], outb["pre"]], dim=3)
-        got = bd.carry("dxp", xp, "sharded")
+        handle = bd.carry_start("dxp", xp, "sharded")
+        yield
+        got = bd.carry_finish(handle)
         ttnn.deallocate(xp)
         rows, width = int(outb["x"].shape[-2]), int(outb["x"].shape[-1])
         out = {
@@ -785,13 +826,16 @@ class PP4Pipeline:
                 r, w = int(t.shape[-2]), int(t.shape[-1])
                 assert (packed or w == int(buf.shape[-1])) and r <= int(buf.shape[-2]), (name, t.shape, buf.shape)
                 ttnn.experimental.slice_write(t, buf, [0, 0, 0, a], [1, 1, r, a + w], [1, 1, 1, 1])
-            got = bd.carry(key, buf, "sharded" if key in ("topk", "sel") else "replicated")
+            handle = bd.carry_start(key, buf, "sharded" if key in ("topk", "sel") else "replicated")
+            yield
+            got = bd.carry_finish(handle)
             for name, t, a in items:
                 r, w = int(t.shape[-2]), int(t.shape[-1])
                 out[name] = ttnn.slice(got, [0, 0, 0, a], [1, 1, r, a + w])
                 sent[name], recv[name] = (t, a, w), out[name]  # every crossing is checked, in either form
         if CHECK_CROSSING and sent:
             self._check(b, sent, recv, "decode")
+        self._carried = out
         return out
 
     @staticmethod
