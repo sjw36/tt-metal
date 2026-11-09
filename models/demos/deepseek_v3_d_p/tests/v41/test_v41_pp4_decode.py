@@ -28,6 +28,11 @@ token, the validate skill's full-depth decode check.
   values), each between Tracy signposts ``B pp4 profile stage <s> replay <r>`` / ``E ...``; the device profiler is
   read on every stage's mesh after the prefill, after the joins and after every stage step and handoff, so the
   device buffer never holds more than one of them (the optimize skill's "Profiling" rules)
+* ``V41_PP4_CROSSING``  ``delta`` (default) or ``whole``: the pipeline's crossing form (tests/v41/pp4_pipeline)
+* ``V41_PP4_CHECK_CROSSING``  1: every decode crossing (rows, keys, top-k, list) read back on both stages each step
+  and compared chip by chip, bit for bit, as is every prefill carry; and after the last step, every crossing
+  source's pool on the receiving stage against the sending stage's: each slot's compressed rows (and the index keys
+  and, for the candidate source, its block pages), every chip, bit for bit (``pool_replica_check``)
 """
 
 import json
@@ -70,6 +75,67 @@ PROFILE_STAGE = os.environ.get("V41_PP4_PROFILE_STAGE")
 PROFILE_STAGE = int(PROFILE_STAGE) if PROFILE_STAGE not in (None, "") else None
 PROFILE_REPLAYS = int(os.environ.get("V41_PP4_PROFILE_REPLAYS", 3))
 PROFILED = os.environ.get("TT_METAL_DEVICE_PROFILER") == "1"
+CHECK = os.environ.get("V41_PP4_CHECK_CROSSING", "0") == "1"
+
+
+def _host_bits(t) -> list:
+    """Every chip's local tensor of a device tensor on the host, as its bit pattern (pp4_pipeline._bits)."""
+    from models.demos.deepseek_v3_d_p.tests.v41.pp4_pipeline import _bits
+
+    return [_bits(ttnn.to_torch(d)) for d in ttnn.get_device_tensors(t)]
+
+
+def pool_replica_check(decs, plan) -> list:
+    """V41_PP4_CHECK_CROSSING, decode: for every boundary and every source it carries, the receiving stage's pool
+    against the sending stage's, chip by chip and bit for bit: each slot's compressed rows ``[0, cap)`` (a
+    BFP8_ROWS pool's 16 tensor rows a logical row, compared as decoded values), the index keys and, for the
+    candidate source, the block pages. The two pools' slot geometries differ (each slot's rings are its stage's own
+    consumers'), so the rows are addressed per slot. The sender's pool holds what its source wrote (the join of its
+    state and every step's rows); the receiver's what the crossings carried (the join of its replica and every
+    step's carried rows)."""
+    from models.demos.deepseek_v3_d_p.tt.v41.pool import is_bfp8_rows
+
+    out = []
+    for b, p in enumerate(plan):
+        snd, rcv = decs[b].pool, decs[b + 1].pool
+        for src in p["kv"]:
+            cap = snd.slots[src].cap
+            assert cap == rcv.slots[src].cap, (src, cap, rcv.slots[src].cap)
+            per = 16 if is_bfp8_rows(snd.kv[src]) else 1
+            rec = {"boundary": b, "source": src, "cap": cap, "users": snd.users, "bfp8_rows": per > 1}
+            equal, chips, nonzero = True, 0, 0
+            for ds, dr in zip(ttnn.get_device_tensors(snd.kv[src]), ttnn.get_device_tensors(rcv.kv[src]), strict=True):
+                hs, hr = ttnn.to_torch(ds).float(), ttnn.to_torch(dr).float()
+                for u in range(snd.users):
+                    a = (u * snd.slots[src].rows + snd.comp_row(src)) * per
+                    z = (u * rcv.slots[src].rows + rcv.comp_row(src)) * per
+                    xs, xr = hs[0, 0, a : a + cap * per], hr[0, 0, z : z + cap * per]
+                    equal &= bool(torch.equal(xs.view(torch.int32), xr.view(torch.int32)))
+                    if chips == 0:
+                        nonzero += int(xs.reshape(cap, -1).ne(0).any(-1).sum())
+                chips += 1
+                del hs, hr
+            rec["kv"] = {"equal": equal, "chips": chips, "rows_nonzero_chip0": nonzero}
+            if src in p["index_k"]:
+                for name, ts, tr in (("index_k", snd.index_k[src], rcv.index_k[src]),) + (
+                    (("index_k_blocks", snd.index_k_blocks[src], rcv.index_k_blocks[src]),)
+                    if src in snd.index_k_blocks and src in rcv.index_k_blocks
+                    else ()
+                ):
+                    if tuple(ts.shape) != tuple(tr.shape):
+                        rec[name] = {"shapes": [list(ts.shape), list(tr.shape)], "equal": None}
+                        continue
+                    hs, hr = _host_bits(ts), _host_bits(tr)
+                    rec[name] = {
+                        "shape": list(ts.shape),
+                        "equal": all(torch.equal(x, y) for x, y in zip(hs, hr, strict=True)),
+                        "chips": len(hs),
+                        "nonzero_chip0": int(hs[0].ne(0).sum()),
+                    }
+                    del hs, hr
+            logger.info(f"pool replica check: {rec}")
+            out.append(rec)
+    return out
 
 
 def _drain(meshes):
@@ -121,6 +187,8 @@ def test_v41_pp4_decode(mesh_device, device_params):
     pipe, decs = None, []
     try:
         pipe = PP4Pipeline(meshes, per_stage, build)
+        result["crossing"] = pipe.crossing
+        result["dram_after_pipeline_bytes"] = [dram_bytes(m) for m in meshes]
         plogits, _ = pipe.prefill(prompt, 1)
         _drain(meshes)
         states = pipe.last_states
@@ -190,6 +258,16 @@ def test_v41_pp4_decode(mesh_device, device_params):
             steps.append(rec)
             logger.info(f"pp4 decode step {t}: {rec}")
         result["steps_record"] = steps
+        if CHECK:
+            t0 = time.time()
+            result["pool_replica_checks"] = pool_replica_check(decs, pipe.plan)
+            result["pool_replica_all_equal"] = all(
+                v["equal"] is not False
+                for rec in result["pool_replica_checks"]
+                for v in rec.values()
+                if isinstance(v, dict) and "equal" in v
+            )
+            result["pool_replica_check_s"] = round(time.time() - t0, 1)
         if PROFILE_STAGE is not None:
             from tracy import signpost
 
@@ -216,6 +294,8 @@ def test_v41_pp4_decode(mesh_device, device_params):
                 {
                     **dump,
                     "logits": torch.stack(dump["logits"]),
+                    "prefill_logits": plogits,
+                    "crossing": pipe.crossing,
                     "pool_kv_format": os.environ.get("TT_V41_POOL_KV_FORMAT", ""),
                 },
                 DUMP,
@@ -241,6 +321,8 @@ def test_v41_pp4_decode(mesh_device, device_params):
         if OUT:
             save_json(OUT, result)
         assert result["book_top1"] >= 0.9, result["book_top1"]
+        if CHECK:
+            assert result["pool_replica_all_equal"], result["pool_replica_checks"]
     except BaseException:
         # said now: pytest prints the traceback only after the teardown, and a teardown behind a failed device op
         # can wait forever

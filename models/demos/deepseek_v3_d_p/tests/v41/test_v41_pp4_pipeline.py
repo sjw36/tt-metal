@@ -23,7 +23,10 @@ carried by ttnn.D2DStreamService child to child.
                            first 150,000 tokens repeated (a long-context run; the scored positions are then a
                            copy of earlier text, and the accuracy a copy-task share, not the memorized text's)
 * ``V41_PP4_CHECK_CROSSING``  1: every carried selection (top-k and candidate list) read back on both stages and
-                           compared chip by chip, bit for bit (pp4_pipeline); the records are in the result
+                           compared chip by chip, bit for bit (pp4_pipeline); and after every carry of a crossing
+                           source, the consuming stage's replica against the sender's state, every compressed row
+                           written so far, chip by chip; the records are in the result
+* ``V41_PP4_CROSSING``     ``delta`` (default) or ``whole``: the crossing form (pp4_pipeline's docstring)
 
 Expert routing and everything else run on the real stream here: unlike the stage harness, every stage after the
 first is fed what the stage before it produced.
@@ -156,6 +159,7 @@ def test_v41_pp4_pipeline(mesh_device, device_params):
             result["reference_dram_after_free"] = dram_bytes(meshes[0])
         t0 = time.time()
         pipe = PP4Pipeline(meshes[: len(per_stage)], per_stage, build)
+        result["crossing"] = pipe.crossing
         result["build_s"] = round(time.time() - t0, 1)
         result["dram_after_build_bytes"] = [dram_bytes(m) for m in meshes[: len(per_stage)]]
         runs = []
@@ -180,6 +184,7 @@ def test_v41_pp4_pipeline(mesh_device, device_params):
                 v["equal"] for rec in pipe.crossing_checks for v in rec.values() if isinstance(v, dict)
             )
             result["crossing_checks_with_list"] = sum("cand" in rec for rec in pipe.crossing_checks)
+            result["crossing_checks_replica"] = sum(rec["phase"] == "prefill-replica" for rec in pipe.crossing_checks)
         result["dram_after_prefill_bytes"] = [dram_bytes(m) for m in meshes[: len(per_stage)]]
         last = meshes[len(per_stage) - 1]
         x, pre = stream_to_host(final["x"], last), stream_to_host(final["pre"], last)
