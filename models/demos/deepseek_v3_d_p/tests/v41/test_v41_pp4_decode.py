@@ -48,6 +48,9 @@ token, the validate skill's full-depth decode check.
   user and step, a SHA-1 of its fp32 logits (``sha``), so bit-identity is judged for every user, not only the dumped
   ones
 * ``V41_PP4_TRACE_REGION_MB``  the trace region a device (512, the default the test always had)
+* ``V41_PP4_READ``  ``logits`` (default) or ``argmax``: what the last stage's step reads to the host
+  (pp4_decode.StageDecoder._logits_to_host); either way the result holds every user's argmax at every step
+  (``argmax``), so an argmax-read run is judged against a logits one; the dump needs ``logits``
 """
 
 import hashlib
@@ -71,7 +74,7 @@ from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import (
     release_stages,
     save_json,
 )
-from models.demos.deepseek_v3_d_p.tests.v41.pp4_decode import StageDecoder
+from models.demos.deepseek_v3_d_p.tests.v41.pp4_decode import READ, StageDecoder
 from models.demos.deepseek_v3_d_p.tests.v41.pp4_pipeline import PP4Pipeline
 from models.demos.deepseek_v3_d_p.tests.v41.test_v41_trace import TRACE_REGION
 from models.demos.deepseek_v3_d_p.tests.v41.weight_cache import weight_cache_dir
@@ -103,6 +106,11 @@ _LAST_KEYS = ("mode", "inputs_s", "stage_s", "sync_s", "issue_s", "device_s", "r
 def _sha(logits: torch.Tensor) -> str:
     """A user's fp32 logits as a short digest of their bytes: equal iff bit-identical (to a 64-bit collision)."""
     return hashlib.sha1(logits.float().contiguous().numpy().tobytes()).hexdigest()[:16]
+
+
+def _top(out) -> int:
+    """A slot's next-token argmax: its logits' argmax, or the id itself under V41_PP4_READ=argmax."""
+    return out if isinstance(out, int) else int(out.argmax())
 
 
 def _last(dec) -> dict:
@@ -320,7 +328,7 @@ def test_v41_pp4_decode(mesh_device, device_params):
                 tokens = {slot: int(text[PROMPT + t]) for slot in slots}
                 out, rec = serial_step(groups[0], tokens)
                 target = int(text[PROMPT + t + 1])
-                argmax = {slot: int(out[slot].argmax()) for slot in slots}
+                argmax = {slot: _top(out[slot]) for slot in slots}
                 hit = sum(a == target for a in argmax.values()) / len(slots)
                 hits += hit
                 for slot in slots:
@@ -369,12 +377,16 @@ def test_v41_pp4_decode(mesh_device, device_params):
                 _drain([meshes[s]])
             result["profile"] = {"stage": s, "replays": prof}
             logger.info(f"pp4 decode profile: {result['profile']}")
+        # every user's argmax at every step, under either read (so an argmax-read run compares to a logits one)
+        result["read"] = READ
+        result["argmax"] = [[_top(outs[(t, u)]) for u in range(2 * USERS)] for t in range(STEPS)]
         if TRACE:
             result["trace_bytes"] = [
                 [dec.captures["full"].controller.trace_bytes() if dec.captures.get("full") else None for dec in g]
                 for g in groups
             ]
         if DUMP:
+            assert READ == "logits", "V41_PP4_DEC_DUMP holds logits: V41_PP4_READ=logits"
             users = sorted({u for (_, u) in outs})
             assert users == list(range(2 * USERS)), users
             os.makedirs(os.path.dirname(DUMP) or ".", exist_ok=True)
@@ -384,7 +396,7 @@ def test_v41_pp4_decode(mesh_device, device_params):
                     "logits": torch.stack(
                         [torch.stack([outs[(t, u)].float().reshape(-1) for u in dump_slots]) for t in range(STEPS)]
                     ),
-                    "argmax": [[int(outs[(t, u)].argmax()) for u in users] for t in range(STEPS)],
+                    "argmax": [[_top(outs[(t, u)]) for u in users] for t in range(STEPS)],
                     "targets": [int(text[PROMPT + t + 1]) for t in range(STEPS)],
                     "sha": [[_sha(outs[(t, u)]) for u in users] for t in range(STEPS)],
                     "prefill_logits": plogits,
@@ -591,5 +603,5 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
     span = emerged[last] - emerged[first]
     tokens = sum(1 for mt in emerged if emerged[mt] > emerged[first]) * 2 * um
     result["aggregate_tokens_s"] = round(tokens / span, 2)
-    hits = [int(outs[(t, u)].argmax()) == int(text[PROMPT + t + 1]) for (t, u) in outs]
+    hits = [_top(outs[(t, u)]) == int(text[PROMPT + t + 1]) for (t, u) in outs]
     result["book_top1"] = round(sum(hits) / len(hits), 4)

@@ -43,8 +43,11 @@ whatever it runs), ``launch`` (the replay, not awaited) and, once the caller has
 synchronizations, which the stage's one command queue makes unnecessary for ordering.
 """
 
+import os
 import time
 from typing import Any
+
+import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41_flash_config import DeepSeekV41FlashConfig as C
@@ -75,6 +78,11 @@ def _scatter_exporting(src, dst, idx, *args, **kwargs):  # ``rows`` is scatter_r
 
 
 bd.scatter_rows = _scatter_exporting  # batch_decode's module-level name; a pass-through for every other write
+
+# V41_PP4_READ: ``logits`` (default) reads the last stage's fp32 logits of
+# every slot to the host; ``argmax`` reads each slot's argmax only, taken on the device (``_logits_to_host``)
+READ = os.environ.get("V41_PP4_READ", "logits")
+assert READ in ("logits", "argmax"), f"V41_PP4_READ must be logits or argmax, not {READ!r}"
 
 
 def _empty(candidates) -> bool:
@@ -313,4 +321,11 @@ class StageDecoder(TtV41BatchDecoder):
     def _logits_to_host(self, logits, tokens):
         if not self.is_last:
             return {}
+        if READ == "argmax":
+            # V41_PP4_READ=argmax: the step's argmax taken on the device (the gathered logits are the same on every
+            # chip) and one id a slot read, instead of the full-vocabulary fp32 rows: what a device-sampled step reads
+            ids = ttnn.argmax(logits, dim=-1, keepdim=False)
+            row = ttnn.to_torch(ttnn.get_device_tensors(ids)[0]).reshape(-1).to(torch.int64)
+            ttnn.deallocate(ids)
+            return {slot: int(row[slot]) for slot in tokens}
         return super()._logits_to_host(logits, tokens)
