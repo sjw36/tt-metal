@@ -82,7 +82,22 @@ from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker  
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat  # type: ignore[import-not-found]
 
 STAGES = 4
-PARENT_SHAPE = (4, 8)
+# Which tiling of the 32 chips by four (2,4) stages the harness carves: V41_PP4_LAYOUT.
+# "ring" is the declared mapping
+# and the default: the (4,8) parent, which the runtime transposes onto the native 8x4
+# RELAXED mesh, Linear collectives, test ids fabric2d-mesh-4x8; its stages ring the parent as a 2x2 of blocks.
+# "rowpair" is not declared: the native (8,4) parent on the TorusXY fabric,
+# test ids torus-xy-8x4, stage k = native rows 2k and 2k+1, so TP=4 is
+# the whole 4-long axis (a ring of 4) and every boundary is 2 hops along axis 0. The environment script selects the mesh
+# descriptor by the same variable.
+LAYOUTS: dict[str, tuple[tuple[int, int], tuple[tuple[int, int], ...]]] = {
+    "ring": ((4, 8), ((0, 0), (2, 0), (2, 4), (0, 4))),
+    "rowpair": ((8, 4), ((0, 0), (2, 0), (4, 0), (6, 0))),
+}
+LAYOUT_IDS = {"ring": "fabric2d-mesh-4x8", "rowpair": "torus-xy-8x4"}
+LAYOUT = os.environ.get("V41_PP4_LAYOUT", "ring")
+assert LAYOUT in LAYOUTS, f"V41_PP4_LAYOUT={LAYOUT!r}: one of {sorted(LAYOUTS)}"
+PARENT_SHAPE = LAYOUTS[LAYOUT][0]
 # A stage is a (2,4) child of the (4,8) parent: sp=2, tp=4. Not the (1,8) row
 # the mapping first declared -- tt/v41/attention.py:212 asserts
 # local_heads <= sdpa_heads <= 2 * local_heads, and 64 heads over tp=8 gives 8
@@ -94,8 +109,9 @@ SP, TP = STAGE_SHAPE
 # Four (2,4) blocks tile the (4,8) parent in four ways; this is the one that
 # makes every consecutive boundary a single-axis translation, in the fewest
 # hops (2, 4, 2 rather than 4, 2, 4). Stage order, not storage order: stage 1
-# sits below stage 0, stage 2 beside stage 1, stage 3 above stage 2.
-STAGE_OFFSETS = ((0, 0), (2, 0), (2, 4), (0, 4))
+# sits below stage 0, stage 2 beside stage 1, stage 3 above stage 2. Under V41_PP4_LAYOUT=rowpair the stages are
+# stacked down the native (8,4) parent's long axis instead, every boundary 2 hops on axis 0.
+STAGE_OFFSETS = LAYOUTS[LAYOUT][1]
 # The parent axis each boundary translates along, derived from the offsets: the
 # collective stopgap all-gathers along exactly this axis.
 BOUNDARY_AXES = tuple(0 if STAGE_OFFSETS[i][0] != STAGE_OFFSETS[i + 1][0] else 1 for i in range(STAGES - 1))
@@ -210,7 +226,68 @@ def carve_stages(
     flat = [d for sid in ids for d in sid]
     assert len(set(flat)) == STAGES * per_stage, "the four stages are not disjoint"
     assert set(flat) == set(parent.get_device_ids()), "the stages' union is not the parent"
+    fabric_report(offsets)
     return stages
+
+
+def native_axis_wraps() -> dict[str, Any]:
+    """Whether the fabric that came up wraps each axis of the native mesh, read from its routes.
+
+    tests/fabric_profiles.py's tp_axis_is_wrapped, for both native axes: on a ring the route to the far end of an axis
+    leaves in the direction the route from the second member back to the first does (one hop through the wrap); on a
+    line it leaves the other way. The fabric config alone is not evidence: auto-discovery has been seen to fall back
+    while the config still reports what was requested (the validate skill). Chip ids are the native mesh's, row-major.
+    """
+    out: dict[str, Any] = {}
+    shapes = ttnn.get_physical_mesh_shapes()
+    key = next(iter(shapes))
+    try:
+        rows, cols = (int(x) for x in tuple(shapes[key]))
+    except Exception:  # the API's shape type moves; a Galaxy's native mesh is 8x4
+        rows, cols = 8, 4
+    out["native_shape"] = [rows, cols]
+    mesh_id = ttnn.MeshId(key)
+
+    def direction(src: int, dst: int) -> Any:
+        value = ttnn.get_eth_forwarding_direction(ttnn.FabricNodeId(mesh_id, src), ttnn.FabricNodeId(mesh_id, dst))
+        assert value is not None, f"no route from chip {src} to chip {dst}"
+        return value
+
+    # axis 1 (cols): chip 0 -> chip cols-1 against chip 1 -> chip 0; axis 0 (rows): chip 0 -> chip (rows-1)*cols
+    # against chip cols -> chip 0
+    out["axis1_wraps"] = bool(direction(0, cols - 1) == direction(1, 0))
+    out["axis0_wraps"] = bool(direction(0, (rows - 1) * cols) == direction(cols, 0))
+    return out
+
+
+def fabric_report(offsets: Sequence[tuple[int, int]]) -> dict[str, Any]:
+    """Log the fabric and the topology the stages' collectives will issue; refuse a row-pair carve without the wrap.
+
+    The collectives take their topology from the fabric config (tt_ccl.per_axis_topology), not from the child mesh,
+    so this is what every stage issues. Under V41_PP4_LAYOUT=rowpair a fabric
+    that is not FABRIC_2D_TORUS_XY, or whose native 4-long axis (TP) does not wrap, fails the job: its figures would
+    be Linear under a Ring label.
+    """
+    from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology  # type: ignore[import-not-found]
+
+    report: dict[str, Any] = {
+        "layout": LAYOUT,
+        "parent_shape": list(PARENT_SHAPE),
+        "offsets": [list(o) for o in offsets],
+        "fabric_config": str(ttnn.get_fabric_config()),
+        "per_axis_topology": [str(t) for t in per_axis_topology()],
+        "TT_MESH_GRAPH_DESC_PATH": os.path.basename(os.environ.get("TT_MESH_GRAPH_DESC_PATH", "")),
+        "PREFILL_TORUS_XY_CERTIFIED": os.environ.get("PREFILL_TORUS_XY_CERTIFIED", "unset"),
+    }
+    try:
+        report.update(native_axis_wraps())
+    except Exception as e:  # reported, and fatal only where the wrap is the point
+        report["wrap_check_error"] = repr(e)
+    logger.info("V41_PP4_FABRIC " + json.dumps(report))
+    if LAYOUT == "rowpair":
+        assert ttnn.get_fabric_config() == ttnn.FabricConfig.FABRIC_2D_TORUS_XY, f"rowpair without TorusXY: {report}"
+        assert report.get("axis1_wraps") is True, f"rowpair: the TP axis (native axis 1) does not wrap: {report}"
+    return report
 
 
 def release_stages(parent: Any, stages: Sequence[Any], parent_work: bool = False) -> None:
