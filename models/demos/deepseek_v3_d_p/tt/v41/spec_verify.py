@@ -700,7 +700,9 @@ class TtV41VerifyDecoder(TtV41BatchDecoder):
         q = attn._dense(fp8_qdq(qr), "wq_b")
         kv = ttnn.rms_norm(attn.ccl.tp_all_reduce(attn._dense(xq, "wkv")), weight=attn.kv_norm, epsilon=attn.eps)
         kv_format = pool.kv_format if attn.ratio else MlaKvCacheFormat.BF16_RM
-        reference_values = kv_format == MlaKvCacheFormat.BF16_RM
+        # the reference's QDQ values in bf16 rows, and the same values encoded in bfp8 rows (BFP8_ROWS), as
+        # TtV41BatchDecoder writes them
+        reference_values = kv_format in (MlaKvCacheFormat.BF16_RM, MlaKvCacheFormat.BFP8_ROWS)
         kv = attn._rope(kv, cos, sin)
         kv_tensor = pool.kv_tensor(layer)
         rows = self._encode(fp8_qdq(kv) if reference_values else kv, kv_format)
