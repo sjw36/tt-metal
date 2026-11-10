@@ -373,7 +373,8 @@ def test_v41_pp4_spec(mesh_device, device_params):
             result["accepted_per_round"] = round(mean_a, 4) if mean_a is not None else None
             result["tokens_per_round"] = round(1 + mean_a, 4) if mean_a is not None else None
             result["p_accept_at_least"] = {
-                str(j): round(sum(c for a, c in hist.items() if a >= j) / total, 4) for j in range(1, SPEC + 1)
+                str(j): round(sum(c for a, c in hist.items() if a >= j) / total, 4) if total else None
+                for j in range(1, SPEC + 1)
             }
             tok_steady = sum(1 + a for r in steady for a in r["accepted"]) / residents
             result["median_round_s"] = _med(rounds)
@@ -405,6 +406,7 @@ def test_v41_pp4_spec(mesh_device, device_params):
         )
         if OUT:
             save_json(OUT, result)
+            result["saved"] = True
         if TEACHER:
             assert result["book_top1"] >= 0.9, result["book_top1"]
     except BaseException:
@@ -418,6 +420,6 @@ def test_v41_pp4_spec(mesh_device, device_params):
                 dec.release()
         if pipe is not None:
             pipe.close()
-        if OUT and "records" not in result:
+        if OUT and "saved" not in result:  # a failure's record: whatever was measured, the streams included
             save_json(OUT, result)
         release_stages(mesh_device, meshes)
