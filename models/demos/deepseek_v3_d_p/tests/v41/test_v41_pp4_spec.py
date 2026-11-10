@@ -103,7 +103,10 @@ def _text(need: int) -> torch.Tensor:
         from transformers import AutoTokenizer
 
         tok = AutoTokenizer.from_pretrained(orc.HF_SNAPSHOT)
-        ids = torch.tensor(tok.encode(open(PROMPT_FILE).read()), dtype=torch.int64)
+        ids = tok.encode(open(PROMPT_FILE).read())
+        if tok.bos_token_id is not None and (not ids or ids[0] != tok.bos_token_id):
+            ids = [tok.bos_token_id] + ids  # the document as the model saw text in training: BOS first
+        ids = torch.tensor(ids, dtype=torch.int64)
         assert ids.numel() >= need, f"{PROMPT_FILE}: {ids.numel()} tokens, {need} needed"
         return ids[:need]
     if TEXT_REPEAT and need > TEXT_BASE:
