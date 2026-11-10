@@ -54,6 +54,15 @@ token, the validate skill's full-depth decode check.
 * ``V41_PP4_READ``  ``logits`` (default) or ``argmax``: what the last stage's step reads to the host
   (pp4_decode.StageDecoder._logits_to_host); either way the result holds every user's argmax at every step
   (``argmax``), so an argmax-read run is judged against a logits one; the dump needs ``logits``
+* ``V41_PP4_PROMPTS``  ``same`` (default: the test as it always ran, one prompt prefilled once and joined into every
+  slot, every slot fed the same token, so the residents are one user that many times and the decode MoE sees
+  identical rows) or ``distinct``: user ``u`` (the serial driver's slot of that number, either schedule) gets the
+  ``PROMPT`` tokens of the text from ``(u mod V41_PP4_DISTINCT) x V41_PP4_STRIDE`` (1,024), each distinct prompt
+  prefilled serially into the same states and joined into its users' slots on every stage, and every user its own
+  teacher-forced tokens and targets (``book_top1`` per user). ``V41_PP4_DISTINCT``: how many distinct prompts (default
+  every resident; fewer repeats them over the slots, for the expert-selection-cardinality curve). The loader is
+  ``test_v41_pp4_spec.py``'s (``V41_PP4_PROMPTS``), which found the identical users understate the
+  distinct-user step
 """
 
 import hashlib
@@ -93,6 +102,11 @@ OUT = os.environ.get("V41_PP4_OUT")
 DUMP = os.environ.get("V41_PP4_DEC_DUMP")
 TEXT_REPEAT = os.environ.get("V41_PP4_TEXT_REPEAT", "0") == "1"
 TEXT_BASE = 150000  # tokens of the text taken as the repeated unit (it has ~180K)
+PROMPTS = os.environ.get("V41_PP4_PROMPTS", "same")
+assert PROMPTS in ("same", "distinct"), f"V41_PP4_PROMPTS must be same or distinct, not {PROMPTS!r}"
+STRIDE = int(os.environ.get("V41_PP4_STRIDE", 1024))
+NDIST = (int(os.environ.get("V41_PP4_DISTINCT", 0)) or 2 * USERS) if PROMPTS == "distinct" else 1
+assert 1 <= NDIST <= 2 * USERS, (NDIST, USERS)
 PROFILE_STAGE = os.environ.get("V41_PP4_PROFILE_STAGE")
 PROFILE_STAGE = int(PROFILE_STAGE) if PROFILE_STAGE not in (None, "") else None
 PROFILE_REPLAYS = int(os.environ.get("V41_PP4_PROFILE_REPLAYS", 3))
@@ -106,6 +120,11 @@ CARRY = os.environ.get("V41_PP4_CARRY", "turn")
 assert CARRY in ("turn", "paired"), f"V41_PP4_CARRY must be turn or paired, not {CARRY!r}"
 TRACE_REGION_MB = int(os.environ.get("V41_PP4_TRACE_REGION_MB", TRACE_REGION // (1024 * 1024)))
 _LAST_KEYS = ("mode", "inputs_s", "stage_s", "sync_s", "issue_s", "device_s", "read_s")
+
+
+def _off(u: int) -> int:
+    """The text offset of user ``u``'s prompt (V41_PP4_PROMPTS); 0 for every user under ``same``."""
+    return (u % NDIST) * STRIDE
 
 
 def _sha(logits: torch.Tensor) -> str:
@@ -203,13 +222,13 @@ def test_v41_pp4_decode(mesh_device, device_params):
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(orc.HF_SNAPSHOT)
-    need = PROMPT + STEPS + 1
+    need = PROMPT + STEPS + 1 + (NDIST - 1) * STRIDE
     if TEXT_REPEAT and need > TEXT_BASE:
         base = orc.text_tokens(TEXT_BASE)[0]
         text = base.repeat(-(-need // TEXT_BASE))[:need]
     else:
         text = orc.text_tokens(need)[0]
-    prompt = text[:PROMPT]
+    prompt = text[:PROMPT]  # user 0's under V41_PP4_PROMPTS=distinct
     top = ckpt.read(["embed.weight", "norm.weight", "head.weight"])
     max_seq = -(-(PROMPT + STEPS + 32) // CHUNK) * CHUNK
     max_seq = max(max_seq, -(-int(os.environ.get("V41_PP4_MAX_SEQ", 0)) // CHUNK) * CHUNK)
@@ -230,6 +249,9 @@ def test_v41_pp4_decode(mesh_device, device_params):
         "max_seq": max_seq,
         "text_repeat": TEXT_REPEAT,
         "pool_kv_format": os.environ.get("TT_V41_POOL_KV_FORMAT", "") or "the states'",
+        "prompts": PROMPTS,
+        "distinct_prompts": NDIST,
+        "stride": STRIDE if NDIST > 1 else None,
     }
 
     def build(mesh, layers, embedding, head):
@@ -280,10 +302,25 @@ def test_v41_pp4_decode(mesh_device, device_params):
             return r * USERS + m * um + u
 
         t0 = time.time()
-        for g in groups:
-            for slot in range(g[0].num_slots):
-                for dec, state in zip(g, states, strict=True):
-                    dec.join(slot, prompt, state)
+        if NDIST > 1:
+            # each distinct prompt prefilled into the same states (reset by the prefill) and joined into its users
+            for k in range(NDIST):
+                p_k = text[_off(k) : _off(k) + PROMPT]
+                if k:
+                    pipe.prefill(p_k, 1, states=states, schedule="serial")
+                    _drain(meshes)
+                for u in range(k, 2 * USERS, NDIST):
+                    r, rem = divmod(u, USERS)
+                    m, uu = divmod(rem, um)
+                    for dec, state in zip(groups[m], states, strict=True):
+                        dec.join(r * um + uu, p_k, state)
+                for mesh in meshes:
+                    ttnn.synchronize_device(mesh)
+        else:
+            for g in groups:
+                for slot in range(g[0].num_slots):
+                    for dec, state in zip(g, states, strict=True):
+                        dec.join(slot, prompt, state)
         for m in meshes:
             ttnn.synchronize_device(m)
         result["join_s"] = round(time.time() - t0, 2)
@@ -330,11 +367,10 @@ def test_v41_pp4_decode(mesh_device, device_params):
         if SCHEDULE == "serial":
             slots = list(range(groups[0][0].num_slots))
             for t in range(STEPS):
-                tokens = {slot: int(text[PROMPT + t]) for slot in slots}
+                tokens = {slot: int(text[_off(slot) + PROMPT + t]) for slot in slots}
                 out, rec = serial_step(groups[0], tokens)
-                target = int(text[PROMPT + t + 1])
                 argmax = {slot: _top(out[slot]) for slot in slots}
-                hit = sum(a == target for a in argmax.values()) / len(slots)
+                hit = sum(argmax[slot] == int(text[_off(slot) + PROMPT + t + 1]) for slot in slots) / len(slots)
                 hits += hit
                 for slot in slots:
                     outs[(t, slot)] = out[slot]
@@ -369,7 +405,7 @@ def test_v41_pp4_decode(mesh_device, device_params):
             assert (
                 dec.captures.get("full") is not None
             ), "the profiled replays need the step's capture: V41_PP4_STEPS >= 3"
-            tokens = {slot: int(text[PROMPT + STEPS - 1]) for slot in range(dec.num_slots)}
+            tokens = {slot: int(text[_off(slot) + PROMPT + STEPS - 1]) for slot in range(dec.num_slots)}
             prof = []
             for r in range(PROFILE_REPLAYS):
                 ttnn.synchronize_device(meshes[s])
@@ -453,8 +489,8 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
     Fills ``outs`` and the result's records and medians."""
     um = groups[0][0].users
 
-    def tokens_at(t: int) -> dict:
-        return {slot: int(text[PROMPT + t]) for slot in range(2 * um)}
+    def tokens_at(m: int, t: int) -> dict:
+        return {slot: int(text[_off(user(m, slot)) + PROMPT + t]) for slot in range(2 * um)}
 
     # steps 0 .. WARM-1 serially, one microbatch after another (eager, eager, the capture)
     warm = []
@@ -469,7 +505,7 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
                     dec.candidates_in = g[s - 1].candidates_out
                 ttnn.synchronize_device(meshes[s])
                 t0 = time.perf_counter()
-                out = dec.decode(tokens_at(t))
+                out = dec.decode(tokens_at(m, t))
                 ttnn.synchronize_device(meshes[s])
                 stage_s.append(time.perf_counter() - t0)
                 modes.append(dec.last["mode"])
@@ -506,7 +542,7 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
     for m in meshes:
         ttnn.synchronize_device(m)
     m, t = work(0, 0)
-    groups[m][0].prepare(tokens_at(t))
+    groups[m][0].prepare(tokens_at(m, t))
     ticks, emerged = [], {}
     start = time.perf_counter()
     for k in range(n_ticks):
@@ -515,7 +551,7 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
         late = []
         for s, (m, t) in busy.items():
             if groups[m][s].prepared is None:  # every stage's inputs are staged a tick ahead; this is the fallback
-                groups[m][s].prepare(tokens_at(t))
+                groups[m][s].prepare(tokens_at(m, t))
                 late.append(s)
         launch = [None] * STAGES
         for s, (m, t) in busy.items():
@@ -528,7 +564,7 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
             nxt = work(k + 1, s)
             if nxt is not None:
                 m, t = nxt
-                groups[m][s].prepare(tokens_at(t))
+                groups[m][s].prepare(tokens_at(m, t))
                 prep[s] = round(time.perf_counter() - k0, 4)
         done = [None] * STAGES
         for s in busy:
@@ -548,7 +584,7 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
         nxt = work(k + 1, 0)
         if nxt is not None:
             m, t = nxt
-            groups[m][0].prepare(tokens_at(t))
+            groups[m][0].prepare(tokens_at(m, t))
         prep0 = round(time.perf_counter() - k0, 4)
         carry = [None] * (STAGES - 1)
 
@@ -625,5 +661,5 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
     span = emerged[last] - emerged[first]
     tokens = sum(1 for mt in emerged if emerged[mt] > emerged[first]) * 2 * um
     result["aggregate_tokens_s"] = round(tokens / span, 2)
-    hits = [_top(outs[(t, u)]) == int(text[PROMPT + t + 1]) for (t, u) in outs]
+    hits = [_top(outs[(t, u)]) == int(text[_off(u) + PROMPT + t + 1]) for (t, u) in outs]
     result["book_top1"] = round(sum(hits) / len(hits), 4)
