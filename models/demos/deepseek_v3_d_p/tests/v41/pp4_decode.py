@@ -53,6 +53,7 @@ import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41_flash_config import DeepSeekV41FlashConfig as C
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand
 from models.demos.deepseek_v3_d_p.tt.v41 import batch_decode as bd
+from models.demos.deepseek_v3_d_p.tt.v41 import spec_verify as sv
 from models.demos.deepseek_v3_d_p.tt.v41.batch_decode import TtV41BatchDecoder
 from models.demos.deepseek_v3_d_p.tt.v41.decode import ROWS
 from models.demos.deepseek_v3_d_p.tt.v41.indexer import CandidateBlocks
@@ -78,6 +79,9 @@ def _scatter_exporting(src, dst, idx, *args, **kwargs):  # ``rows`` is scatter_r
 
 
 bd.scatter_rows = _scatter_exporting  # batch_decode's module-level name; a pass-through for every other write
+# the verify decoder imports scatter_rows itself (tests/v41/pp4_spec.py): the same wrapper there, so
+# a verify stage's crossing rows are exported too (keyed on its own index name, ``_export_key``)
+sv.scatter_rows = _scatter_exporting
 
 # V41_PP4_READ: ``logits`` (default) reads the last stage's fp32 logits of
 # every slot to the host; ``argmax`` reads each slot's argmax only, taken on the device (``_logits_to_host``)
@@ -107,7 +111,9 @@ def _alloc(mesh, shape, dtype, layout):
 
 class StageDecoder(TtV41BatchDecoder):
     """The batch decoder of one pipeline stage. ``plan_in`` / ``plan_out``: the boundary plans (stage_plan entries)
-    of the boundary into and out of this stage, or None at the ends."""
+    of the boundary into and out of this stage, or None at the ends. ``sample_on_device`` (keyword, default False):
+    the last stage's step ends in the device sampler (``DeviceSampler``: every slot's argmax with no sampling
+    parameters) and ``decode`` returns token ids, as the verify decoder's rows do."""
 
     def __init__(
         self,
@@ -124,7 +130,8 @@ class StageDecoder(TtV41BatchDecoder):
         self._shared_moes = moes
         self.prepared = None  # the tokens of a step ``prepare`` staged and ``finish`` has not yet closed
         self._pending = None  # V41_PP4_READ_AT=launch: (device ids or None, the read's host tensor, its event)
-        super().__init__(model, root, users_per_rank=users_per_rank, sample_on_device=False, **kw)
+        kw.setdefault("sample_on_device", False)
+        super().__init__(model, root, users_per_rank=users_per_rank, **kw)
         mesh, tp = self.mesh_device, tuple(self.mesh_device.shape)[1]
         # not self.last: the batch decoder's own step record
         self.is_first, self.is_last = model.embedding is not None, model.head is not None
@@ -162,10 +169,12 @@ class StageDecoder(TtV41BatchDecoder):
 
         self.inb = buffers(plan_in) if plan_in is not None else {}
         self.outb = buffers(plan_out) if plan_out is not None else {}
-        self.dummy = _alloc(mesh, (1, 1, 32, 32), ttnn.float32, tile)
+        # what a stage before the last returns from its step: a tile per rank, so that a step reading ids
+        # (``DeviceSampler.rows_to_host``) parses it; its values are never used
+        self.dummy = _alloc(mesh, (1, 1, ROWS * self.sp, 32), ttnn.float32, tile)
         if plan_out is not None:
             for src in plan_out["kv"]:
-                _EXPORT_ROWS[id(self.pool.kv[src])] = (self, f"comp{C.compress_ratio(src)}", self.outb[f"rows{src}"])
+                _EXPORT_ROWS[id(self.pool.kv[src])] = (self, self._export_key(src), self.outb[f"rows{src}"])
             keys_out = set(plan_out["index_k"])
             write = self.pool.write_index_keys
 
@@ -175,6 +184,11 @@ class StageDecoder(TtV41BatchDecoder):
                 return write(source, keys, idx, *a, **k)
 
             self.pool.write_index_keys = write_exporting
+
+    @staticmethod
+    def _export_key(src: int) -> str:
+        """The step input a source's compressed-row write is indexed by (the batched step's per-ratio index)."""
+        return f"comp{C.compress_ratio(src)}"
 
     def _decode_moe(self, block, layer: int, root, dtype):
         """The base class's decode MoE, or the one the stage's first decoder built (``moes``): its padding is the
@@ -345,6 +359,8 @@ class StageDecoder(TtV41BatchDecoder):
             return ttnn.clone(self.dummy)
         final = ttnn.typecast(model.blocks[-1].residual.final_collapse(x, pre), ttnn.bfloat16)
         logits, _ = model.head(final, 0)
+        if self.sample_on_device:
+            return self.sampler(logits, self.inputs)  # every slot's sampled id (argmax without sampling parameters)
         ccl = model.blocks[0].attn.ccl
         rows = ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(logits)
