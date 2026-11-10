@@ -468,10 +468,15 @@ class PP4Pipeline:
                     x = mhc_expand(ttnn.typecast(st.embedding(ids), ttnn.float32), C.HC_MULT)
                     pre = st.pre_mix
                 t0 = time.perf_counter()
+                taps = []
                 for layer, block in zip(st.layers, st.blocks, strict=True):
                     if layer in st.engram:
                         x = st.engram[layer](x, engram[layer])
+                    if st.dspark is not None and layer in C.DSPARK_TARGET_LAYER_IDS:
+                        taps.append(st.dspark.tap(x))  # the DSpark tap: the block's input
                     x, pre = block(x, pre, state, host.length)
+                if st.dspark is not None:
+                    self._seed_dspark(st, state, taps, host)
                 if PREFILL_STEP_LOG:
                     logger.info(
                         f"PP4 prefill step: chunk at {host.start} (+{host.length}) stage {s} issued; synchronizing"
@@ -508,11 +513,23 @@ class PP4Pipeline:
         self.last_states = states  # each stage's prefill state, for a decode pool's join
         return last._logits(scored_rows), final
 
+    @staticmethod
+    def _seed_dspark(st: PP4Stage, state: Any, taps: list, host: Any) -> None:
+        """The stage holding the DSpark taps (``st.dspark``, a ``TtV41DSpark``; the literal cut's stage 3) seeds the
+        drafter's window rings from this chunk as ``TtV41Transformer._chunk_forward`` does on one mesh:
+        the state's ``dspark_rings`` (made on the first chunk) take the chunk's last
+        ``min(length, 128)`` positions' ``main_kv``."""
+        assert len(taps) == len(C.DSPARK_TARGET_LAYER_IDS), f"stage {st.layers}: taps {len(taps)}"
+        if getattr(state, "dspark_rings", None) is None:
+            state.dspark_rings = st.dspark.new_rings()
+        st.dspark.seed(taps, host.start, host.length, state.dspark_rings, st.dspark.seed_rope(host.start, host.length))
+
     def _prefill_ticks(self, gens: list, states: list, tokens: torch.Tensor, first_scored: int, timed: bool):
         """The microbatch schedule of ``prefill`` (the module docstring): chunk ``k - s`` on stage ``s`` at tick
         ``k``, every busy stage issued before any is awaited, then the carries in reverse order. -> (the scored rows,
         the final x / pre)."""
         n = len(self.stages)
+        assert all(st.dspark is None for st in self.stages), "the DSpark seeding runs in the serial prefill only"
         chunks = -(-int(tokens.numel()) // self.stages[0].chunk)
         hosts: list = [None] * n
         outs: list = [None] * n  # (x, pre) each busy stage produced this tick

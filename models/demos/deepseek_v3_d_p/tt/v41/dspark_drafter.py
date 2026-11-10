@@ -273,11 +273,14 @@ class TtDSparkDrafter:
         ``trace``: ``run`` captures the draft call after ``warmup`` eager calls and replays it. ``ring_slots``: the
         stages' ring slots (128: the reference's ``p % 128``; more: position-based, the module docstring).
         ``users``: rings a chip, one per slot of the rank (the standalone call then proposes
-        for up to ``users`` slots at once, ``run_blocks``; ``tt/v41/dspark_blocks.py`` has the row layout)."""
+        for up to ``users`` slots at once, ``run_blocks``; ``tt/v41/dspark_blocks.py`` has the row layout). More rings
+        than a call's blocks (six: five rows a block) is allowed: a call then proposes for any six of them (the PP4
+        stage's 16 slots a rank)."""
         self.mesh_device, self.config = mesh_device, config
         self.sp, self.tp = tuple(mesh_device.shape)
         assert ring_slots >= RING and ring_slots % 32 == 0, ring_slots
-        assert 1 <= users <= ROWS // DSPARK_BLOCK_SIZE, users
+        assert users >= 1, users
+        self.max_blocks = min(users, ROWS // DSPARK_BLOCK_SIZE)  # a call's blocks a rank
         self.ring_slots, self.users = ring_slots, users
         self.block_base = users * ring_slots
         self._consts: dict = {}  # the fused call's constants by key
@@ -354,7 +357,7 @@ class TtDSparkDrafter:
         pre[..., 0] = 1.0
         self.pre_mix = self._replicated(pre, ttnn.float32)
         if self.markov is not None:  # the standalone call's Markov masks for every block count, before any capture
-            for blocks in range(1, users + 1):
+            for blocks in range(1, self.max_blocks + 1):
                 for i in range(DSPARK_BLOCK_SIZE):
                     self._block_mask(i, blocks)
 
@@ -516,7 +519,7 @@ class TtDSparkDrafter:
         blocks = {len(entries) for entries in entries_by_rank}
         assert len(blocks) == 1, f"one block count on every rank: {blocks}"
         (self.blocks,) = blocks
-        assert 1 <= self.blocks <= self.users, (self.blocks, self.users)
+        assert 1 <= self.blocks <= self.max_blocks, (self.blocks, self.max_blocks)
         self.items = {}
         tick = self._tick("in")
         t = dspark_blocks.mesh_inputs(entries_by_rank, self.ring_slots, self.users)
