@@ -71,6 +71,9 @@ ROUNDS = int(os.environ.get("V41_PP4_ROUNDS", 32))
 SPEC = int(os.environ.get("V41_PP4_SPEC", 0))
 PASSES = int(os.environ.get("V41_PP4_PASSES", 1))
 TEACHER = os.environ.get("V41_PP4_TEACHER", "0") == "1"
+# V41_PP4_SPEC_NODRAFT=1: the round's graph with every block's drafts left out (pads, none real): each round commits
+# row 0's argmax alone, so the stream is the verify graph's own plain greedy decode (the exactness diagnostic)
+NODRAFT = os.environ.get("V41_PP4_SPEC_NODRAFT", "0") == "1"
 PROMPTS = os.environ.get("V41_PP4_PROMPTS", "distinct")
 STRIDE = int(os.environ.get("V41_PP4_STRIDE", 1024))
 PROMPT_FILE = os.environ.get("V41_PP4_PROMPT_FILE")
@@ -130,7 +133,7 @@ def test_v41_pp4_spec(mesh_device, device_params):
     root = weight_cache_dir(orc.real_spec(tuple(range(40)), max_seq, checkpoint=ckpt.root), meshes[0].shape)
     per_group = USERS // PASSES
     result = {
-        "label": f"PP4_SPEC_K{SPEC}_passes{PASSES}"
+        "label": f"PP4_SPEC_K{SPEC}_passes{PASSES}" + ("_nodraft" if NODRAFT else "")
         if SPEC
         else ("PP4_PLAIN_teacher" if TEACHER else "PP4_PLAIN_greedy"),
         "spec_k": SPEC,
@@ -144,6 +147,7 @@ def test_v41_pp4_spec(mesh_device, device_params):
         "prompt_file": PROMPT_FILE,
         "steps": STEPS,
         "rounds": ROUNDS,
+        "nodraft": NODRAFT,
         "max_seq": max_seq,
         "trace": TRACE,
         "trace_region_mb": TRACE_REGION_MB,
@@ -290,8 +294,13 @@ def test_v41_pp4_spec(mesh_device, device_params):
         else:
             drafts: dict[int, list[int]] = {}
             for k in range(ROUNDS):
+                # the drafter is captured only after every verify decoder (two eager steps, then the capture): a
+                # capture made after the drafter's would allocate its outputs (the step's taps and ids) in the
+                # drafter's freed intermediates, which every draft replay rewrites (the validate skill's trace
+                # rules; the generator warms the decoder up first for the same reason)
+                drafter.trace = TRACE and k > groups[0][0].warmup
                 r0 = time.perf_counter()
-                rec = {"k": k, "groups": []}
+                rec = {"k": k, "groups": [], "drafts": [list(drafts.get(n, [])) for n in range(residents)]}
                 accepted_round = {}
                 for gi, g in enumerate(groups):
                     members = [n for n in range(residents) if where(n)[0] == gi]
@@ -299,7 +308,7 @@ def test_v41_pp4_spec(mesh_device, device_params):
                     blocks, real = uniform_blocks(
                         SPEC,
                         [slot_of[n] for n in members],
-                        {slot_of[n]: drafts.get(n, []) for n in members},
+                        {slot_of[n]: [] if NODRAFT else drafts.get(n, []) for n in members},
                         {slot_of[n]: committed[n][-1] for n in members},
                     )
                     out, grec = serial_pass(g, blocks)
