@@ -54,7 +54,7 @@ from models.demos.deepseek_v3_d_p.tests.v41.pp4_pipeline import PP4Pipeline
 from models.demos.deepseek_v3_d_p.tests.v41.pp4_spec import StageVerifyDecoder, draft_calls, ring_dummy, uniform_blocks
 from models.demos.deepseek_v3_d_p.tests.v41.test_v41_pp4_dspark import dspark_cache_root
 from models.demos.deepseek_v3_d_p.tests.v41.test_v41_trace import TRACE_REGION
-from models.demos.deepseek_v3_d_p.tests.v41.weight_cache import routed_expert_dtype, weight_cache_dir
+from models.demos.deepseek_v3_d_p.tests.v41.weight_cache import EXPERT_DTYPES, routed_expert_dtype, weight_cache_dir
 from models.demos.deepseek_v3_d_p.tt.v41.decode import ROWS
 from models.demos.deepseek_v3_d_p.tt.v41.dspark import TtV41DSpark
 from models.demos.deepseek_v3_d_p.tt.v41.dspark_drafter import TtDSparkDrafter
@@ -82,7 +82,11 @@ TEXT_BASE = 150000
 TRACE = os.environ.get("V41_PP4_DEC_TRACE", "1") == "1"
 OUT = os.environ.get("V41_PP4_OUT")
 TRACE_REGION_MB = int(os.environ.get("V41_PP4_TRACE_REGION_MB", TRACE_REGION // (1024 * 1024)))
+# V41_PP4_DRAFTER_DTYPE: the drafter's own routed experts' dtype (bfp8 or bfp4), apart from the target's
+# (TT_V41_EXPERT_DTYPE): the target can run at bfp4 beside a drafter converted and cached at bfp8
+DRAFTER_DTYPE = os.environ.get("V41_PP4_DRAFTER_DTYPE", "bfp8")
 assert PROMPTS in ("distinct", "same"), PROMPTS
+assert DRAFTER_DTYPE in EXPERT_DTYPES, DRAFTER_DTYPE
 assert SPEC >= 0 and PASSES >= 1 and USERS % PASSES == 0, (SPEC, PASSES, USERS)
 assert not (SPEC and TEACHER), "the round decodes greedily"
 _LAST = ("mode", "inputs_s", "stage_s", "sync_s", "issue_s", "device_s", "read_s", "variant")
@@ -154,6 +158,8 @@ def test_v41_pp4_spec(mesh_device, device_params):
         "max_seq": max_seq,
         "trace": TRACE,
         "trace_region_mb": TRACE_REGION_MB,
+        "expert_dtype": routed_expert_dtype().name,
+        "drafter_dtype": EXPERT_DTYPES[DRAFTER_DTYPE].name if SPEC else None,
         "flags": {k: v for k, v in sorted(os.environ.items()) if k.startswith(("V41_", "TT_V41_"))},
     }
     assert per_group * (1 + SPEC) <= ROWS, f"{per_group} slots x {1 + SPEC} rows a rank exceed the tile's {ROWS}"
@@ -207,7 +213,7 @@ def test_v41_pp4_spec(mesh_device, device_params):
                 embedding3,
                 None,
                 dspark_cache_root(),
-                routed_expert_dtype(),
+                EXPERT_DTYPES[DRAFTER_DTYPE],
                 shared_head=st3.head,
                 trace=TRACE,
                 ring_slots=dec3.ring_slots,
