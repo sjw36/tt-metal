@@ -66,6 +66,11 @@ token, the validate skill's full-depth decode check.
 * ``V41_PP4_READ_AT``  ``finish`` (default) or ``launch``: when the microbatch tick issues stage 3's read
   (pp4_decode.READ_AT): after the stage is synchronized, as
   before, or with the step's launch (device argmax, non-blocking read, an event), awaited in ``finish``
+* ``V41_PP4_PREP0``  ``after_read`` (default) or ``early``: when the microbatch tick stages stage 0's next inputs. Its
+  next microbatch is the one stage 3 just finished, so served, its token is that step's sample and its inputs (the
+  token and the Engram rows at L1, hashed on the host from it) follow the read, as before. The harness feeds every
+  user its text's next token (teacher forcing), known a tick early, so ``early`` stages them with stages 1 to 3's
+  while the devices run: the tick a device-side token and Engram lookup would give, not a servable order
 """
 
 import hashlib
@@ -121,6 +126,8 @@ MICRO = int(os.environ.get("V41_PP4_MICROBATCHES", 4))
 WARM = 3  # a microbatch's steps before the overlap: two eager and the capture, one microbatch at a time
 CARRY = os.environ.get("V41_PP4_CARRY", "turn")
 assert CARRY in ("turn", "paired"), f"V41_PP4_CARRY must be turn or paired, not {CARRY!r}"
+PREP0 = os.environ.get("V41_PP4_PREP0", "after_read")
+assert PREP0 in ("after_read", "early"), f"V41_PP4_PREP0 must be after_read or early, not {PREP0!r}"
 TRACE_REGION_MB = int(os.environ.get("V41_PP4_TRACE_REGION_MB", TRACE_REGION // (1024 * 1024)))
 _LAST_KEYS = ("mode", "inputs_s", "stage_s", "sync_s", "issue_s", "device_s", "read_s", "read_issue_s")
 
@@ -562,9 +569,10 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
             groups[m][s].launch()
             launch[s] = round(time.perf_counter() - k0, 4)
         # the next tick's inputs of stages 1..: their microbatches entered stage 0 a tick or more ago, their tokens
-        # are known; staged behind this tick's replays while the devices run
+        # are known; staged behind this tick's replays while the devices run (V41_PP4_PREP0=early: stage 0's too, its
+        # teacher-forced token being known)
         prep = [None] * STAGES
-        for s in range(1, STAGES):
+        for s in range(0 if PREP0 == "early" else 1, STAGES):
             nxt = work(k + 1, s)
             if nxt is not None:
                 m, t = nxt
@@ -586,7 +594,7 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
         # stage 0's next microbatch is the one stage 3 just finished: its token is known only now (served, it is
         # the logits' sample), so its inputs are staged after the read
         nxt = work(k + 1, 0)
-        if nxt is not None:
+        if nxt is not None and PREP0 == "after_read":
             m, t = nxt
             groups[m][0].prepare(tokens_at(m, t))
         prep0 = round(time.perf_counter() - k0, 4)
@@ -645,6 +653,7 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
     compute = [max(r["done_s"]) for r in full]
     carries = [r["carries_s"] for r in full]  # the carry phase's wall time (a paired round counted once)
     result["carry"] = CARRY
+    result["prep0"] = PREP0
     intervals = [emerged[(m, t)] - emerged[(m, t - 1)] for (m, t) in emerged if t >= max(4, WARM + 1)]
     result["full_ticks"] = len(full)
     result["median_tick_s"] = _med(tick)
