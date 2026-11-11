@@ -34,7 +34,7 @@ from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand
 from models.demos.deepseek_v3_d_p.tt.v41.decode import ROWS
 from models.demos.deepseek_v3_d_p.tt.v41.dspark_weights import DSPARK_BLOCK_SIZE
 from models.demos.deepseek_v3_d_p.tt.v41.indexer import CandidateBlocks
-from models.demos.deepseek_v3_d_p.tt.v41.pool import RING, scatter_rows
+from models.demos.deepseek_v3_d_p.tt.v41.pool import RING, scatter_rows, to_bfp8_rows
 from models.demos.deepseek_v3_d_p.tt.v41.spec_verify import TtV41VerifyDecoder
 
 BLOCKS_A_CALL = ROWS // DSPARK_BLOCK_SIZE  # 6: a draft call's blocks a rank
@@ -75,7 +75,9 @@ class StageVerifyDecoder(StageDecoder, TtV41VerifyDecoder):
             pre = ttnn.slice(self.inb["pre"], [0, 0, 0, 0], [1, 1, ROWS, C.HC_MULT])
             # the external sources' rows of this step, at this stage's own per-row addresses of the same positions
             for src in self.plan_in["kv"]:
-                scatter_rows(self.inb[f"rows{src}"], pool.kv[src], self.inputs[f"comp{src}"], rows=ROWS)
+                # a BFP8_ROWS pool's rows cross as bf16 logical rows and are encoded again here, as StageDecoder does
+                kv_rows = to_bfp8_rows(self.inb[f"rows{src}"]) if self.bfp8_rows else self.inb[f"rows{src}"]
+                scatter_rows(kv_rows, pool.kv[src], self.inputs[f"comp{src}"], rows=ROWS)
                 if src in self.plan_in["index_k"]:
                     pool.write_index_keys(src, self.inb[f"keys{src}"], self.inputs[f"key{src}"], rows=ROWS)
             if self.plan_in["topk"] is not None:
