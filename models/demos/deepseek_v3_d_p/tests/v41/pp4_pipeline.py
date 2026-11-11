@@ -246,17 +246,23 @@ class Boundary:
         consume it before this pair carries again)."""
         return self.carry_finish(self.carry_start(name, t, kind))
 
-    def carry_start(self, name: str, t: Any, kind: str) -> tuple:
+    def carry_start(self, name: str, t: Any, kind: str, drain: bool = True) -> tuple:
         """``carry``'s first half: the outbound op, the receiver drained, both leases granted, the inbound op. The
         transfer runs from here; ``carry_finish`` waits for it. Two boundaries over disjoint stages may be started
-        together and finished together (V41_PP4_CARRY=paired)."""
+        together and finished together (V41_PP4_CARRY=paired). ``drain=False`` (V41_PP4_TICK=queued):
+        the receiver is not drained by the host; the grants, the inbound op and the fences are
+        command-queue work (D2DStreamService{Sender,Receiver}::release_fabric_links / wait_for_fabric_links enqueue
+        kernels, non-blocking), so each runs behind whatever its stage already has queued, and the host does not
+        wait."""
         sender, receiver = self._pair(name, t, kind)
         ttnn.experimental.deepseek_prefill.outbound_socket_service_sync(sender, t)
         # Lease the links for exactly this transfer, with no collective of either stage in flight: the sending
         # service forwards only once the outbound op (queued behind the stage's layers) marks the data ready, and
         # the receiving stage is drained before its link is granted. Both leases are reclaimed before the host
         # issues anything else, so the next stage's collectives find the links free. Serial, and correct first.
-        ttnn.synchronize_device(self.receiver)
+        # Without the drain the receiver's grant is ordered behind its stage's queued work by the queue itself.
+        if drain:
+            ttnn.synchronize_device(self.receiver)
         sender.release_fabric_links()
         receiver.release_fabric_links()
         got = ttnn.experimental.deepseek_prefill.inbound_socket_service_sync(receiver)[0]
@@ -751,14 +757,15 @@ class PP4Pipeline:
         logger.info(f"crossing check: {rec}")
         assert all(v["equal"] for k, v in rec.items() if isinstance(v, dict)), rec
 
-    def carry_decode(self, b: int, outb: dict) -> dict:
+    def carry_decode(self, b: int, outb: dict, drain: bool = True) -> dict:
         """Boundary b -> b+1 of a decode step: ``outb`` (pp4_decode.StageDecoder's out-buffers: ``x``, ``pre``
         padded to a tile, ``rows<src>``, ``keys<src>``, ``topk``, ``cand``) -> the same names on the next stage. The
         stream and pre-mix cross in their own pair. The delta form: every source's rows and keys at their columns of
         the ``ddelta`` envelope (32 rows), carried once; the whole form: each written into the head of its prefill
         pair's whole-state envelope and carried. The top-k and the list ride the selection pair as before. Sliced back
-        either way (copies: exact)."""
-        steps = self._carry_decode_steps(b, outb)
+        either way (copies: exact). ``drain``: Boundary.carry_start's (False: every op of the carry enqueued, nothing
+        awaited by the host)."""
+        steps = self._carry_decode_steps(b, outb, drain)
         for _ in steps:
             pass
         return self._carried
@@ -781,14 +788,14 @@ class PP4Pipeline:
             live = nxt
         return results
 
-    def _carry_decode_steps(self, b: int, outb: dict):
+    def _carry_decode_steps(self, b: int, outb: dict, drain: bool = True):
         """``carry_decode`` as a generator: it yields once a pair, between ``carry_start`` and ``carry_finish``, so a
         caller may start another boundary's pair in between; its return value (and ``self._carried``) is the
         received tensors."""
         bd, env = self.boundaries[b], self.decode_envelopes[b]
         dcols = self.delta_cols[b] if getattr(self, "crossing", "whole") == "delta" else {}
         xp = ttnn.concat([outb["x"], outb["pre"]], dim=3)
-        handle = bd.carry_start("dxp", xp, "sharded")
+        handle = bd.carry_start("dxp", xp, "sharded", drain=drain)
         yield
         got = bd.carry_finish(handle)
         ttnn.deallocate(xp)
@@ -826,7 +833,7 @@ class PP4Pipeline:
                 r, w = int(t.shape[-2]), int(t.shape[-1])
                 assert (packed or w == int(buf.shape[-1])) and r <= int(buf.shape[-2]), (name, t.shape, buf.shape)
                 ttnn.experimental.slice_write(t, buf, [0, 0, 0, a], [1, 1, r, a + w], [1, 1, 1, 1])
-            handle = bd.carry_start(key, buf, "sharded" if key in ("topk", "sel") else "replicated")
+            handle = bd.carry_start(key, buf, "sharded" if key in ("topk", "sel") else "replicated", drain=drain)
             yield
             got = bd.carry_finish(handle)
             for name, t, a in items:

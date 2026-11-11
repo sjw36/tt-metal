@@ -71,6 +71,13 @@ token, the validate skill's full-depth decode check.
   token and the Engram rows at L1, hashed on the host from it) follow the read, as before. The harness feeds every
   user its text's next token (teacher forcing), known a tick early, so ``early`` stages them with stages 1 to 3's
   while the devices run: the tick a device-side token and Engram lookup would give, not a servable order
+* ``V41_PP4_TICK``  ``barrier`` (default) or ``queued``: how the microbatch tick carries. ``barrier``: every stage
+  synchronized, then the carries in turn, each draining its receiver from the host, as before. ``queued``: the tick's
+  carries are enqueued right behind its launches with no host drain (pp4_pipeline.Boundary.carry_start ``drain=False``:
+  the D2D lease's grants and fences are command-queue kernels), no stage is synchronized, and the host waits only for
+  stage 3's read; each stage's next step then waits, on its own queue, for its own carries only. The same ops on the
+  same data; only when the host issues them changes (a stage's next inputs are staged after its carries instead of
+  before; they are other buffers)
 """
 
 import hashlib
@@ -128,6 +135,9 @@ CARRY = os.environ.get("V41_PP4_CARRY", "turn")
 assert CARRY in ("turn", "paired"), f"V41_PP4_CARRY must be turn or paired, not {CARRY!r}"
 PREP0 = os.environ.get("V41_PP4_PREP0", "after_read")
 assert PREP0 in ("after_read", "early"), f"V41_PP4_PREP0 must be after_read or early, not {PREP0!r}"
+TICK = os.environ.get("V41_PP4_TICK", "barrier")
+assert TICK in ("barrier", "queued"), f"V41_PP4_TICK must be barrier or queued, not {TICK!r}"
+assert not (TICK == "queued" and CARRY == "paired"), "V41_PP4_TICK=queued carries in turn on the devices"
 TRACE_REGION_MB = int(os.environ.get("V41_PP4_TRACE_REGION_MB", TRACE_REGION // (1024 * 1024)))
 _LAST_KEYS = ("mode", "inputs_s", "stage_s", "sync_s", "issue_s", "device_s", "read_s", "read_issue_s")
 
@@ -568,6 +578,25 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
         for s, (m, t) in busy.items():
             groups[m][s].launch()
             launch[s] = round(time.perf_counter() - k0, 4)
+        carry, carries0, carries_s = [None] * (STAGES - 1), time.perf_counter(), None
+
+        def land(b: int, recv: dict) -> None:
+            m, _ = busy[b]
+            nxt_dec = groups[m][b + 1]
+            for name, buf in nxt_dec.inb.items():
+                ttnn.copy(recv[name], buf)
+            nxt_dec.candidates_in = groups[m][b].candidates_out
+
+        if TICK == "queued":
+            # the tick's carries enqueued now, behind the replays on both stages' command queues, 2->3 first: no host
+            # drain and nothing awaited (each stage's queue orders its own grant, inbound op and fence), so a stage's
+            # next step waits on the device for its own two carries only
+            for b in reversed(range(STAGES - 1)):
+                if b in busy:
+                    c0 = time.perf_counter()
+                    land(b, pipe.carry_decode(b, groups[busy[b][0]][b].outb, drain=False))
+                    carry[b] = round(time.perf_counter() - c0, 4)
+            carries_s = round(time.perf_counter() - carries0, 4)
         # the next tick's inputs of stages 1..: their microbatches entered stage 0 a tick or more ago, their tokens
         # are known; staged behind this tick's replays while the devices run (V41_PP4_PREP0=early: stage 0's too, its
         # teacher-forced token being known)
@@ -579,9 +608,12 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
                 groups[m][s].prepare(tokens_at(m, t))
                 prep[s] = round(time.perf_counter() - k0, 4)
         done = [None] * STAGES
-        for s in busy:
-            ttnn.synchronize_device(meshes[s])
-            done[s] = round(time.perf_counter() - k0, 4)
+        if TICK == "barrier":
+            for s in busy:
+                ttnn.synchronize_device(meshes[s])
+                done[s] = round(time.perf_counter() - k0, 4)
+        # (queued: no stage is synchronized; stage 3's ``finish`` waits for its read, the other stages' are host
+        # bookkeeping)
         last = [None] * STAGES
         for s, (m, t) in busy.items():
             out = groups[m][s].finish()
@@ -598,20 +630,12 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
             m, t = nxt
             groups[m][0].prepare(tokens_at(m, t))
         prep0 = round(time.perf_counter() - k0, 4)
-        carry = [None] * (STAGES - 1)
-
-        def land(b: int, recv: dict) -> None:
-            m, _ = busy[b]
-            nxt_dec = groups[m][b + 1]
-            for name, buf in nxt_dec.inb.items():
-                ttnn.copy(recv[name], buf)
-            nxt_dec.candidates_in = groups[m][b].candidates_out
 
         # V41_PP4_CARRY=paired: the boundaries over disjoint stages (2->3 and 0->1) carried together, then 1->2;
-        # ``turn`` (default): 2->3, 1->2, 0->1, one after another
+        # ``turn`` (default): 2->3, 1->2, 0->1, one after another (V41_PP4_TICK=queued: enqueued above)
         rounds = [[2, 0], [1]] if CARRY == "paired" else [[b] for b in reversed(range(STAGES - 1))]
         carries0 = time.perf_counter()
-        for group in rounds:
+        for group in rounds if TICK == "barrier" else []:
             group = [b for b in group if b in busy]
             if not group:
                 continue
@@ -624,6 +648,8 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
                     land(b, recv)
             for b in group:
                 carry[b] = round(time.perf_counter() - c0, 4)  # a paired round's time, on both boundaries
+        if TICK == "barrier":
+            carries_s = round(time.perf_counter() - carries0, 4)
         rec = {
             "k": k,
             "busy": [list(busy[s]) if s in busy else None for s in range(STAGES)],
@@ -633,7 +659,7 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
             "read_s": read,
             "prepare0_s": prep0,
             "carry_s": carry,
-            "carries_s": round(time.perf_counter() - carries0, 4),
+            "carries_s": carries_s,
             "tick_s": round(time.perf_counter() - k0, 4),
             "late": late,
             "stage_last": last,
@@ -650,22 +676,26 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
     full = [r for r in ticks if all(b is not None for b in r["busy"])]
     pct = lambda v, q: sorted(v)[min(len(v) - 1, int(q * len(v)))]
     tick = [r["tick_s"] for r in full]
-    compute = [max(r["done_s"]) for r in full]
+    barrier = TICK == "barrier"
     carries = [r["carries_s"] for r in full]  # the carry phase's wall time (a paired round counted once)
     result["carry"] = CARRY
     result["prep0"] = PREP0
+    result["tick"] = TICK
     intervals = [emerged[(m, t)] - emerged[(m, t - 1)] for (m, t) in emerged if t >= max(4, WARM + 1)]
     result["full_ticks"] = len(full)
     result["median_tick_s"] = _med(tick)
     result["tick_p10_p90_s"] = [pct(tick, 0.1), pct(tick, 0.9)]
-    result["median_compute_s"] = _med(compute)
+    # queued: no stage is synchronized, so there is no compute / read split; the carries' time is the host's to
+    # enqueue them, and ``read_s`` is when stage 3's read returned after the tick started
+    result["median_compute_s"] = _med([max(r["done_s"]) for r in full]) if barrier else None
     result["median_carries_s"] = _med(carries)
     result["median_carry_s"] = [_med([r["carry_s"][b] for r in full]) for b in range(STAGES - 1)]
-    result["median_read_s"] = _med([r["read_s"] - max(r["done_s"]) for r in full])
+    result["median_read_s"] = _med([r["read_s"] - max(r["done_s"]) for r in full]) if barrier else None
+    result["median_read_return_s"] = _med([r["read_s"] for r in full])
     result["median_prepare0_s"] = _med([r["prepare0_s"] - r["read_s"] for r in full])
     result["median_launch_all_s"] = _med([max(x for x in r["launch_s"] if x is not None) for r in full])
     result["median_prepare_next_s"] = _med([max(x for x in r["prepare_next_s"] if x is not None) for r in full])
-    result["median_done_s"] = [_med([r["done_s"][s] for r in full]) for s in range(STAGES)]
+    result["median_done_s"] = [_med([r["done_s"][s] for r in full]) for s in range(STAGES)] if barrier else None
     result["late_prepares"] = sum(len(r["late"]) for r in ticks)
     result["median_interval_s"] = _med(intervals)
     result["interval_p10_p90_s"] = [pct(intervals, 0.1), pct(intervals, 0.9)]
