@@ -83,6 +83,14 @@ bd.scatter_rows = _scatter_exporting  # batch_decode's module-level name; a pass
 # every slot to the host; ``argmax`` reads each slot's argmax only, taken on the device (``_logits_to_host``)
 READ = os.environ.get("V41_PP4_READ", "logits")
 assert READ in ("logits", "argmax"), f"V41_PP4_READ must be logits or argmax, not {READ!r}"
+# V41_PP4_READ_AT: when a split replayed step (``prepare`` / ``launch`` / ``finish``) issues the
+# last stage's read. ``finish`` (default): in ``finish``, after the caller synchronized the stage, as before. ``launch``:
+# in ``launch``, right behind the replay on the stage's command queue: the device argmax (V41_PP4_READ=argmax), a
+# non-blocking read of chip 0's ids or logits and an event; ``finish`` then waits on that event only, so the read is
+# not issued after the stage drained and is not queued behind what the caller enqueues on the stage after the step.
+# The same ops on the same data either way; ``decode()`` (the serial schedule) is unchanged.
+READ_AT = os.environ.get("V41_PP4_READ_AT", "finish")
+assert READ_AT in ("finish", "launch"), f"V41_PP4_READ_AT must be finish or launch, not {READ_AT!r}"
 
 
 def _empty(candidates) -> bool:
@@ -115,6 +123,7 @@ class StageDecoder(TtV41BatchDecoder):
         # before the base class builds them (``_decode_moe``)
         self._shared_moes = moes
         self.prepared = None  # the tokens of a step ``prepare`` staged and ``finish`` has not yet closed
+        self._pending = None  # V41_PP4_READ_AT=launch: (device ids or None, the read's host tensor, its event)
         super().__init__(model, root, users_per_rank=users_per_rank, sample_on_device=False, **kw)
         mesh, tp = self.mesh_device, tuple(self.mesh_device.shape)[1]
         # not self.last: the batch decoder's own step record
@@ -202,14 +211,44 @@ class StageDecoder(TtV41BatchDecoder):
         t0 = time.perf_counter()
         self.captures["full"].controller.replay(blocking=False)
         self.last["issue_s"] = round(time.perf_counter() - t0, 4)
+        if READ_AT == "launch" and self.is_last:
+            t0 = time.perf_counter()
+            self._issue_read(self.captures["full"].logits)
+            self.last["read_issue_s"] = round(time.perf_counter() - t0, 4)
+
+    def _issue_read(self, logits) -> None:
+        """V41_PP4_READ_AT=launch: the last stage's read enqueued behind the replay, not awaited: the device argmax
+        (V41_PP4_READ=argmax) or the gathered logits (the same on every chip), chip 0's copy read to the host
+        non-blocking, and an event recorded after it."""
+        assert self._pending is None, "a read is already pending"
+        ids = ttnn.argmax(logits, dim=-1, keepdim=False) if READ == "argmax" else None
+        chip0 = ttnn.get_device_tensors(ids if ids is not None else logits)[0]
+        host = ttnn.from_device(chip0, blocking=False)
+        self._pending = (ids, chip0, host, ttnn.record_event(self.mesh_device))
+
+    def _pending_to_host(self, tokens) -> dict:
+        """The read ``_issue_read`` enqueued, once its event completed -> what ``_logits_to_host`` returns."""
+        ids, chip0, host, event = self._pending
+        self._pending = None
+        ttnn.event_synchronize(event)
+        if ids is not None:
+            row = ttnn.to_torch(host).reshape(-1).to(torch.int64)
+            ttnn.deallocate(ids)
+            return {slot: int(row[slot]) for slot in tokens}
+        rows = ttnn.to_torch(host)[0, 0].float()
+        return {slot: rows[slot] for slot in tokens}
 
     def finish(self) -> dict:
-        """After the caller synchronized this stage: ``decode()``'s closing half -> its result (slot -> logits on the
-        last stage, ``{}`` elsewhere); the slots' positions, Engram histories and the pool's step advance."""
+        """After the caller synchronized this stage (or, with V41_PP4_READ_AT=launch, without it): ``decode()``'s
+        closing half -> its result (slot -> logits on the last stage, ``{}`` elsewhere); the slots' positions, Engram
+        histories and the pool's step advance."""
         tokens, self.prepared = self.prepared, None
         assert tokens is not None, "finish: nothing launched"
         t0 = time.perf_counter()
-        out = self._logits_to_host(self.captures["full"].logits, tokens)
+        if self._pending is not None:
+            out = self._pending_to_host(tokens)
+        else:
+            out = self._logits_to_host(self.captures["full"].logits, tokens)
         self.last["read_s"] = round(time.perf_counter() - t0, 4)
         if self.model.engram and tokens:
             assert set(self.next_histories) == set(tokens), (set(self.next_histories), set(tokens))

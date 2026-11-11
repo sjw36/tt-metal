@@ -63,6 +63,9 @@ token, the validate skill's full-depth decode check.
   every resident; fewer repeats them over the slots, for the expert-selection-cardinality curve). The loader is
   ``test_v41_pp4_spec.py``'s (``V41_PP4_PROMPTS``), which found the identical users understate the
   distinct-user step
+* ``V41_PP4_READ_AT``  ``finish`` (default) or ``launch``: when the microbatch tick issues stage 3's read
+  (pp4_decode.READ_AT): after the stage is synchronized, as
+  before, or with the step's launch (device argmax, non-blocking read, an event), awaited in ``finish``
 """
 
 import hashlib
@@ -86,7 +89,7 @@ from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import (
     release_stages,
     save_json,
 )
-from models.demos.deepseek_v3_d_p.tests.v41.pp4_decode import READ, StageDecoder
+from models.demos.deepseek_v3_d_p.tests.v41.pp4_decode import READ, READ_AT, StageDecoder
 from models.demos.deepseek_v3_d_p.tests.v41.pp4_pipeline import PP4Pipeline
 from models.demos.deepseek_v3_d_p.tests.v41.test_v41_trace import TRACE_REGION
 from models.demos.deepseek_v3_d_p.tests.v41.weight_cache import weight_cache_dir
@@ -119,7 +122,7 @@ WARM = 3  # a microbatch's steps before the overlap: two eager and the capture, 
 CARRY = os.environ.get("V41_PP4_CARRY", "turn")
 assert CARRY in ("turn", "paired"), f"V41_PP4_CARRY must be turn or paired, not {CARRY!r}"
 TRACE_REGION_MB = int(os.environ.get("V41_PP4_TRACE_REGION_MB", TRACE_REGION // (1024 * 1024)))
-_LAST_KEYS = ("mode", "inputs_s", "stage_s", "sync_s", "issue_s", "device_s", "read_s")
+_LAST_KEYS = ("mode", "inputs_s", "stage_s", "sync_s", "issue_s", "device_s", "read_s", "read_issue_s")
 
 
 def _off(u: int) -> int:
@@ -420,6 +423,7 @@ def test_v41_pp4_decode(mesh_device, device_params):
             logger.info(f"pp4 decode profile: {result['profile']}")
         # every user's argmax at every step, under either read (so an argmax-read run compares to a logits one)
         result["read"] = READ
+        result["read_at"] = READ_AT
         result["argmax"] = [[_top(outs[(t, u)]) for u in range(2 * USERS)] for t in range(STEPS)]
         if TRACE:
             result["trace_bytes"] = [
