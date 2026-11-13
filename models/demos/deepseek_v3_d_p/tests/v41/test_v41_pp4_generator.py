@@ -27,6 +27,10 @@ from models.demos.deepseek_v3_d_p.tt.v41.generator_vllm_pp4 import DeepseekV41PP
 STEPS = int(os.environ.get("V41_PP4_GEN_STEPS", 16))
 SLOTS = int(os.environ.get("V41_PP4_GEN_SLOTS", 32))
 MAX_SEQ = int(os.environ.get("V41_PP4_GEN_MAX_SEQ", 10240))
+# V41_PP4_GEN_SERIAL=N: the served pattern instead:
+# three requests one after another, each prefilled alone (the generator's prefill state sets alternate), decoded
+# N steps teacher-forced and released; 0 (the default) keeps the contract's pattern
+SERIAL = int(os.environ.get("V41_PP4_GEN_SERIAL", 0))
 OUT = os.environ.get("V41_PP4_OUT")
 
 
@@ -44,6 +48,9 @@ def test_v41_pp4_generator(mesh_device, device_params):
         "max_seq": MAX_SEQ,
     }
     text = orc.text_tokens(4096)[0]
+    if SERIAL:
+        _serial(gen, text, result, mesh_device)
+        return
     lengths = {11: 1024, 12: 2049}  # request key (first block) -> prompt tokens
     try:
         width = max(lengths.values())
@@ -89,6 +96,48 @@ def test_v41_pp4_generator(mesh_device, device_params):
         assert result["book_top1"] >= 0.9, result["book_top1"]
     except BaseException:
         logger.exception("test_v41_pp4_generator failed")
+        raise
+    finally:
+        release_stages(mesh_device, gen.meshes)
+
+
+def _serial(gen, text, result, mesh_device):
+    """V41_PP4_GEN_SERIAL: request k (k = 0, 1, 2) of 300 + k tokens prefilled alone, decoded SERIAL steps, released."""
+    try:
+        hits, n_steps, reqs = 0, 0, []
+        for k, key in enumerate((21, 22, 23)):
+            n = 300 + k
+            tk = torch.zeros(1, n, dtype=torch.int64)
+            tk[0] = text[:n]
+            t0 = time.time()
+            logger.info(f"pp4 generator serial: request {key} prefill, set {gen.next_set}")
+            gen.prefill_forward(tk, torch.tensor([[key, 0]]), None, False, torch.tensor([n]), torch.zeros(1))
+            rec = {
+                "key": key,
+                "set": (gen.next_set - 1) % len(gen.prefill_sets),
+                "prefill_s": round(time.time() - t0, 2),
+            }
+            logger.info(f"pp4 generator serial: request {key} prefilled in {rec['prefill_s']} s")
+            pos, h, t0 = n, 0, time.time()
+            for _ in range(SERIAL):
+                toks = torch.tensor([[int(text[pos])]])
+                logits = gen.decode_forward(
+                    toks, torch.tensor([[key, 0]], dtype=torch.int32), None, torch.tensor([pos])
+                )
+                h += int(logits[0, 0].argmax()) == int(text[pos + 1])
+                pos += 1
+            rec.update({"decode_steps": SERIAL, "decode_s": round(time.time() - t0, 2), "top1": round(h / SERIAL, 4)})
+            hits, n_steps = hits + h, n_steps + SERIAL
+            gen.release_request(key)
+            reqs.append(rec)
+            logger.info(f"pp4 generator serial: {rec}")
+        result.update({"serial": SERIAL, "requests": reqs, "book_top1": round(hits / n_steps, 4)})
+        logger.info("V41_PP4_GENERATOR_RESULT " + json.dumps(result))
+        if OUT:
+            save_json(OUT, result)
+        assert result["book_top1"] >= 0.9, result["book_top1"]
+    except BaseException:
+        logger.exception("test_v41_pp4_generator serial failed")
         raise
     finally:
         release_stages(mesh_device, gen.meshes)
