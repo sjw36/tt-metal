@@ -31,6 +31,8 @@ MAX_SEQ = int(os.environ.get("V41_PP4_GEN_MAX_SEQ", 10240))
 # three requests one after another, each prefilled alone (the generator's prefill state sets alternate), decoded
 # N steps teacher-forced and released; 0 (the default) keeps the contract's pattern
 SERIAL = int(os.environ.get("V41_PP4_GEN_SERIAL", 0))
+# V41_PP4_GEN_SERIAL_LEN=n: every serial request n tokens long (default 300, 301, 302), e.g. 220, the served gate's prompt
+SERIAL_LEN = int(os.environ.get("V41_PP4_GEN_SERIAL_LEN", 0))
 OUT = os.environ.get("V41_PP4_OUT")
 
 
@@ -106,7 +108,7 @@ def _serial(gen, text, result, mesh_device):
     try:
         hits, n_steps, reqs = 0, 0, []
         for k, key in enumerate((21, 22, 23)):
-            n = 300 + k
+            n = SERIAL_LEN or 300 + k
             tk = torch.zeros(1, n, dtype=torch.int64)
             tk[0] = text[:n]
             t0 = time.time()
