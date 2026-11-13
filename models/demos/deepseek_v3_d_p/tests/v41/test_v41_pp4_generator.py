@@ -7,7 +7,8 @@ way the plugin issues them: ``prefill_forward`` of two prompts in one call (rows
 ``decode_forward`` round of both, ``release_request`` of one, a third request reusing its slot, and decode steps
 teacher-forced on the text. Judged by ``book_top1`` over the decoded steps (>= 0.9).
 
-``V41_PP4_GEN_STEPS`` (16), ``V41_PP4_GEN_SLOTS`` (max_batch_size, 32), ``V41_PP4_OUT``.
+``V41_PP4_GEN_STEPS`` (16), ``V41_PP4_GEN_SLOTS`` (max_batch_size, 32), ``V41_PP4_GEN_MAX_SEQ`` (the
+max_seq_len handed to initialize_vllm_model, 10240: the served catalog's max_context), ``V41_PP4_OUT``.
 """
 
 import json
@@ -25,6 +26,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.generator_vllm_pp4 import DeepseekV41PP
 
 STEPS = int(os.environ.get("V41_PP4_GEN_STEPS", 16))
 SLOTS = int(os.environ.get("V41_PP4_GEN_SLOTS", 32))
+MAX_SEQ = int(os.environ.get("V41_PP4_GEN_MAX_SEQ", 10240))
 OUT = os.environ.get("V41_PP4_OUT")
 
 
@@ -34,8 +36,13 @@ OUT = os.environ.get("V41_PP4_OUT")
 )
 def test_v41_pp4_generator(mesh_device, device_params):
     t0 = time.time()
-    gen = DeepseekV41PP4ForCausalLM.initialize_vllm_model(None, mesh_device, SLOTS, 10240)
-    result = {"label": "PP4_GENERATOR_contract", "build_and_warmup_s": round(time.time() - t0, 1), "slots": SLOTS}
+    gen = DeepseekV41PP4ForCausalLM.initialize_vllm_model(None, mesh_device, SLOTS, MAX_SEQ)
+    result = {
+        "label": "PP4_GENERATOR_contract",
+        "build_and_warmup_s": round(time.time() - t0, 1),
+        "slots": SLOTS,
+        "max_seq": MAX_SEQ,
+    }
     text = orc.text_tokens(4096)[0]
     lengths = {11: 1024, 12: 2049}  # request key (first block) -> prompt tokens
     try:
