@@ -77,6 +77,9 @@ _FIFO = 16384
 CHECK_CROSSING = os.environ.get("V41_PP4_CHECK_CROSSING", "0") == "1"
 # V41_PP4_CROSSING: ``delta`` (default) or ``whole`` (the module docstring, "The crossing form")
 CROSSING = os.environ.get("V41_PP4_CROSSING", "delta")
+# V41_PP4_PREFILL_STEP_LOG=1 (diagnosis): prefill
+# synchronizes each stage after its layers and each boundary after its carry, and logs both, so a hang names its place
+PREFILL_STEP_LOG = os.environ.get("V41_PP4_PREFILL_STEP_LOG", "0") == "1"
 assert CROSSING in ("delta", "whole"), f"V41_PP4_CROSSING must be delta or whole, not {CROSSING!r}"
 ROWS = ttnn.TILE_SIZE  # the decode tile
 
@@ -100,7 +103,7 @@ def delta_columns(plan: dict, probe: Any) -> tuple[dict[str, tuple[int, int]], A
     if len(kinds) != 1:
         # e.g. TT_V41_KV_FORMAT=scaled_fp8 states (uint8 KV rows beside bf16 index keys): one pair holds one dtype
         raise NotImplementedError(f"the delta pair packs one dtype, the crossing has {sorted(map(str, kinds))}")
-    (dtype, layout) = kinds.pop()
+    dtype, layout = kinds.pop()
     assert layout == ttnn.ROW_MAJOR_LAYOUT, layout
     return cols, dtype, layout
 
@@ -421,12 +424,24 @@ class PP4Pipeline:
                     if layer in st.engram:
                         x = st.engram[layer](x, engram[layer])
                     x, pre = block(x, pre, state, host.length)
+                if PREFILL_STEP_LOG:
+                    logger.info(
+                        f"PP4 prefill step: chunk at {host.start} (+{host.length}) stage {s} issued; synchronizing"
+                    )
+                    ttnn.synchronize_device(st.mesh_device)
+                    logger.info(f"PP4 prefill step: chunk at {host.start} stage {s} done")
                 if timed:
                     ttnn.synchronize_device(st.mesh_device)
                     self.stage_s[s].append(time.perf_counter() - t0)
                 if s < n - 1:
                     t0 = time.perf_counter()
                     x, pre = self._carry(s, x, pre, state, states[s + 1])
+                    if PREFILL_STEP_LOG:
+                        logger.info(
+                            f"PP4 prefill step: chunk at {host.start} boundary {s}->{s + 1} carried; synchronizing"
+                        )
+                        ttnn.synchronize_device(self.stages[s + 1].mesh_device)
+                        logger.info(f"PP4 prefill step: chunk at {host.start} boundary {s}->{s + 1} done")
                     if timed:
                         ttnn.synchronize_device(self.stages[s + 1].mesh_device)
                         self.boundary_s[s].append(time.perf_counter() - t0)
@@ -437,7 +452,11 @@ class PP4Pipeline:
             for state, (host, *_rest) in zip(states, inputs, strict=True):
                 state.advance(host.length)
         last = self.stages[-1]
+        if PREFILL_STEP_LOG:
+            logger.info("PP4 prefill step: the head issued; synchronizing the last stage")
         ttnn.synchronize_device(last.mesh_device)
+        if PREFILL_STEP_LOG:
+            logger.info("PP4 prefill step: prefill done")
         self.last_states = states  # each stage's prefill state, for a decode pool's join
         return last._logits(scored_rows), final
 

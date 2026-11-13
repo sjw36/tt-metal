@@ -39,6 +39,15 @@ from models.demos.deepseek_v3_d_p.tests.v41.pp4_pipeline import PP4Pipeline
 from models.demos.deepseek_v3_d_p.tests.v41.weight_cache import weight_cache_dir
 from models.demos.deepseek_v3_d_p.tt.v41.weights import resolve_checkpoint
 
+# V41_PP4_GEN_CALL_LOG=1 (diagnosis): every entry point
+# the plugin calls is logged with its arguments, the slots, the pending prefills and the prefill set
+CALL_LOG = os.environ.get("V41_PP4_GEN_CALL_LOG", "0") == "1"
+
+
+def _call(what: str, **kw) -> None:
+    if CALL_LOG:
+        logger.info(f"PP4 generator call: {what} " + " ".join(f"{k}={v}" for k, v in kw.items()))
+
 
 def _round_up(x: int, m: int) -> int:
     return -(-x // m) * m
@@ -145,6 +154,7 @@ class DeepseekV41PP4ForCausalLM:
         return int(max_model_len) * int(max_num_seqs)
 
     def allocate_kv_cache(self, kv_cache_shape, dtype, num_layers):
+        _call("allocate_kv_cache", shape=kv_cache_shape, dtype=dtype, num_layers=num_layers)
         return [torch.zeros(1) for _ in range(num_layers)]
 
     def warmup_model_prefill(self, *args, **kwargs) -> None:
@@ -159,6 +169,14 @@ class DeepseekV41PP4ForCausalLM:
         return int(page_table[row, 0])
 
     def release_request(self, key: int) -> None:
+        _call(
+            "release_request",
+            key=key,
+            slot=self.slots.get(key),
+            pending=key in self.pending,
+            slots=dict(self.slots),
+            free=len(self.free),
+        )
         slot = self.slots.pop(key, None)
         if slot is not None:
             self.free.append(slot)
@@ -170,6 +188,19 @@ class DeepseekV41PP4ForCausalLM:
         """Whole prompts only: every row starts at 0 and ends at its prompt length. -> fp32 [B, 1, vocab]."""
         assert kwargs.get("sampling_params") is None, "PP4: host sampling only"
         rows = tokens.shape[0]
+        _call(
+            "prefill_forward",
+            rows=rows,
+            width=int(tokens.shape[1]),
+            keys=[self._key(page_table, b) for b in range(rows)],
+            prompt_lens=None if prompt_lens is None else [int(v) for v in prompt_lens],
+            start_pos=None if start_pos is None else [int(v) for v in start_pos],
+            enable_trace=enable_trace,
+            next_set=self.next_set,
+            slots=dict(self.slots),
+            pending=list(self.pending),
+            kwargs=sorted(kwargs),
+        )
         out = torch.zeros(rows, 1, C.VOCAB_SIZE, dtype=torch.float32)
         for b in range(rows):
             key = self._key(page_table, b)
@@ -222,6 +253,20 @@ class DeepseekV41PP4ForCausalLM:
         """-> fp32 [B, 1, vocab] on the host; idle rows (key 0) are zeros."""
         assert kwargs.get("sampling_params") is None, "PP4: host sampling only"
         rows = tokens.shape[0]
+        keys = [self._key(page_table, b) for b in range(rows)]
+        _call(
+            "decode_forward",
+            rows=rows,
+            keys=[k for k in keys if k],
+            idle_rows=sum(1 for k in keys if not k),
+            start_pos=None if start_pos is None else [int(start_pos[b]) for b in range(rows) if keys[b]],
+            enable_trace=enable_trace,
+            read_from_device=read_from_device,
+            slots=dict(self.slots),
+            pending=list(self.pending),
+            trace=[getattr(d, "trace", None) for d in self.decoders],
+            kwargs=sorted(kwargs),
+        )
         step, where = {}, {}
         for b in range(rows):
             key = self._key(page_table, b)
