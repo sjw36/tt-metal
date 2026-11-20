@@ -19,7 +19,7 @@ chips running the same work:
 * ``plain``: the same slice work as plain ``ttnn.matmul`` launches, ungrouped, six ops a slice (gate, up, silu, mul,
   down, add into the accumulator), weights DRAM-interleaved, ``x`` one bfp8 tile; and the whole expert the same way;
 * ``matvec``: ``tt/v41/moe_c1.py``'s ``C1FfnMatvec`` (every core reading its own weight columns; one token row; bfp4
-  only) on the 48 whole experts, as is and with its ``V41_DECODE_C1_FFN_PROBE=cols9`` timing probe: the 1/8 slice's
+  only) on 32 whole experts (its compute kernel's limit), as is and with its ``V41_DECODE_C1_FFN_PROBE=cols9`` timing probe: the 1/8 slice's
   reads (9 gate / up column tiles on 9 cores, 9 down K tiles) on the whole-expert tensors, wrong outputs (the
   expert-parallel mapping's probe ran it at ``cols18``, a quarter);
 * ``glue``: the two local ops a TP expert layer would add around the FFN: the token gather into the slices' regions
@@ -84,6 +84,7 @@ SLICE_N = _ints("V41_TE_SLICE_N", "1,8,16,32,40,48")
 SLICE_LOCAL = _ints("V41_TE_SLICE_LOCAL", "384,48")
 PLAIN_SLICE_N = _ints("V41_TE_PLAIN_SLICE_N", "1,8,48")
 PLAIN_WHOLE_N = _ints("V41_TE_PLAIN_WHOLE_N", "1,6")
+MATVEC_LOCAL = int(os.environ.get("V41_TE_MATVEC_LOCAL", "32"))
 CASES = [c for c in os.environ.get("V41_TE_CASES", "check,whole,slice,plain,matvec,glue").split(",") if c]
 TRACE_REGION = 512 * 1024 * 1024
 WHOLE_MAX_TOKENS, WHOLE_ROWS = 128, 2272  # the decode MoE's (64-row tile, dispatch group of two, capacity 6)
@@ -312,10 +313,11 @@ def case_plain(stage, dt, hidden, n_list) -> list[dict]:
 
 
 def case_matvec(stage, n_list) -> list[dict]:
-    """``C1FfnMatvec`` over 48 whole bfp4 experts, ``n`` active (one row each), as is and at the slice's columns."""
+    """``C1FfnMatvec`` over ``MATVEC_LOCAL`` (32, its kernel's limit) whole bfp4 experts, ``n`` active (one row
+    each), as is and at the slice's columns."""
     from models.demos.deepseek_v3_d_p.tt.v41 import moe_c1  # noqa: PLC0415
 
-    dt, local = "bfp4", 48
+    dt, local = "bfp4", MATVEC_LOCAL  # c1_ffn_compute.cpp: static_assert(EPC <= 32): the expert mask is one word
     weights = alloc_expert_weights(stage, local, HID, dt)
     module = routed_expert(stage, weights, local, HID, dt, WHOLE_MAX_TOKENS)
     x = ttnn.from_torch(
