@@ -72,6 +72,14 @@ class DeepseekV41PP4ForCausalLM:
         n = int(os.environ.get("TT_V41_PREFILL_SLOTS", 2))
         self.prefill_sets = [[st.new_state() for st in pipe.stages] for _ in range(n)]
         self.next_set = 0
+        # the MoE gates' memoized padding configs (TtMoEGatePrefill.build_padding_config: one device tensor per chunk
+        # valid length) that live for the run: built here, before the decode capture. Any other length's config is
+        # built for its request and freed once that request's prefill is done, before the next decode replay
+        # because, built lazily and kept, a config takes the
+        # addresses of the capture's freed intermediates, the decode replays rewrite it, and the next prefill of that
+        # length dispatches from it and hangs in the MoE combine (elsewhere
+        # the same aliasing dispatched pad rows)
+        self.pinned_padding: list[set] = [set() for _ in pipe.stages]
 
     def embed_input_ids(self, input_ids):
         raise NotImplementedError("the TT plugin runs prefill_forward / decode_forward")
@@ -132,9 +140,47 @@ class DeepseekV41PP4ForCausalLM:
             gen._warmup(torch.randint(1, C.VOCAB_SIZE, (1023,), generator=torch.Generator().manual_seed(0)))
         return gen
 
+    @staticmethod
+    def _gates(stage) -> list:
+        return [block.ffn.moe.gate for block in stage.blocks if hasattr(getattr(block, "ffn", None), "moe")]
+
+    def _chunk_lengths(self, n: int) -> list[int]:
+        """The chunk valid lengths a prompt of ``n`` tokens hands every MoE: full chunks, then the final one."""
+        chunk = self.pipe.stages[0].chunk
+        return sorted({chunk, n - (n - 1) // chunk * chunk} if n > chunk else {n})
+
+    def _padding_configs(self, lengths, pin: bool = False) -> None:
+        """Every MoE gate's padding config for ``lengths``, one device tensor per (stage, length) shared by the
+        stage's gates (the config depends only on the length and the stage's mesh); ``pin``: kept for the run."""
+        for s, stage in enumerate(self.pipe.stages):
+            gates = self._gates(stage)
+            for n in lengths:
+                key = (n, "right", 0)
+                if not gates or key in gates[0]._padding_config_cache:
+                    continue
+                t = gates[0].build_padding_config(n, "right", 0)
+                for gate in gates[1:]:
+                    gate._padding_config_cache.setdefault(key, t)
+                if pin:
+                    self.pinned_padding[s].add(key)
+
+    def _free_padding_configs(self) -> None:
+        """Free every padding config not pinned before the capture (a finished prefill's), so none survives into a
+        decode replay."""
+        for s, stage in enumerate(self.pipe.stages):
+            freed = {}
+            for gate in self._gates(stage):
+                for key in [k for k in gate._padding_config_cache if k not in self.pinned_padding[s]]:
+                    t = gate._padding_config_cache.pop(key)
+                    freed[id(t)] = t
+            for t in freed.values():
+                ttnn.deallocate(t)
+
     def _warmup(self, prompt: torch.Tensor, steps: int = 3) -> None:
         """A prefill and a few decode steps on slot 0, so the first served request compiles nothing."""
         t0 = time.time()
+        # before the capture: the full chunk's and the warm-up prompt's configs, kept for the run
+        self._padding_configs(sorted({self.pipe.stages[0].chunk, *self._chunk_lengths(int(prompt.numel()))}), pin=True)
         states = self.prefill_sets[0]
         self.pipe.prefill(prompt, 1, states=states)
         for dec, state in zip(self.decoders, states, strict=True):
@@ -218,7 +264,11 @@ class DeepseekV41PP4ForCausalLM:
             for other, (pending, _) in list(self.pending.items()):
                 if pending is states:
                     self._join(other)
-            logits, _ = self.pipe.prefill(prompt, 1, states=states)
+            self._padding_configs(self._chunk_lengths(n))
+            try:
+                logits, _ = self.pipe.prefill(prompt, 1, states=states)
+            finally:  # the prefill synchronized its last stage: every MoE of the request has read its config
+                self._free_padding_configs()
             self.pending[key] = (states, prompt)
             out[b, 0] = logits[-1]
             self.last = {"prefill_tokens": n, "prefill_s": round(time.time() - t0, 3)}
