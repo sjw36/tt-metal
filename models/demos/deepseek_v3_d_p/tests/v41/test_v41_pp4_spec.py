@@ -21,7 +21,7 @@ document; ``distinct`` then strides through it).
   drafts), the commit on every stage, then the draft calls on stage 3 (the committed rows' taps written to the rings,
   at most six blocks a rank a call). ``V41_PP4_ROUNDS`` rounds.
 
-Branch spec-round-main adds four switches, each defaulting to the test as it was:
+Five switches, each defaulting to the test as it was:
 
 * ``V41_PP4_RESIDENTS``: the live residents (default ``2 x USERS``, every slot), users ``0 .. R - 1`` in the slots
   ``where`` gives them (rank ``n // USERS``): ``1`` is the c1 case, one user on rank 0 with rank 1 idle (its draft call
@@ -36,7 +36,10 @@ Branch spec-round-main adds four switches, each defaulting to the test as it was
   for the serial pass), the host waiting only for the last stage's read; the pass is then timed whole;
 * ``V41_PP4_SPEC_TAIL=1`` (the round, one resident): the MoE tile's 32 rows real and the block's drafts in the rows
   past the slots' (``pp4_spec.TAIL``), so one user of the served 16 slots a rank verifies up to three drafts in one
-  pass.
+  pass. Not exact: a ratio-2 row pools with the tile's previous row, an idle slot's for the first draft row;
+* ``V41_PP4_SPEC_NEXT=1`` (the round, one resident): the block on the slot's row and the next K slots' (idle) rows,
+  consecutive as the pooling needs, the MoE tile's real rows the slots' (16), so one user of the served 16 slots a
+  rank verifies up to three drafts in one pass.
 
 Both arms record every committed token of every user (``committed``), so ``compare_streams.py`` judges the round's
 stream against the plain one user by user; per step or round each stage's step, each handoff and the wall; the round
@@ -69,6 +72,7 @@ from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import (
 from models.demos.deepseek_v3_d_p.tests.v41.pp4_decode import StageDecoder
 from models.demos.deepseek_v3_d_p.tests.v41.pp4_pipeline import PP4Pipeline
 from models.demos.deepseek_v3_d_p.tests.v41.pp4_spec import (
+    NEXT,
     TAIL,
     StageVerifyDecoder,
     draft_calls,
@@ -173,7 +177,8 @@ def test_v41_pp4_spec(mesh_device, device_params):
     per_group = USERS // PASSES
     # the MoE tile's real rows a rank: every slot's block in its own rows, or (V41_PP4_SPEC_TAIL=1, one live slot)
     # the whole tile, the draft rows past the slots'
-    real_rows = ROWS if TAIL else per_group * (1 + SPEC)
+    # (V41_PP4_SPEC_NEXT=1, one live slot: the slots' rows, the block on the slot's row and the next K idle slots')
+    real_rows = ROWS if TAIL else USERS if NEXT else per_group * (1 + SPEC)
     result = {
         "label": f"PP4_SPEC_K{SPEC}_passes{PASSES}" + ("_nodraft" if NODRAFT else "")
         if SPEC
@@ -182,6 +187,7 @@ def test_v41_pp4_spec(mesh_device, device_params):
         "passes": PASSES,
         "rows_a_rank": real_rows,
         "tail": TAIL,
+        "next": NEXT,
         "users_per_rank": USERS,
         "residents": residents,
         "sessions": SESSIONS,
@@ -203,6 +209,7 @@ def test_v41_pp4_spec(mesh_device, device_params):
     }
     assert real_rows <= ROWS, f"{per_group} slots x {1 + SPEC} rows a rank exceed the tile's {ROWS}"
     assert not TAIL or (SPEC and residents == 1 and PASSES == 1 and USERS + SPEC <= ROWS), "the tail rows: one slot"
+    assert not NEXT or (SPEC and residents == 1 and PASSES == 1 and SPEC < USERS), "the next rows: one slot"
 
     def build(mesh, layers, embedding, head):
         st = PP4Stage(
@@ -240,7 +247,7 @@ def test_v41_pp4_spec(mesh_device, device_params):
         if SPEC:
             for g in groups:
                 for dec in g:  # the merged selection's pin pages of the uniform layout, before any capture
-                    if TAIL:  # the one live slot's block (user 0 of rank 0)
+                    if TAIL or NEXT:  # the one live slot's block (user 0 of rank 0)
                         dec.prepare_merge([dec.block_rows(0, SPEC, one_slot=True)])
                     else:
                         dec.prepare_merge(

@@ -45,6 +45,13 @@ BLOCKS_A_CALL = ROWS // DSPARK_BLOCK_SIZE  # 6: a draft call's blocks a rank
 # served 16 slots a rank verifies K <= 3 drafts in the 32-row MoE tile (``real_rows`` 32); off, a block takes its
 # slot's own rows ``u s .. u s + K`` (the multi-slot geometry)
 TAIL = os.environ.get("V41_PP4_SPEC_TAIL", "0") == "1"
+# The tail rows are NOT exact: a ratio-2 compressor row pools with the
+# tile's previous row (``TtV41VerifyDecoder._compress``: the rows shifted by one), which for the tail layout's first
+# draft row is an idle slot's row, not the block's first. V41_PP4_SPEC_NEXT=1 instead keeps the block on consecutive
+# rows, the live slot's own row and the next K slots' rows (idle with one live slot): ``real_rows`` is then the slots'
+# (16, the plain step's MoE tile), the block's rows ``u .. u + K`` as the base class gives them at stride 1.
+NEXT = os.environ.get("V41_PP4_SPEC_NEXT", "0") == "1"
+assert not (TAIL and NEXT), "V41_PP4_SPEC_TAIL and V41_PP4_SPEC_NEXT are two layouts of one block"
 PAD = 0  # the pad draft (a pad row is never committed: the accept is capped at the real drafts)
 
 
