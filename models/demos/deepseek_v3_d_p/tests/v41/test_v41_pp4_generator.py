@@ -34,6 +34,43 @@ SERIAL = int(os.environ.get("V41_PP4_GEN_SERIAL", 0))
 # V41_PP4_GEN_SERIAL_LEN=n: every serial request n tokens long (default 300, 301, 302), e.g. 220, the served gate's prompt
 SERIAL_LEN = int(os.environ.get("V41_PP4_GEN_SERIAL_LEN", 0))
 OUT = os.environ.get("V41_PP4_OUT")
+# V41_PP4_GEN_DIAG=1: around each serial request's
+# prefill, log each stage's program-cache entries and read every MoE gate's memoized padding config back from every
+# chip against the rows it was built from. A config allocated after the decode capture can sit in the capture's freed
+# intermediates and be rewritten by its replays. Reads only.
+DIAG = os.environ.get("V41_PP4_GEN_DIAG", "0") == "1"
+
+
+def _diag(gen, when: str) -> None:
+    try:
+        _diag_read(gen, when)
+    except Exception as e:  # a diagnosis never fails the run
+        logger.warning(f"pp4 generator diag {when}: failed: {e!r}")
+
+
+def _diag_read(gen, when: str) -> None:
+    import ttnn
+
+    for s, stage in enumerate(gen.pipe.stages):
+        mesh = stage.mesh_device
+        cols = tuple(mesh.shape)[1]
+        gates = [b.ffn.moe.gate for b in stage.blocks if hasattr(getattr(b, "ffn", None), "moe")]
+        configs, bad = 0, []
+        for g, gate in enumerate(gates):
+            seq = gate.config.sp_dim
+            for (n, side, start), t in gate._padding_config_cache.items():
+                configs += 1
+                for d, dt in enumerate(ttnn.get_device_tensors(t)):
+                    got = [int(v) for v in ttnn.to_torch(dt).reshape(-1).tolist()]
+                    r = d // cols
+                    want = [min(seq, max(0, n - r * seq)), 0] if (side, start) == ("right", 0) else None
+                    if want is not None and got != want:
+                        bad.append({"gate": g, "isl": n, "chip": d, "want": want, "got": got[:8]})
+        logger.info(
+            f"pp4 generator diag {when}: stage {s} program_cache_entries {mesh.num_program_cache_entries()} "
+            f"padding_configs {configs} over {len(gates)} gates, mismatched {len(bad)}"
+            + (f" first {bad[:6]}" if bad else "")
+        )
 
 
 @pytest.mark.timeout(3 * 3600)
@@ -111,6 +148,8 @@ def _serial(gen, text, result, mesh_device):
             n = SERIAL_LEN or 300 + k
             tk = torch.zeros(1, n, dtype=torch.int64)
             tk[0] = text[:n]
+            if DIAG:
+                _diag(gen, f"before request {key} prefill")
             t0 = time.time()
             logger.info(f"pp4 generator serial: request {key} prefill, set {gen.next_set}")
             gen.prefill_forward(tk, torch.tensor([[key, 0]]), None, False, torch.tensor([n]), torch.zeros(1))
@@ -120,6 +159,8 @@ def _serial(gen, text, result, mesh_device):
                 "prefill_s": round(time.time() - t0, 2),
             }
             logger.info(f"pp4 generator serial: request {key} prefilled in {rec['prefill_s']} s")
+            if DIAG:
+                _diag(gen, f"after request {key} prefill")
             pos, h, t0 = n, 0, time.time()
             for _ in range(SERIAL):
                 toks = torch.tensor([[int(text[pos])]])
