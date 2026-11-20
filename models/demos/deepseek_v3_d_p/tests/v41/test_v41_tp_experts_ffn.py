@@ -1,0 +1,514 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Routed-expert weight streaming, whole against a 1/8 tensor-parallel slice, on one PP4 stage.
+
+Today a stage's 384 routed
+experts a layer live as 48 whole experts a chip (EP=8) and a decode step streams the weights of the experts its eight
+users select on the chips that own them. Tensor-parallel experts would put a 1/8 slice of every expert on every chip
+(gate / up sliced along their output, 2304 / 8 = 288 = 9 tiles; down along its input) and stream the slices of every
+selected expert on every chip. This measures whether a slice still streams at the whole expert's rate, with no model
+and no real weights (the weights are allocated uninitialized: a Tensix matmul's time does not depend on the values; a
+small torch-checked case shows the op computes a slice correctly), on stage 0 of the declared (4,8) parent, all eight
+chips running the same work:
+
+* ``whole``: ``TtRoutedExpert`` as the decode MoE builds it (``tt/v41/decode.py`` ``_decode_moe``: 48 local experts of
+  5120 x 2304, DRAM ND-sharded, the 2272-row ROW_MAJOR bf16 dispatch buffer of a 64-row MoE tile, 128 tokens an
+  expert at most, LoFi), its one ``unified_routed_expert_moe`` call, with ``n`` experts active of ``t`` tokens each;
+* ``slice``: the same module and op over ``local`` (384: every expert's slice) local experts of 5120 x 288, ``n``
+  active, each in its own 32-row region of a 1536-row buffer, 32 tokens an expert at most;
+* ``plain``: the same slice work as plain ``ttnn.matmul`` launches, ungrouped, six ops a slice (gate, up, silu, mul,
+  down, add into the accumulator), weights DRAM-interleaved, ``x`` one bfp8 tile; and the whole expert the same way;
+* ``matvec``: ``tt/v41/moe_c1.py``'s ``C1FfnMatvec`` (every core reading its own weight columns; one token row; bfp4
+  only) on the 48 whole experts, as is and with its ``V41_DECODE_C1_FFN_PROBE=cols9`` timing probe: the 1/8 slice's
+  reads (9 gate / up column tiles on 9 cores, 9 down K tiles) on the whole-expert tensors, wrong outputs (the
+  expert-parallel mapping's probe ran it at ``cols18``, a quarter);
+* ``glue``: the two local ops a TP expert layer would add around the FFN: the token gather into the slices' regions
+  (``ttnn.embedding`` of 1536 row ids over the 64 gathered rows) and the weighted combine as one matmul
+  (``[64, 1536] @ [1536, 5120]``).
+
+Timing: ``V41_TE_ITERS`` calls captured in one trace, one warm replay, then ``V41_TE_REPLAYS`` timed replays with a
+synchronize around each; us a call is the median replay over the calls (inter-op gaps included, host dispatch not).
+GB/s is the weight bytes the active experts hold (bfp4 576 B, bfp8 1088 B a 1024-element tile, unpadded) over that
+time. Every case also records the stage's DRAM in use a chip with its weights allocated (``dram_bytes``), so the
+slices' padding is measured, not computed. One ``V41_TE_FFN {json}`` line a case; ``V41_TE_OUT`` the JSON.
+"""
+
+import json
+import os
+import statistics
+import time
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import pytest
+import torch
+from loguru import logger
+
+import ttnn
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41_flash_config import DeepSeekV41FlashConfig as C
+from models.demos.deepseek_v3_d_p.tests.v41.galaxy_meshes import galaxy_meshes
+from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import (
+    PARENT_SHAPE,
+    carve_stages,
+    dram_bytes,
+    release_stages,
+    save_json,
+)
+from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import (
+    COMPUTE_KERNEL_CONFIG_LOFI,
+    ROUTED_EXPERT_ACTIVATION_BY_NAME,
+    TtRoutedExpert,
+    routed_expert_weight_memory_config,
+)
+
+EMB, HID = C.EMB_SIZE, C.MOE_INTERMEDIATE_SIZE  # 5120, 2304
+TP_SLICES = 8
+SLICE = HID // TP_SLICES  # 288 = 9 tiles
+ACT = ROUTED_EXPERT_ACTIVATION_BY_NAME[C.ROUTED_EXPERT_ACTIVATION]
+DTYPES = {"bfp4": ttnn.bfloat4_b, "bfp8": ttnn.bfloat8_b}
+TILE_BYTES = {"bfp4": 576, "bfp8": 1088}
+ITERS = int(os.environ.get("V41_TE_ITERS", "10"))
+REPLAYS = int(os.environ.get("V41_TE_REPLAYS", "5"))
+OUT = os.environ.get("V41_TE_OUT", "")
+STAGE = int(os.environ.get("V41_TE_STAGE", "0"))
+
+
+def _ints(name: str, default: str) -> list[int]:
+    return [int(v) for v in os.environ.get(name, default).split(",") if v.strip()]
+
+
+DTYPE_LIST = [d for d in os.environ.get("V41_TE_DTYPES", "bfp4,bfp8").split(",") if d]
+WHOLE_N = _ints("V41_TE_WHOLE_N", "1,2,4,6,8,12")
+SLICE_N = _ints("V41_TE_SLICE_N", "1,8,16,32,40,48")
+SLICE_LOCAL = _ints("V41_TE_SLICE_LOCAL", "384,48")
+PLAIN_SLICE_N = _ints("V41_TE_PLAIN_SLICE_N", "1,8,48")
+PLAIN_WHOLE_N = _ints("V41_TE_PLAIN_WHOLE_N", "1,6")
+CASES = [c for c in os.environ.get("V41_TE_CASES", "check,whole,slice,plain,matvec,glue").split(",") if c]
+TRACE_REGION = 512 * 1024 * 1024
+WHOLE_MAX_TOKENS, WHOLE_ROWS = 128, 2272  # the decode MoE's (64-row tile, dispatch group of two, capacity 6)
+SLICE_MAX_TOKENS = 32  # every user of the eight in one tile
+
+
+def weight_bytes(k: int, n: int, dt: str) -> int:
+    return (k // 32) * (n // 32) * TILE_BYTES[dt]
+
+
+def expert_bytes(hidden: int, dt: str) -> int:
+    return 2 * weight_bytes(EMB, hidden, dt) + weight_bytes(hidden, EMB, dt)
+
+
+def u32(stage: Any, values: list[int]) -> Any:
+    return ttnn.from_torch(
+        torch.tensor(values, dtype=torch.int32),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=stage,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(stage),
+    )
+
+
+def alloc_expert_weights(stage: Any, local: int, hidden: int, dt: str, nd_sharded: bool = True) -> tuple:
+    """``local`` experts' gate, up, down on device, uninitialized, placed as ``TtRoutedExpert`` places them."""
+    gates, ups, downs = [], [], []
+    for _ in range(local):
+        for lst, (k, n) in ((gates, (EMB, hidden)), (ups, (EMB, hidden)), (downs, (hidden, EMB))):
+            mc = routed_expert_weight_memory_config(stage, n, dram_nd_sharded=nd_sharded)
+            lst.append(ttnn.allocate_tensor_on_device(ttnn.Shape([k, n]), DTYPES[dt], ttnn.TILE_LAYOUT, stage, mc))
+    return gates, ups, downs
+
+
+def routed_expert(stage: Any, weights: tuple, local: int, hidden: int, dt: str, max_tokens: int) -> TtRoutedExpert:
+    """The tree's module on given device weights, injected as ``tt/v41/decode.py`` injects the prefill block's."""
+    with mock.patch.object(TtRoutedExpert, "_convert_and_cache_expert_weights", staticmethod(lambda *a, **k: weights)):
+        return TtRoutedExpert(
+            mesh_device=stage,
+            experts_per_chip=local,
+            global_expert_idx_table=u32(stage, list(range(local))),
+            emb_dim=EMB,
+            hidden_dim=hidden,
+            max_tokens=max_tokens,
+            activations_dtype=ttnn.bfloat8_b,
+            weights_dtype=DTYPES[dt],
+            compute_kernel_config=COMPUTE_KERNEL_CONFIG_LOFI,
+            weight_cache_path=Path("/nonexistent-v41-te"),  # cache-only branch: the injected weights, nothing read
+            cache_name_prefix="v41-te",
+            activation=ACT,
+        )
+
+
+def free(*tensors: Any) -> None:
+    for t in tensors:
+        if isinstance(t, (list, tuple)):
+            free(*t)
+        elif t is not None:
+            ttnn.deallocate(t)
+
+
+def timed(stage: Any, fn, owns: bool = True) -> dict[str, Any]:
+    """``fn`` once (compile), then ``ITERS`` calls in one trace: us a call over ``REPLAYS`` replays. ``owns``: the
+    outputs are ``fn``'s fresh tensors (freed); False for an op that writes a persistent buffer."""
+    out = fn()
+    if owns:
+        free(out)
+    ttnn.synchronize_device(stage)
+    t0 = time.perf_counter()
+    outs = [fn() for _ in range(ITERS)]
+    ttnn.synchronize_device(stage)
+    eager = (time.perf_counter() - t0) / ITERS
+    if owns:
+        free(outs)
+    tid = ttnn.begin_trace_capture(stage, cq_id=0)
+    outs = [fn() for _ in range(ITERS)]
+    ttnn.end_trace_capture(stage, tid, cq_id=0)
+    ttnn.execute_trace(stage, tid, cq_id=0, blocking=False)
+    ttnn.synchronize_device(stage)
+    reps = []
+    for _ in range(REPLAYS):
+        t0 = time.perf_counter()
+        ttnn.execute_trace(stage, tid, cq_id=0, blocking=False)
+        ttnn.synchronize_device(stage)
+        reps.append(time.perf_counter() - t0)
+    ttnn.release_trace(stage, tid)
+    if owns:
+        free(outs)
+    per = [1e6 * r / ITERS for r in reps]
+    return {
+        "traced_us": round(statistics.median(per), 2),
+        "traced_us_min": round(min(per), 2),
+        "traced_us_max": round(max(per), 2),
+        "eager_burst_us": round(1e6 * eager, 2),
+    }
+
+
+def regions(n: int, tokens: int, local: int, region_rows: int) -> tuple[list[int], list[int]]:
+    """counts and region offsets (one entry a local expert): the first ``n`` active, each in its own region."""
+    counts = [tokens if e < n else 0 for e in range(local)]
+    offsets = [region_rows * e if e < n else 0 for e in range(local)]
+    return counts, offsets
+
+
+def row_major_x(stage: Any, rows: int) -> Any:
+    g = torch.Generator().manual_seed(rows)
+    return ttnn.from_torch(
+        torch.randn(rows, EMB, generator=g).to(torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=stage,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(stage),
+    )
+
+
+def case_grouped(stage, kind, dt, local, hidden, max_tokens, rows, n_list, tokens_list, region_rows) -> list[dict]:
+    """``kind`` whole or slice: one module of ``local`` experts, timed at every (n, tokens)."""
+    before = dram_bytes(stage)
+    weights = alloc_expert_weights(stage, local, hidden, dt)
+    ttnn.synchronize_device(stage)
+    after = dram_bytes(stage)
+    module = routed_expert(stage, weights, local, hidden, dt, max_tokens)
+    x = row_major_x(stage, rows)
+    recs = []
+    per_expert = expert_bytes(hidden, dt)
+    for tokens in tokens_list:
+        for n in n_list:
+            if n > local:
+                continue
+            counts, offsets = regions(n, tokens, local, region_rows)
+            c, o = u32(stage, counts), u32(stage, offsets)
+            rec: dict[str, Any] = {
+                "case": kind,
+                "dtype": dt,
+                "local": local,
+                "hidden": hidden,
+                "active": n,
+                "tokens": tokens,
+                "max_tokens": max_tokens,
+                "buffer_rows": rows,
+                "weight_bytes_active": n * per_expert,
+                "dram_weights_bytes_per_chip": None if before is None or after is None else after - before,
+                "dram_weights_bytes_unpadded": local * per_expert,
+            }
+            try:
+                rec.update(timed(stage, lambda: module(x, c, o)))
+                rec["gbps"] = round(rec["weight_bytes_active"] / (rec["traced_us"] * 1e3), 1)
+                eq = n if kind == "whole" else n / TP_SLICES  # whole-expert equivalents
+                rec["expert_equivalents"] = eq
+                rec["us_per_expert_equivalent"] = round(rec["traced_us"] / eq, 2)
+            except Exception as e:  # a shape the op refuses is a result, not a crash
+                rec["error"] = f"{type(e).__name__}: {e}"[:2000]
+            logger.info("V41_TE_FFN " + json.dumps(rec))
+            recs.append(rec)
+            free(c, o)
+    free(x, weights)
+    module.global_expert_idx_table.deallocate()
+    return recs
+
+
+def plain_ffn(x: Any, w: tuple, acc: Any) -> Any:
+    """One expert (or slice) as plain launches: gate, up, silu(gate) * up, down, accumulate."""
+    g = ttnn.matmul(x, w[0], compute_kernel_config=COMPUTE_KERNEL_CONFIG_LOFI, dtype=ttnn.bfloat16)
+    u = ttnn.matmul(x, w[1], compute_kernel_config=COMPUTE_KERNEL_CONFIG_LOFI, dtype=ttnn.bfloat16)
+    a = ttnn.mul(ttnn.silu(g), u, dtype=ttnn.bfloat8_b)
+    y = ttnn.matmul(a, w[2], compute_kernel_config=COMPUTE_KERNEL_CONFIG_LOFI, dtype=ttnn.bfloat16)
+    out = ttnn.add(acc, y)
+    free(g, u, a, y)
+    return out
+
+
+def case_plain(stage, dt, hidden, n_list) -> list[dict]:
+    kind = "plain-whole" if hidden == HID else "plain-slice"
+    n_max = max(n_list)
+    before = dram_bytes(stage)
+    g, u, d = alloc_expert_weights(stage, n_max, hidden, dt, nd_sharded=False)
+    ttnn.synchronize_device(stage)
+    after = dram_bytes(stage)
+    x = ttnn.from_torch(
+        torch.randn(1, 1, 32, EMB).to(torch.bfloat16),
+        dtype=ttnn.bfloat8_b,
+        layout=ttnn.TILE_LAYOUT,
+        device=stage,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(stage),
+    )
+    acc0 = ttnn.from_torch(
+        torch.zeros(1, 1, 32, EMB).to(torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=stage,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(stage),
+    )
+    recs = []
+    for n in n_list:
+
+        def run(n=n):
+            acc = ttnn.add(acc0, 0.0)
+            for i in range(n):
+                nxt = plain_ffn(x, (g[i], u[i], d[i]), acc)
+                ttnn.deallocate(acc)
+                acc = nxt
+            return acc
+
+        rec: dict[str, Any] = {
+            "case": kind,
+            "dtype": dt,
+            "hidden": hidden,
+            "active": n,
+            "ops_per_expert": 6,
+            "weight_bytes_active": n * expert_bytes(hidden, dt),
+            "dram_weights_bytes_per_chip": None if before is None else (after - before) * n // n_max,
+        }
+        try:
+            rec.update(timed(stage, run))
+            rec["gbps"] = round(rec["weight_bytes_active"] / (rec["traced_us"] * 1e3), 1)
+            eq = n if hidden == HID else n / TP_SLICES
+            rec["expert_equivalents"] = eq
+            rec["us_per_expert_equivalent"] = round(rec["traced_us"] / eq, 2)
+        except Exception as e:
+            rec["error"] = f"{type(e).__name__}: {e}"[:2000]
+        logger.info("V41_TE_FFN " + json.dumps(rec))
+        recs.append(rec)
+    free(x, acc0, g, u, d)
+    return recs
+
+
+def case_matvec(stage, n_list) -> list[dict]:
+    """``C1FfnMatvec`` over 48 whole bfp4 experts, ``n`` active (one row each), as is and at the slice's columns."""
+    from models.demos.deepseek_v3_d_p.tt.v41 import moe_c1  # noqa: PLC0415
+
+    dt, local = "bfp4", 48
+    weights = alloc_expert_weights(stage, local, HID, dt)
+    module = routed_expert(stage, weights, local, HID, dt, WHOLE_MAX_TOKENS)
+    x = ttnn.from_torch(
+        torch.randn(1, 1, 32, EMB).to(torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=stage,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(stage),
+    )
+    recs = []
+    for probe in ("", f"cols{SLICE // 32}"):
+        os.environ["V41_DECODE_C1_FFN_PROBE"] = probe
+        try:
+            mv = moe_c1.C1FfnMatvec(module, stage, EMB, local, local)
+        except Exception as e:
+            recs.append({"case": "matvec", "probe": probe, "error": f"{type(e).__name__}: {e}"[:2000]})
+            logger.info("V41_TE_FFN " + json.dumps(recs[-1]))
+            continue
+        finally:
+            os.environ.pop("V41_DECODE_C1_FFN_PROBE", None)
+        for n in n_list:
+            counts = ttnn.from_torch(
+                torch.tensor([[1 if e < n else 0 for e in range(local)]], dtype=torch.int32),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=stage,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(stage),
+            )
+            sliced = bool(probe)
+            hidden = SLICE if sliced else HID
+            rec: dict[str, Any] = {
+                "case": "matvec-slice" if sliced else "matvec-whole",
+                "probe": probe or "none",
+                "dtype": dt,
+                "hidden_read": hidden,
+                "active": n,
+                "tokens": 1,
+                "weight_bytes_active": n * expert_bytes(hidden, dt),
+            }
+            try:
+                rec.update(timed(stage, lambda: mv(x, counts), owns=False))  # the output is the shared buffer
+                rec["gbps"] = round(rec["weight_bytes_active"] / (rec["traced_us"] * 1e3), 1)
+                eq = n / TP_SLICES if sliced else n
+                rec["expert_equivalents"] = eq
+                rec["us_per_expert_equivalent"] = round(rec["traced_us"] / eq, 2)
+            except Exception as e:
+                rec["error"] = f"{type(e).__name__}: {e}"[:2000]
+            logger.info("V41_TE_FFN " + json.dumps(rec))
+            recs.append(rec)
+            free(counts)
+    free(x, weights)
+    return recs
+
+
+def case_glue(stage) -> list[dict]:
+    """The local gather into 48 slice regions and the weighted combine as one matmul."""
+    recs = []
+    table = row_major_x(stage, 64)  # the 64 SP-gathered rows (8 users live), the embedding's weight
+    ids = ttnn.from_torch(
+        (torch.arange(48 * 32) % 64).reshape(1, -1).to(torch.int32),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=stage,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(stage),
+    )
+    rec: dict[str, Any] = {"case": "glue-gather", "rows_out": 48 * 32, "op": "ttnn.embedding"}
+    try:
+        rec.update(timed(stage, lambda: ttnn.embedding(ids, table, layout=ttnn.ROW_MAJOR_LAYOUT)))
+    except Exception as e:
+        rec["error"] = f"{type(e).__name__}: {e}"[:2000]
+    logger.info("V41_TE_FFN " + json.dumps(rec))
+    recs.append(rec)
+    p = ttnn.from_torch(
+        torch.randn(1, 1, 64, 48 * 32).to(torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=stage,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(stage),
+    )
+    y = ttnn.from_torch(
+        torch.randn(1, 1, 48 * 32, EMB).to(torch.bfloat16),
+        dtype=ttnn.bfloat8_b,
+        layout=ttnn.TILE_LAYOUT,
+        device=stage,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(stage),
+    )
+    rec = {"case": "glue-combine", "op": "ttnn.matmul [64,1536]@[1536,5120] bf16 x bfp8"}
+    try:
+        rec.update(
+            timed(
+                stage, lambda: ttnn.matmul(p, y, compute_kernel_config=COMPUTE_KERNEL_CONFIG_LOFI, dtype=ttnn.bfloat16)
+            )
+        )
+    except Exception as e:
+        rec["error"] = f"{type(e).__name__}: {e}"[:2000]
+    logger.info("V41_TE_FFN " + json.dumps(rec))
+    recs.append(rec)
+    free(table, ids, p, y)
+    return recs
+
+
+def case_check(stage, dt: str) -> list[dict]:
+    """One expert at ``hidden`` 2304 and at 288, real random weights, three tokens, against torch: the op computes a
+    slice (gate / up columns, down rows) as it computes a whole expert."""
+    recs = []
+    from models.demos.deepseek_v3_d_p.reference.tt.moe.expert import TorchExpert  # noqa: PLC0415
+
+    for hidden in (HID, SLICE):
+        g = torch.Generator().manual_seed(hidden)
+        w = {
+            "gate_proj": torch.randn(hidden, EMB, generator=g) * 0.02,
+            "up_proj": torch.randn(hidden, EMB, generator=g) * 0.02,
+            "down_proj": torch.randn(EMB, hidden, generator=g) * 0.02,
+        }
+        rec: dict[str, Any] = {"case": "check", "dtype": dt, "hidden": hidden}
+        try:
+            mapper = ttnn.ReplicateTensorToMesh(stage)
+
+            def dev(t: torch.Tensor, n: int) -> Any:  # host first, then placed, as _convert_and_cache_expert_weights
+                host = ttnn.from_torch(t.T.contiguous(), dtype=DTYPES[dt], layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper)
+                mc = routed_expert_weight_memory_config(stage, n, dram_nd_sharded=True)
+                return ttnn.to_device(host, stage, memory_config=mc)
+
+            weights = ([dev(w["gate_proj"], hidden)], [dev(w["up_proj"], hidden)], [dev(w["down_proj"], EMB)])
+            module = routed_expert(stage, weights, 1, hidden, dt, SLICE_MAX_TOKENS)
+            xt = torch.zeros(32, EMB)
+            xt[:3] = torch.randn(3, EMB, generator=g)
+            x = ttnn.from_torch(
+                xt.to(torch.bfloat16),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=stage,
+                mesh_mapper=mapper,
+            )
+            c, o = u32(stage, [3]), u32(stage, [0])
+            y = module(x, c, o)
+            got = ttnn.to_torch(ttnn.get_device_tensors(y)[0]).float().reshape(-1, EMB)[:3]
+            with torch.no_grad():
+                ref = TorchExpert(EMB, hidden, w, activation=C.ROUTED_EXPERT_ACTIVATION)(xt[:3]).float()
+            a, b = got.flatten().double() - got.mean(), ref.flatten().double() - ref.mean()
+            rec["pcc"] = round(float((a @ b) / (a.norm() * b.norm())), 5)
+            free(x, c, o, y, weights)
+        except Exception as e:
+            rec["error"] = f"{type(e).__name__}: {e}"[:2000]
+        logger.info("V41_TE_FFN " + json.dumps(rec))
+        recs.append(rec)
+    return recs
+
+
+@pytest.mark.timeout(5400)
+@pytest.mark.parametrize("mesh_device, device_params", galaxy_meshes(trace_region_size=TRACE_REGION), indirect=True)
+def test_v41_tp_experts_ffn(mesh_device: Any, device_params: Any) -> None:
+    assert tuple(mesh_device.shape) == PARENT_SHAPE, tuple(mesh_device.shape)
+    result: dict[str, Any] = {
+        "label": "TP_EXPERTS_FFN",
+        "stage": STAGE,
+        "emb": EMB,
+        "hidden": HID,
+        "slice": SLICE,
+        "activation": str(ACT),
+        "iters": ITERS,
+        "replays": REPLAYS,
+        "grid": [ttnn.UNIFIED_ROUTED_EXPERT_CORE_GRID.x, ttnn.UNIFIED_ROUTED_EXPERT_CORE_GRID.y],
+        "records": [],
+    }
+    stages = carve_stages(mesh_device)
+    stage = stages[STAGE]
+    result["devices"] = list(stage.get_device_ids())
+    result["dram_bytes_at_start"] = dram_bytes(stage)
+
+    def keep(recs: list[dict]) -> None:
+        result["records"].extend(recs)
+        if OUT:
+            save_json(OUT, result)
+
+    try:
+        for dt in DTYPE_LIST:
+            if "check" in CASES:
+                keep(case_check(stage, dt))
+            if "whole" in CASES:
+                keep(case_grouped(stage, "whole", dt, 48, HID, WHOLE_MAX_TOKENS, WHOLE_ROWS, WHOLE_N, [1, 8], 32))
+            if "slice" in CASES:
+                for local in SLICE_LOCAL:
+                    keep(case_grouped(stage, "slice", dt, local, SLICE, SLICE_MAX_TOKENS, 48 * 32, SLICE_N, [1, 8], 32))
+            if "plain" in CASES:
+                keep(case_plain(stage, dt, SLICE, PLAIN_SLICE_N))
+                keep(case_plain(stage, dt, HID, PLAIN_WHOLE_N))
+        if "matvec" in CASES:
+            keep(case_matvec(stage, WHOLE_N))
+        if "glue" in CASES:
+            keep(case_glue(stage))
+        logger.info("V41_TE_FFN_RESULT " + json.dumps(result))
+    finally:
+        if OUT:
+            save_json(OUT, result)
+        release_stages(mesh_device, stages)
