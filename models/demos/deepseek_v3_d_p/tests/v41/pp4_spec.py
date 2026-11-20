@@ -25,12 +25,14 @@ call (a block is five tile rows).
 
 from __future__ import annotations
 
+import os
 import time
 
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41_flash_config import DeepSeekV41FlashConfig as C
 from models.demos.deepseek_v3_d_p.tests.v41.pp4_decode import StageDecoder, _empty
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand
+from models.demos.deepseek_v3_d_p.tt.v41.batch_decode import DeviceSampler
 from models.demos.deepseek_v3_d_p.tt.v41.decode import ROWS
 from models.demos.deepseek_v3_d_p.tt.v41.dspark_weights import DSPARK_BLOCK_SIZE
 from models.demos.deepseek_v3_d_p.tt.v41.indexer import CandidateBlocks
@@ -38,6 +40,11 @@ from models.demos.deepseek_v3_d_p.tt.v41.pool import RING, scatter_rows, to_bfp8
 from models.demos.deepseek_v3_d_p.tt.v41.spec_verify import TtV41VerifyDecoder
 
 BLOCKS_A_CALL = ROWS // DSPARK_BLOCK_SIZE  # 6: a draft call's blocks a rank
+# V41_PP4_SPEC_TAIL=1: a step of one live slot puts its block's draft rows in the tile rows
+# past the slots' (``users .. users + K - 1``), as the c1 MoE geometry does, so that one user of a stage with the
+# served 16 slots a rank verifies K <= 3 drafts in the 32-row MoE tile (``real_rows`` 32); off, a block takes its
+# slot's own rows ``u s .. u s + K`` (the multi-slot geometry)
+TAIL = os.environ.get("V41_PP4_SPEC_TAIL", "0") == "1"
 PAD = 0  # the pad draft (a pad row is never committed: the accept is capped at the real drafts)
 
 
@@ -54,6 +61,60 @@ class StageVerifyDecoder(StageDecoder, TtV41VerifyDecoder):
     @staticmethod
     def _export_key(src: int) -> str:
         return f"comp{src}"  # the verify step indexes a source's compressed write by the source
+
+    def block_rows(self, u: int, k: int, one_slot: bool) -> tuple:
+        """``TtV41VerifyDecoder.block_rows``, but with ``V41_PP4_SPEC_TAIL=1`` a one-slot block's draft rows are the
+        tile's rows past the slots' (the c1 geometry without the c1 MoE: the 32-row MoE dispatches its real rows,
+        which must then be the whole tile)."""
+        if TAIL and k and one_slot:
+            rows = (u,) + tuple(range(self.users, self.users + k))
+            assert rows[-1] < self.moe_real_rows() and k < self.C1_ROWS, (rows, k, self.moe_real_rows())
+            return rows
+        return super().block_rows(u, k, one_slot)
+
+    # --- a replayed verify step, split (V41_PP4_PASS=queued) --------------------------------
+    def prepare(self, tokens: dict) -> None:
+        """``decode()``'s host half for a replayed verify step (``tokens``: slot -> its block): the host inputs,
+        staged into the fixed buffers on this stage's command queue. No synchronization."""
+        assert self.prepared is None, "prepare: the last prepared step has not been finished"
+        variant = self.variant(tokens)
+        assert self.trace and variant in self.captures, f"prepare: only a captured step is split ({variant})"
+        for slot, block in tokens.items():
+            assert self.slots[slot].position + len(block) <= self.pool.max_seq_len, f"slot {slot}: full"
+        self.items = {}
+        t0 = time.perf_counter()
+        inputs = self._host_inputs(tokens, None)
+        t1 = time.perf_counter()
+        self._stage(inputs)
+        t2 = time.perf_counter()
+        self.prepared = (dict(tokens), variant)
+        self.last_variant = variant
+        self.last = {"mode": "replay", "variant": variant, "inputs_s": round(t1 - t0, 4), "stage_s": round(t2 - t1, 4)}
+
+    def launch(self) -> None:
+        """The captured verify step on the staged buffers, not awaited."""
+        assert self.prepared is not None, "launch: nothing prepared"
+        _, variant = self.prepared
+        t0 = time.perf_counter()
+        self.taps = self.capture_taps.get(variant)
+        self.captures[variant].controller.replay(blocking=False)
+        self.last["issue_s"] = round(time.perf_counter() - t0, 4)
+
+    def finish(self) -> dict:
+        """``decode()``'s closing half: on the last stage the rows' argmaxes read (this waits for the stage), elsewhere
+        nothing read -> slot -> its rows' tokens (``{}`` before the last stage). The slots do not advance (``commit``
+        does); the pool's step does."""
+        assert self.prepared is not None, "finish: nothing launched"
+        (tokens, variant), self.prepared = self.prepared, None
+        t0 = time.perf_counter()
+        out = {}
+        if self.is_last:
+            read = DeviceSampler.rows_to_host(self.captures[variant].logits).tolist()
+            out = {slot: [read[slot // self.users][r] for r in rows] for slot, rows in self.rows.items()}
+        self.drafts = {}
+        self.last["read_s"] = round(time.perf_counter() - t0, 4)
+        self.pool.step += 1
+        return out
 
     def _forward(self, on_block, c1: bool = False):
         assert not (self.c1 and len(self.rows) == 1), "the c1 MoE is not split per stage"
@@ -142,6 +203,21 @@ def uniform_blocks(K: int, slots, drafts: dict, tokens: dict) -> tuple[dict, dic
         real[slot] = len(d)
         blocks[slot] = [int(tokens[slot])] + d + [PAD] * (K - len(d))
     return blocks, real
+
+
+def pad_entries(entries_by_rank: list[list[dict]], users: int) -> list[list[dict]]:
+    """Every rank's entries padded to the most any rank has (``draft_calls`` gives every rank the same block count)
+    with dummy entries of the rank's idle ring users (no tap write; their drafts unread): a round with fewer live
+    residents than ranks (the c1 round: one user on rank 0, rank 1 idle)."""
+    n = max(len(e) for e in entries_by_rank)
+    out = []
+    for entries in entries_by_rank:
+        idle = [u for u in range(users) if u not in {e["user"] for e in entries}]
+        assert len(idle) >= n - len(entries), (len(entries), n, users)
+        out.append(
+            entries + [{"user": u, "token": PAD, "position": RING - 1, "taps": []} for u in idle[: n - len(entries)]]
+        )
+    return out
 
 
 def draft_calls(drafter, dec3, entries_by_rank: list[list[dict]], record: dict) -> dict:

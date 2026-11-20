@@ -226,6 +226,7 @@ class StageDecoder(TtV41BatchDecoder):
         self.captures["full"].controller.replay(blocking=False)
         self.last["issue_s"] = round(time.perf_counter() - t0, 4)
         if READ_AT == "launch" and self.is_last:
+            assert not self.sample_on_device, "V41_PP4_READ_AT=launch reads logits or their argmax, not sampler ids"
             t0 = time.perf_counter()
             self._issue_read(self.captures["full"].logits)
             self.last["read_issue_s"] = round(time.perf_counter() - t0, 4)
@@ -261,6 +262,9 @@ class StageDecoder(TtV41BatchDecoder):
         t0 = time.perf_counter()
         if self._pending is not None:
             out = self._pending_to_host(tokens)
+        elif self.sample_on_device:
+            # the device sampler's ids
+            out = self._tokens_to_host(self.captures["full"].logits, tokens) if self.is_last else {}
         else:
             out = self._logits_to_host(self.captures["full"].logits, tokens)
         self.last["read_s"] = round(time.perf_counter() - t0, 4)

@@ -21,6 +21,23 @@ document; ``distinct`` then strides through it).
   drafts), the commit on every stage, then the draft calls on stage 3 (the committed rows' taps written to the rings,
   at most six blocks a rank a call). ``V41_PP4_ROUNDS`` rounds.
 
+Branch spec-round-main adds four switches, each defaulting to the test as it was:
+
+* ``V41_PP4_RESIDENTS``: the live residents (default ``2 x USERS``, every slot), users ``0 .. R - 1`` in the slots
+  ``where`` gives them (rank ``n // USERS``): ``1`` is the c1 case, one user on rank 0 with rank 1 idle (its draft call
+  entries padded, ``pp4_spec.pad_entries``);
+* ``V41_PP4_SESSIONS``: sessions run one after another through the same slots (default 1), session ``i``'s user ``n``
+  being global user ``i x R + n`` with its own prompt (the text from ``(i x R + n) x V41_PP4_STRIDE``), its slots left
+  and joined again, as served requests follow one another; medians over steps or rounds 4 to ``V41_PP4_STEADY_END -
+  1`` (default 32) of every session;
+* ``V41_PP4_PASS``: ``sync`` (default: each stage synchronized and timed, each carry drained, as before) or
+  ``queued``: once every stage has captured the step's variant, the stages' inputs staged and their captured steps
+  launched in turn with each carry enqueued behind them with no host drain (as ``V41_PP4_TICK=queued``
+  for the serial pass), the host waiting only for the last stage's read; the pass is then timed whole;
+* ``V41_PP4_SPEC_TAIL=1`` (the round, one resident): the MoE tile's 32 rows real and the block's drafts in the rows
+  past the slots' (``pp4_spec.TAIL``), so one user of the served 16 slots a rank verifies up to three drafts in one
+  pass.
+
 Both arms record every committed token of every user (``committed``), so ``compare_streams.py`` judges the round's
 stream against the plain one user by user; per step or round each stage's step, each handoff and the wall; the round
 adds the accept, the draft calls and the accepted counts. Medians over rounds (steps) 4 to 31. The DSpark drafter's
@@ -51,7 +68,14 @@ from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import (
 )
 from models.demos.deepseek_v3_d_p.tests.v41.pp4_decode import StageDecoder
 from models.demos.deepseek_v3_d_p.tests.v41.pp4_pipeline import PP4Pipeline
-from models.demos.deepseek_v3_d_p.tests.v41.pp4_spec import StageVerifyDecoder, draft_calls, ring_dummy, uniform_blocks
+from models.demos.deepseek_v3_d_p.tests.v41.pp4_spec import (
+    TAIL,
+    StageVerifyDecoder,
+    draft_calls,
+    pad_entries,
+    ring_dummy,
+    uniform_blocks,
+)
 from models.demos.deepseek_v3_d_p.tests.v41.test_v41_pp4_dspark import dspark_cache_root
 from models.demos.deepseek_v3_d_p.tests.v41.test_v41_trace import TRACE_REGION
 from models.demos.deepseek_v3_d_p.tests.v41.weight_cache import EXPERT_DTYPES, routed_expert_dtype, weight_cache_dir
@@ -81,6 +105,12 @@ TEXT_REPEAT = os.environ.get("V41_PP4_TEXT_REPEAT", "0") == "1"
 TEXT_BASE = 150000
 TRACE = os.environ.get("V41_PP4_DEC_TRACE", "1") == "1"
 OUT = os.environ.get("V41_PP4_OUT")
+RESIDENTS = int(os.environ.get("V41_PP4_RESIDENTS", 0))  # 0: every slot (2 x USERS)
+SESSIONS = int(os.environ.get("V41_PP4_SESSIONS", 1))
+STEADY_END = int(os.environ.get("V41_PP4_STEADY_END", 32))
+PASS = os.environ.get("V41_PP4_PASS", "sync")
+assert PASS in ("sync", "queued"), f"V41_PP4_PASS must be sync or queued, not {PASS!r}"
+assert SESSIONS >= 1 and STEADY_END > 4, (SESSIONS, STEADY_END)
 TRACE_REGION_MB = int(os.environ.get("V41_PP4_TRACE_REGION_MB", TRACE_REGION // (1024 * 1024)))
 # V41_PP4_DRAFTER_DTYPE: the drafter's own routed experts' dtype (bfp8 or bfp4), apart from the target's
 # (TT_V41_EXPERT_DTYPE): the target can run at bfp4 beside a drafter converted and cached at bfp8
@@ -129,9 +159,11 @@ def test_v41_pp4_spec(mesh_device, device_params):
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(orc.HF_SNAPSHOT)
-    residents = 2 * USERS
+    residents = RESIDENTS or 2 * USERS
+    assert 1 <= residents <= 2 * USERS, (residents, USERS)
+    assert PROMPTS == "distinct" or SESSIONS == 1, "sessions take distinct prompts"
     tokens_max = (SPEC + 1) * ROUNDS if SPEC else STEPS
-    extra = residents * STRIDE if PROMPTS == "distinct" else 0
+    extra = residents * SESSIONS * STRIDE if PROMPTS == "distinct" else 0
     text = _text(PROMPT + extra + tokens_max + 2)
     top = ckpt.read(["embed.weight", "norm.weight", "head.weight"])
     max_seq = -(-(PROMPT + tokens_max + 64) // CHUNK) * CHUNK
@@ -139,15 +171,22 @@ def test_v41_pp4_spec(mesh_device, device_params):
     meshes = carve_stages(mesh_device)
     root = weight_cache_dir(orc.real_spec(tuple(range(40)), max_seq, checkpoint=ckpt.root), meshes[0].shape)
     per_group = USERS // PASSES
+    # the MoE tile's real rows a rank: every slot's block in its own rows, or (V41_PP4_SPEC_TAIL=1, one live slot)
+    # the whole tile, the draft rows past the slots'
+    real_rows = ROWS if TAIL else per_group * (1 + SPEC)
     result = {
         "label": f"PP4_SPEC_K{SPEC}_passes{PASSES}" + ("_nodraft" if NODRAFT else "")
         if SPEC
         else ("PP4_PLAIN_teacher" if TEACHER else "PP4_PLAIN_greedy"),
         "spec_k": SPEC,
         "passes": PASSES,
-        "rows_a_rank": per_group * (1 + SPEC),
+        "rows_a_rank": real_rows,
+        "tail": TAIL,
         "users_per_rank": USERS,
         "residents": residents,
+        "sessions": SESSIONS,
+        "pass": PASS,
+        "steady_end": STEADY_END,
         "prompt": PROMPT,
         "prompts": PROMPTS,
         "stride": STRIDE,
@@ -162,7 +201,8 @@ def test_v41_pp4_spec(mesh_device, device_params):
         "drafter_dtype": EXPERT_DTYPES[DRAFTER_DTYPE].name if SPEC else None,
         "flags": {k: v for k, v in sorted(os.environ.items()) if k.startswith(("V41_", "TT_V41_"))},
     }
-    assert per_group * (1 + SPEC) <= ROWS, f"{per_group} slots x {1 + SPEC} rows a rank exceed the tile's {ROWS}"
+    assert real_rows <= ROWS, f"{per_group} slots x {1 + SPEC} rows a rank exceed the tile's {ROWS}"
+    assert not TAIL or (SPEC and residents == 1 and PASSES == 1 and USERS + SPEC <= ROWS), "the tail rows: one slot"
 
     def build(mesh, layers, embedding, head):
         st = PP4Stage(
@@ -179,7 +219,7 @@ def test_v41_pp4_spec(mesh_device, device_params):
         shared = [{} for _ in range(STAGES)]
         cls = StageVerifyDecoder if SPEC else StageDecoder
         for _ in range(PASSES):
-            kw = {"real_rows": per_group * (1 + SPEC)} if SPEC else {"sample_on_device": True}
+            kw = {"real_rows": real_rows} if SPEC else {"sample_on_device": True}
             groups.append(
                 [
                     cls(
@@ -200,9 +240,12 @@ def test_v41_pp4_spec(mesh_device, device_params):
         if SPEC:
             for g in groups:
                 for dec in g:  # the merged selection's pin pages of the uniform layout, before any capture
-                    dec.prepare_merge(
-                        [tuple(r for u in range(per_group) for r in dec.block_rows(u, SPEC, one_slot=False))]
-                    )
+                    if TAIL:  # the one live slot's block (user 0 of rank 0)
+                        dec.prepare_merge([dec.block_rows(0, SPEC, one_slot=True)])
+                    else:
+                        dec.prepare_merge(
+                            [tuple(r for u in range(per_group) for r in dec.block_rows(u, SPEC, one_slot=False))]
+                        )
             st3, dec3 = pipe.stages[-1], groups[0][-1]
             t0 = time.time()
             embedding3 = TtV41Embedding(meshes[-1], C, top["embed.weight"])  # the draft blocks' tied embedding
@@ -232,33 +275,13 @@ def test_v41_pp4_spec(mesh_device, device_params):
             g, ug = divmod(u, per_group)
             return g, r * per_group + ug, u
 
-        # --- prompts, prefills, joins ---
-        t0 = time.time()
-        nxt, prompts, states = {}, {}, None
-        offsets = range(residents) if PROMPTS == "distinct" else [0]
-        for i in offsets:
-            start = i * STRIDE if PROMPTS == "distinct" else 0
-            prompt = text[start : start + PROMPT]
-            plogits, _ = pipe.prefill(prompt, 1, states=states, schedule="serial")
-            states = pipe.last_states
-            first = int(plogits[-1].argmax())
-            users = [i] if PROMPTS == "distinct" else list(range(residents))
-            for n in users:
-                g, slot, ring_user = where(n)
-                for dec, state in zip(groups[g], states, strict=True):
-                    dec.join(slot, prompt, state)
-                if drafter is not None:
-                    drafter.load_rings_from_device(
-                        states[-1].dspark_rings, start=PROMPT, user=ring_user, rank=n // USERS
-                    )
-                nxt[n], prompts[n] = first, start
-            for m in meshes:
-                ttnn.synchronize_device(m)
-        result["prefill_join_s"] = round(time.time() - t0, 1)
-        result["dram_after_join_bytes"] = [dram_bytes(m) for m in meshes]
-        committed = {n: [nxt[n]] for n in range(residents)}  # the prefill's next token, then every committed one
-
+        # --- the sessions: prompts, prefills, joins, then the steps or rounds ---
+        # V41_PP4_SESSIONS: the residents' slots are reused session after session, each
+        # session's users with prompts of their own (global user ``i x residents + n``), as served requests follow
+        # one another through one slot; a session's slots are left, then joined again
         def serial_pass(g: list, step_tokens: dict) -> tuple[dict, dict]:
+            if PASS == "queued" and all(dec.trace and dec.variant(step_tokens) in dec.captures for dec in g):
+                return queued_pass(g, step_tokens)
             stage_s, hand_s, last, recv = [], [], [], None
             w0 = time.perf_counter()
             for s, dec in enumerate(g):
@@ -278,6 +301,7 @@ def test_v41_pp4_spec(mesh_device, device_params):
                     ttnn.synchronize_device(meshes[s + 1])
                     hand_s.append(time.perf_counter() - t0)
             rec = {
+                "pass": "sync",
                 "stage_s": [round(x, 4) for x in stage_s],
                 "handoff_s": [round(x, 4) for x in hand_s],
                 "pass_s": round(time.perf_counter() - w0, 4),
@@ -285,81 +309,180 @@ def test_v41_pp4_spec(mesh_device, device_params):
             }
             return out, rec
 
-        records = []
-        if not SPEC:
-            for t in range(STEPS):
-                g = groups[0]
-                w0 = time.perf_counter()
-                step_tokens = {}
+        def queued_pass(g: list, step_tokens: dict) -> tuple[dict, dict]:
+            """V41_PP4_PASS=queued (V41_PP4_TICK=queued for the serial
+            pass): every stage's host inputs staged first (the pass's tokens are known at its start), then each
+            stage's captured step launched in turn with its boundary's carry enqueued behind it with no host drain
+            (``carry_decode(drain=False)``); no stage is synchronized and the host waits only for the last stage's
+            read. The same ops on the same data in the same order on every stage's queue (the inputs, then the
+            carry in, then the step), the staging ahead of the carries so that no host write waits behind one."""
+            prep, issue, carry_s, last, recv = [], [], [], [], None
+            w0 = time.perf_counter()
+            for dec in g:
+                t0 = time.perf_counter()
+                dec.prepare(step_tokens)
+                prep.append(time.perf_counter() - t0)
+            for s, dec in enumerate(g):
+                t0 = time.perf_counter()
+                if s:
+                    for name, buf in dec.inb.items():
+                        ttnn.copy(recv[name], buf)
+                    dec.candidates_in = g[s - 1].candidates_out
+                dec.launch()
+                issue.append(time.perf_counter() - t0)
+                if s < STAGES - 1:
+                    t0 = time.perf_counter()
+                    recv = pipe.carry_decode(s, dec.outb, drain=False)
+                    carry_s.append(time.perf_counter() - t0)
+            r0 = time.perf_counter()
+            out = g[-1].finish()  # the read: the host's one wait
+            read_s = time.perf_counter() - r0
+            for dec in g[:-1]:
+                dec.finish()  # bookkeeping only (no read)
+            for dec in g:
+                last.append({k: dec.last[k] for k in _LAST if k in dec.last})
+            rec = {
+                "pass": "queued",
+                "stage_s": None,
+                "handoff_s": None,
+                "prepare_s": [round(x, 4) for x in prep],
+                "issue_s": [round(x, 4) for x in issue],
+                "carry_issue_s": [round(x, 4) for x in carry_s],
+                "read_wait_s": round(read_s, 4),
+                "pass_s": round(time.perf_counter() - w0, 4),
+                "stage_last": last,
+            }
+            return out, rec
+
+        t_join, records = 0.0, []
+        # the prefill states are made by the first prefill (before any capture) and reused by every later one, as the
+        # generator's prefill sets are: a state made after a capture could be placed in its freed intermediates
+        committed, prompts, states = {}, {}, None
+        for session in range(SESSIONS):
+            t0 = time.time()
+            nxt = {}
+            gusers = [session * residents + n for n in range(residents)]  # this session's global users
+            offsets = gusers if PROMPTS == "distinct" else [None]
+            if session:
                 for n in range(residents):
-                    _, slot, _ = where(n)
-                    step_tokens[slot] = int(text[prompts[n] + PROMPT + t]) if TEACHER else committed[n][-1]
-                out, rec = serial_pass(g, step_tokens)
-                for n in range(residents):
-                    committed[n].append(int(out[where(n)[1]]))
-                rec = {"t": t, **rec, "wall_s": round(time.perf_counter() - w0, 4)}
-                records.append(rec)
-                logger.info(f"pp4 plain step {t}: {rec}")
-        else:
-            drafts: dict[int, list[int]] = {}
-            for k in range(ROUNDS):
-                # the drafter is captured only after every verify decoder (two eager steps, then the capture): a
-                # capture made after the drafter's would allocate its outputs (the step's taps and ids) in the
-                # drafter's freed intermediates, which every draft replay rewrites (the validate skill's trace
-                # rules; the generator warms the decoder up first for the same reason)
-                drafter.trace = TRACE and k > groups[0][0].warmup
-                r0 = time.perf_counter()
-                rec = {"k": k, "groups": [], "drafts": [list(drafts.get(n, [])) for n in range(residents)]}
-                accepted_round = {}
-                for gi, g in enumerate(groups):
-                    members = [n for n in range(residents) if where(n)[0] == gi]
-                    slot_of = {n: where(n)[1] for n in members}
-                    blocks, real = uniform_blocks(
-                        SPEC,
-                        [slot_of[n] for n in members],
-                        {slot_of[n]: [] if NODRAFT else drafts.get(n, []) for n in members},
-                        {slot_of[n]: committed[n][-1] for n in members},
-                    )
-                    out, grec = serial_pass(g, blocks)
-                    a0 = time.perf_counter()
-                    entries = [[] for _ in range(sp)]
-                    d3 = g[-1]
-                    for n in members:
-                        slot = slot_of[n]
-                        m = real[slot]
-                        a, emitted = d3.accept(blocks[slot][: 1 + m], out[slot][: 1 + m])
-                        p = d3.position(slot)
-                        for dec in g:
-                            dec.commit(slot, a)
-                        committed[n] += [int(x) for x in emitted]
-                        accepted_round[n] = (a, m)
-                        r, ring_user = n // USERS, where(n)[2]
-                        taps = [(d3.rows[slot][j], p + j) for j in range(a + 1)]
-                        entries[r].append(
-                            {"user": ring_user, "token": int(emitted[-1]), "position": p + a, "taps": taps}
+                    g, slot, _ = where(n)
+                    for dec in groups[g]:
+                        dec.leave(slot)
+            for gu in offsets:
+                start = gu * STRIDE if PROMPTS == "distinct" else 0
+                prompt = text[start : start + PROMPT]
+                plogits, _ = pipe.prefill(prompt, 1, states=states, schedule="serial")
+                states = pipe.last_states
+                first = int(plogits[-1].argmax())
+                users = [gu - session * residents] if PROMPTS == "distinct" else list(range(residents))
+                for n in users:
+                    g, slot, ring_user = where(n)
+                    for dec, state in zip(groups[g], states, strict=True):
+                        dec.join(slot, prompt, state)
+                    if drafter is not None:
+                        drafter.load_rings_from_device(
+                            states[-1].dspark_rings, start=PROMPT, user=ring_user, rank=n // USERS
                         )
-                    grec["accept_s"] = round(time.perf_counter() - a0, 4)
-                    d0 = time.perf_counter()
-                    got = draft_calls(drafter, d3, entries, grec)
-                    for n in members:
-                        drafts[n] = got[(n // USERS, where(n)[2])][:SPEC]
-                    grec["draft_s"] = round(time.perf_counter() - d0, 4)
-                    rec["groups"].append(grec)
-                rec["round_s"] = round(time.perf_counter() - r0, 4)
-                rec["accepted"] = [accepted_round[n][0] for n in range(residents)]
-                rec["real_drafts"] = [accepted_round[n][1] for n in range(residents)]
-                records.append(rec)
-                logger.info(f"pp4 spec round {k}: {rec}")
-        for m in meshes:
-            ttnn.synchronize_device(m)
+                    nxt[n] = first
+                    prompts[session * residents + n] = start
+                for m in meshes:
+                    ttnn.synchronize_device(m)
+            t_join += time.time() - t0
+            if session == 0:
+                result["dram_after_join_bytes"] = [dram_bytes(m) for m in meshes]
+            # the prefill's next token, then every committed one, by global user
+            for n in range(residents):
+                committed[session * residents + n] = [nxt[n]]
+
+            def cm(n: int) -> list:
+                return committed[session * residents + n]
+
+            if not SPEC:
+                for t in range(STEPS):
+                    g = groups[0]
+                    w0 = time.perf_counter()
+                    step_tokens = {}
+                    for n in range(residents):
+                        _, slot, _ = where(n)
+                        gu = session * residents + n
+                        step_tokens[slot] = int(text[prompts[gu] + PROMPT + t]) if TEACHER else cm(n)[-1]
+                    out, rec = serial_pass(g, step_tokens)
+                    for n in range(residents):
+                        cm(n).append(int(out[where(n)[1]]))
+                    rec = {"session": session, "t": t, **rec, "wall_s": round(time.perf_counter() - w0, 4)}
+                    records.append(rec)
+                    logger.info(f"pp4 plain step {t}: {rec}")
+            else:
+                drafts: dict[int, list[int]] = {}
+                for k in range(ROUNDS):
+                    # the drafter is captured only after every verify decoder (two eager steps, then the capture):
+                    # a capture made after the drafter's would allocate its outputs (the step's taps and ids) in the
+                    # drafter's freed intermediates, which every draft replay rewrites (the validate skill's trace
+                    # rules; the generator warms the decoder up first for the same reason)
+                    drafter.trace = TRACE and (session > 0 or k > groups[0][0].warmup)
+                    r0 = time.perf_counter()
+                    rec = {
+                        "session": session,
+                        "k": k,
+                        "groups": [],
+                        "drafts": [list(drafts.get(n, [])) for n in range(residents)],
+                    }
+                    accepted_round = {}
+                    for gi, g in enumerate(groups):
+                        members = [n for n in range(residents) if where(n)[0] == gi]
+                        if not members:
+                            continue
+                        slot_of = {n: where(n)[1] for n in members}
+                        blocks, real = uniform_blocks(
+                            SPEC,
+                            [slot_of[n] for n in members],
+                            {slot_of[n]: [] if NODRAFT else drafts.get(n, []) for n in members},
+                            {slot_of[n]: cm(n)[-1] for n in members},
+                        )
+                        out, grec = serial_pass(g, blocks)
+                        a0 = time.perf_counter()
+                        entries = [[] for _ in range(sp)]
+                        d3 = g[-1]
+                        for n in members:
+                            slot = slot_of[n]
+                            m = real[slot]
+                            a, emitted = d3.accept(blocks[slot][: 1 + m], out[slot][: 1 + m])
+                            p = d3.position(slot)
+                            for dec in g:
+                                dec.commit(slot, a)
+                            cm(n).extend(int(x) for x in emitted)
+                            accepted_round[n] = (a, m)
+                            r, ring_user = n // USERS, where(n)[2]
+                            taps = [(d3.rows[slot][j], p + j) for j in range(a + 1)]
+                            entries[r].append(
+                                {"user": ring_user, "token": int(emitted[-1]), "position": p + a, "taps": taps}
+                            )
+                        grec["accept_s"] = round(time.perf_counter() - a0, 4)
+                        d0 = time.perf_counter()
+                        got = draft_calls(drafter, d3, pad_entries(entries, USERS), grec)
+                        for n in members:
+                            drafts[n] = got[(n // USERS, where(n)[2])][:SPEC]
+                        grec["draft_s"] = round(time.perf_counter() - d0, 4)
+                        rec["groups"].append(grec)
+                    rec["round_s"] = round(time.perf_counter() - r0, 4)
+                    rec["accepted"] = [accepted_round[n][0] for n in range(residents)]
+                    rec["real_drafts"] = [accepted_round[n][1] for n in range(residents)]
+                    records.append(rec)
+                    logger.info(f"pp4 spec round {k} (session {session}): {rec}")
+            for m in meshes:
+                ttnn.synchronize_device(m)
+        result["prefill_join_s"] = round(t_join, 1)
 
         # --- the readout ---
-        steady = records[4:32] if len(records) > 8 else records
+        # steps or rounds 4 to STEADY_END - 1 of every session (one session: records[4:32], as before)
+        per_session = len(records) // SESSIONS
+        steady = [r for r in records if 4 <= r.get("k", r.get("t")) < STEADY_END] if per_session > 8 else records
+        result["steady_records"] = len(steady)
         result["records"] = records
-        result["committed"] = {str(n): committed[n] for n in range(residents)}
+        result["committed"] = {str(n): committed[n] for n in sorted(committed)}
         hits = [
             committed[n][i + 1] == int(text[prompts[n] + PROMPT + i + 1])
-            for n in range(residents)
+            for n in sorted(committed)
             for i in range(len(committed[n]) - 1)
         ]
         result["text_agreement"] = round(sum(hits) / len(hits), 4)  # teacher-forced: book_top1
@@ -367,8 +490,10 @@ def test_v41_pp4_spec(mesh_device, device_params):
             result["book_top1"] = result["text_agreement"]
         if not SPEC:
             walls = [r["wall_s"] for r in steady]
-            result["median_stage_s"] = [_med([r["stage_s"][s] for r in steady]) for s in range(STAGES)]
-            result["median_handoff_s"] = [_med([r["handoff_s"][b] for r in steady]) for b in range(STAGES - 1)]
+            sync = [r for r in steady if r["pass"] == "sync"]
+            result["median_stage_s"] = [_med([r["stage_s"][s] for r in sync]) for s in range(STAGES)]
+            result["median_handoff_s"] = [_med([r["handoff_s"][b] for r in sync]) for b in range(STAGES - 1)]
+            result["passes_queued"] = sum(1 for r in steady if r["pass"] == "queued")
             result["median_wall_s"] = _med(walls)
             result["wall_p10_p90_s"] = _spread(walls)
             result["tokens_s_user"] = round(1 / _med(walls), 3)
@@ -394,8 +519,10 @@ def test_v41_pp4_spec(mesh_device, device_params):
             result["aggregate_tokens_s"] = round(residents * tok_steady / sum(rounds), 2)
             result["ms_per_token_user"] = round(1e3 * sum(rounds) / tok_steady, 2)
             gs = [g for r in steady for g in r["groups"]]
-            result["median_stage_s"] = [_med([g["stage_s"][s] for g in gs]) for s in range(STAGES)]
-            result["median_handoff_s"] = [_med([g["handoff_s"][b] for g in gs]) for b in range(STAGES - 1)]
+            sync = [g for g in gs if g["pass"] == "sync"]
+            result["median_stage_s"] = [_med([g["stage_s"][s] for g in sync]) for s in range(STAGES)]
+            result["median_handoff_s"] = [_med([g["handoff_s"][b] for g in sync]) for b in range(STAGES - 1)]
+            result["passes_queued"] = sum(1 for g in gs if g["pass"] == "queued")
             result["median_pass_s"] = _med([g["pass_s"] for g in gs])
             result["median_accept_s"] = _med([g["accept_s"] for g in gs])
             result["median_draft_s"] = _med([g["draft_s"] for g in gs])
