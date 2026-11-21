@@ -66,6 +66,11 @@ CACHE_ROOT = Path(os.environ.get("V41_EP_REPLICA_CACHE", "/data2/v41-ttnn-cache-
 ORDER_SEED = 20261121 + 1000  # replica_plan.py: the permutation of a layer
 NONE = 0xFFFFFFFF
 REPLICAS_PER_CHIP = 12
+# ``V41_EP_ROUTE_OFFSETS=1`` fuses the routing setup. With replication,
+# :func:`replica_route` (kernels/replica_route.cpp) does the choice, ``masked_bincount`` and ``offset_cumsum`` in one
+# program on the one all-gather of the index tiles, and the MoE's routing setup hands its pages on
+# (:class:`FusedRoutingSetup`); without, tt/v41/decode.py installs ``routing.DecodeRoutingSetup`` on the gate's tiles.
+ROUTE_OFFSETS = os.environ.get("V41_EP_ROUTE_OFFSETS", "0") == "1"
 
 
 def replica_layers() -> set[int] | None:
@@ -181,14 +186,65 @@ def replica_choice(gathered, table, pin, E: int, EV: int, epcv: int, chips: int,
     return out
 
 
+def replica_route(gathered, table, mask, pin, E: int, EV: int, epcv: int, chips: int, k: int, rows: int):
+    """:func:`replica_choice` and the virtual MoE's routing setup in one program (kernels/replica_route.cpp): the
+    arguments of :func:`replica_choice` plus ``mask``, this group's row of the virtual expert dispatch table (int32
+    row-major ``[1, EV]`` or ``[1, EV + 1]``). Returns ``(virtual, offsets, totals, region)``: the chip's own index
+    tiles in virtual ids (uint16 TILE ``[rows, k]``) and the three uint32 row-major ``[1, EV]`` pages
+    ``masked_bincount`` + ``offset_cumsum`` would produce from them, every row counted (the pad rows carry the
+    sentinel). Bit for bit the separate ops' (tests/v41/test_v41_ep_route.py)."""
+    assert gathered.dtype == ttnn.uint16 and gathered.layout == ttnn.TILE_LAYOUT, (gathered.dtype, gathered.layout)
+    assert rows % _TILE == 0 and int(gathered.shape[-1]) == k and k <= 16, (rows, tuple(gathered.shape), k)
+    assert mask.dtype == ttnn.int32 and mask.layout == ttnn.ROW_MAJOR_LAYOUT and int(mask.shape[-1]) >= EV, mask
+    tpc = rows // _TILE
+    H = int(gathered.shape[2]) // rows
+    assert H * rows == int(gathered.shape[2]), (H, rows, tuple(gathered.shape))
+    device = gathered.device()
+    virtual = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([rows, k]), ttnn.uint16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+    )
+    pages = [
+        ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, EV]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+        )
+        for _ in range(3)
+    ]
+    offsets, totals, region = pages
+    coords, cores = _cores(device, 1)
+    cx, cy = coords[0]
+    tensors = [gathered, table, mask, pin, virtual, offsets, totals, region]
+    args = ttnn.RuntimeArgs()
+    args[cx][cy] = [t.buffer_address() for t in tensors]
+    mask_bytes = int(mask.shape[-1]) * 4
+    kernel = ttnn.KernelDescriptor(
+        kernel_source=f"{_KERNELS}/replica_route.cpp",
+        core_ranges=cores,
+        compile_time_args=[0, E, EV, k, H, tpc, epcv, chips, mask_bytes] + _accessors(*tensors),
+        runtime_args=args,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    scratch = 256 + H * tpc * 2048 + (3 * E * 4 + 63) // 64 * 64 + (mask_bytes + 63) // 64 * 64 + 64
+    scratch += E * 4 + (E + 63) // 64 * 64 + 3 * EV * 4
+    fmt = ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=scratch)
+    cbs = [ttnn.CBDescriptor(total_size=scratch, core_ranges=cores, format_descriptors=[fmt])]
+    ttnn.generic_op(tensors, ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=cbs))
+    return virtual, offsets, totals, region
+
+
 class ReplicaGate:
     """The MoE's gate, then the step's choice of home: the gate's ``(scores, indices, logits)`` with the indices
-    turned into virtual ids (:func:`replica_choice`). Everything else is the wrapped gate's."""
+    turned into virtual ids (:func:`replica_choice`). Everything else is the wrapped gate's. With ``fused`` (package
+    7a, ``mask`` the virtual dispatch table's row), the choice program is :func:`replica_route`, and the routing
+    setup's three pages of the call wait in ``pending`` for :class:`FusedRoutingSetup`."""
 
-    def __init__(self, gate, mesh_device, plan: ReplicaPlan, tokens: int, k: int):
+    def __init__(self, gate, mesh_device, plan: ReplicaPlan, tokens: int, k: int, mask=None, fused: bool = False):
         self._gate = gate
         self._plan = plan
         self._k = k
+        self.fused = fused
+        self._mask = mask
+        assert not fused or mask is not None, "the fused routing setup needs the virtual dispatch table's row"
+        self.pending = None  # fused: (virtual indices, (offsets, totals, region)) of the last call
         self.last = None  # tests: (gate indices, virtual indices) of the last call when ``keep`` is set
         self.keep = False
         sp = tuple(mesh_device.shape)[SP_AXIS]
@@ -222,6 +278,7 @@ class ReplicaGate:
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
         )
         ttnn.deallocate(self._choose(warm))
+        self.drop_pending()
         ttnn.deallocate(warm)
 
     def __getattr__(self, name):
@@ -235,6 +292,12 @@ class ReplicaGate:
     def bias(self, value):
         self._gate.bias = value
 
+    def drop_pending(self) -> None:
+        if self.pending is not None:
+            for t in self.pending[1]:
+                ttnn.deallocate(t)
+            self.pending = None
+
     def _choose(self, indices):
         T, K = int(indices.shape[-2]), int(indices.shape[-1])
         gathered = ttnn.all_gather(
@@ -245,7 +308,12 @@ class ReplicaGate:
             num_links=self._num_links,
         )
         p = self._plan
-        out = replica_choice(gathered, self._table, self._pin, p.E, p.EV, p.epcv, p.chips, K, T)
+        if self.fused:
+            self.drop_pending()
+            out, *pages = replica_route(gathered, self._table, self._mask, self._pin, p.E, p.EV, p.epcv, p.chips, K, T)
+            self.pending = (out, tuple(pages))
+        else:
+            out = replica_choice(gathered, self._table, self._pin, p.E, p.EV, p.epcv, p.chips, K, T)
         ttnn.deallocate(gathered)
         return out
 
@@ -258,6 +326,32 @@ class ReplicaGate:
         else:
             ttnn.deallocate(indices)
         return scores, virtual, logits
+
+    forward = __call__
+
+
+class FusedRoutingSetup:
+    """The virtual MoE's routing setup under ``V41_EP_ROUTE_OFFSETS=1``: the three pages :class:`ReplicaGate` computed
+    with the choice, for the indices it returned (``TtMoe.forward`` hands the gate's indices straight to the routing
+    setup). The fourth return (the chip's own histogram) is None: ``TtMoe.forward`` discards it. Everything else is
+    the wrapped stock setup's."""
+
+    def __init__(self, gate: ReplicaGate, setup):
+        self._gate = gate
+        self._setup = setup
+
+    def __getattr__(self, name):
+        return getattr(self._setup, name)
+
+    def __call__(self, ttnn_top_k_experts_indices, num_routed_experts: int, num_experts_per_tok: int):
+        pending = self._gate.pending
+        assert (
+            pending is not None and pending[0] is ttnn_top_k_experts_indices
+        ), "FusedRoutingSetup: the indices are not the gate's last virtual indices"
+        assert num_routed_experts == self._gate._plan.EV, (num_routed_experts, self._gate._plan.EV)
+        offsets, totals, region = pending[1]
+        self._gate.pending = None
+        return offsets, totals, region, None
 
     forward = __call__
 
@@ -306,8 +400,11 @@ def replica_weights(mesh_device, plan: ReplicaPlan, src_root: Path, dtype=ttnn.b
     return out
 
 
-def install_replication(v41_moe, layer: int, src_root: Path, arm: str | None = None) -> ReplicaPlan:
-    """Rebuild ``v41_moe.moe`` (a decode-shaped ``TtMoe``) downstream of its gate on the layer's virtual experts."""
+def install_replication(
+    v41_moe, layer: int, src_root: Path, arm: str | None = None, fused: bool | None = None
+) -> ReplicaPlan:
+    """Rebuild ``v41_moe.moe`` (a decode-shaped ``TtMoe``) downstream of its gate on the layer's virtual experts.
+    ``fused``: the fused routing setup (default ``ROUTE_OFFSETS``, the environment's)."""
     arm = arm or ARM
     moe = v41_moe.moe
     mesh = moe.mesh_device
@@ -358,24 +455,30 @@ def install_replication(v41_moe, layer: int, src_root: Path, arm: str | None = N
     r.gate_projs, r.up_projs, r.down_projs = src.gate_projs + rg, src.up_projs + ru, src.down_projs + rd
     new.routed_expert = r
     new.num_routed_experts, new.experts_per_chip = EV, epcv
-    new.gate = ReplicaGate(moe.gate, mesh, plan, seq, k)
-    # offset_cumsum's histogram all-gather at E = 480 is a program of its own (the decode MoE at 384 reuses the
-    # prefill's): build it here, on an empty L1, as the decode step will call it (a DRAM index tile, every row pad)
-    warm = ttnn.from_torch(
-        torch.full((seq, k), EV, dtype=torch.int32),
-        device=mesh,
-        dtype=ttnn.uint16,
-        layout=ttnn.TILE_LAYOUT,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-    )
-    for t in rs(ttnn_top_k_experts_indices=warm, num_routed_experts=EV, num_experts_per_tok=k):
-        if t is not None:
-            ttnn.deallocate(t)
-    ttnn.deallocate(warm)
+    fused = ROUTE_OFFSETS if fused is None else fused
+    new.gate = ReplicaGate(moe.gate, mesh, plan, seq, k, mask=rs.experts_in_dispatch_group, fused=fused)
+    if fused:
+        new.routing_setup = FusedRoutingSetup(new.gate, rs)
+    else:
+        # offset_cumsum's histogram all-gather at E = 480 is a program of its own (the decode MoE at 384 reuses the
+        # prefill's): build it here, on an empty L1, as the decode step will call it (a DRAM index tile, every row
+        # pad)
+        warm = ttnn.from_torch(
+            torch.full((seq, k), EV, dtype=torch.int32),
+            device=mesh,
+            dtype=ttnn.uint16,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+        for t in rs(ttnn_top_k_experts_indices=warm, num_routed_experts=EV, num_experts_per_tok=k):
+            if t is not None:
+                ttnn.deallocate(t)
+        ttnn.deallocate(warm)
     v41_moe.moe = new
     logger.info(
         f"V41_EP_REPLICAS={arm}: layer {layer}, {plan.E} slots -> {EV} virtual experts ({epcv} a chip), dispatch "
-        f"buffer {disp.max_dispatch_buffer_token_size} -> {buf_v} rows, cache {_cache_dir(src_root, arm)}"
+        f"buffer {disp.max_dispatch_buffer_token_size} -> {buf_v} rows, cache {_cache_dir(src_root, arm)}, "
+        f"routing setup {'fused (replica_route)' if fused else 'stock (replica_choice, masked_bincount, offset_cumsum)'}"
     )
     return plan

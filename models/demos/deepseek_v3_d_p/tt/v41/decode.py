@@ -64,7 +64,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.moe_shared import SHARED_IN_FFN, instal
 from models.demos.deepseek_v3_d_p.tt.v41.moe_tail import install_decode_tail
 from models.demos.deepseek_v3_d_p.tt.v41.qdq import fp4_e4m3_qdq, fp8_qdq
 from models.demos.deepseek_v3_d_p.tt.v41.rope import cos_sin
-from models.demos.deepseek_v3_d_p.tt.v41.routing import install_decode_routing
+from models.demos.deepseek_v3_d_p.tt.v41.routing import DecodeRoutingSetup, install_decode_routing
 from models.demos.deepseek_v3_d_p.tt.v41.transformer import TtV41Transformer
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
@@ -212,6 +212,14 @@ class TtV41Decoder:
         if expert_replica.ARM != "0" and (replicated is None or layer in replicated):
             assert not DECODE_ROUTING and not DECODE_TAIL, "V41_EP_REPLICAS is built on the stock decode MoE"
             expert_replica.install_replication(moe, layer, Path(root))
+        elif expert_replica.ROUTE_OFFSETS:
+            # the routing setup as one all-gather of the index tiles and one program
+            # (route_offsets) on the gate's own tiles; every row counted, the pad rows carry the gate's sentinel
+            assert not DECODE_ROUTING, "V41_EP_ROUTE_OFFSETS=1 is the stock gate's routing setup"
+            m = moe.moe
+            m.routing_setup = DecodeRoutingSetup(
+                m.routing_setup, m.mesh_device, m.seq_len_per_chip, m.num_experts_per_tok, None
+            )
         return moe
 
     def moe_real_rows(self) -> int | None:
