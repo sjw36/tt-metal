@@ -64,7 +64,8 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* cnt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1);
     volatile tt_l1_ptr uint32_t* table = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1 + E * 4);
     volatile tt_l1_ptr uint32_t* reg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1 + E * 4 + EPC * 4);
-    uint8_t pl[NPASS_MAX], pi[NPASS_MAX];
+    uint8_t pl[NPASS_MAX];
+    uint16_t pi[NPASS_MAX];  // a prefill-shaped MoE's expert may have more than 255 blocks
     uint32_t n_pass = 0;
     for (uint32_t l = 0; l < EPC; ++l) {
         const uint32_t np = (cnt[table[l]] + 31) / 32;
