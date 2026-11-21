@@ -49,6 +49,92 @@ SPEC_NODRAFT = os.environ.get("V41_PP4_GEN_SPEC_NODRAFT", "0") == "1"
 # chip against the rows it was built from. A config allocated after the decode capture can sit in the capture's freed
 # intermediates and be rewritten by its replays. Reads only.
 DIAG = os.environ.get("V41_PP4_GEN_DIAG", "0") == "1"
+# V41_PP4_GEN_SPEC_ORDER=1 (with V41_PP4_GEN_SPEC=N):
+# the order that found the served round's defect: prompt A alone until N
+# tokens are committed, two requests at once (the uniform step, 8 steps), A's prompt alone again, then a different
+# prompt B alone. A again must commit exactly A's tokens (greedy on the device; the same graph and inputs): the
+# regression test of a round that reads state a uniform step's replay rewrote. Run it at the served pool
+# (V41_PP4_GEN_MAX_SEQ=266240): the split selection's constants exist only past a 65,536-wide score.
+SPEC_ORDER = os.environ.get("V41_PP4_GEN_SPEC_ORDER", "0") == "1"
+# V41_PP4_GEN_DIAG_CONSTS=1: every index source's split-selection constants
+# (TtV41Indexer._split_consts) and every verify decoder's merged-selection pages (_stack_idx) read back from every chip
+# against the values they were built from, after the warm-up and after each request of the order test; and every new
+# split constant logged with the number of decode captures made before it. Reads only.
+DIAG_CONSTS = os.environ.get("V41_PP4_GEN_DIAG_CONSTS", "0") == "1"
+_CAPTURES = {"n": 0}
+
+
+def _install_const_diag() -> None:
+    """V41_PP4_GEN_DIAG_CONSTS: log every new split constant with the decode captures made before it, and keep its
+    host value for the read-back."""
+    from models.demos.deepseek_v3_d_p.tt.v41.indexer import TtV41Indexer
+    from models.demos.deepseek_v3_d_p.tt.v41.spec_verify import TtV41VerifyDecoder
+
+    if getattr(TtV41Indexer, "_diag_installed", False):
+        return
+    const, capture = TtV41Indexer._split_const, TtV41VerifyDecoder._capture_step
+
+    def split_const(self, name, shape, fill):
+        key = (name,) + tuple(shape)
+        new = key not in self._split_consts
+        out = const(self, name, shape, fill)
+        if new:
+            if not hasattr(self, "_diag_fills"):
+                self._diag_fills = {}
+            self._diag_fills[key] = fill()
+            logger.info(
+                f"pp4 generator diag consts: new split const layer {self.layer} {key} after "
+                f"{_CAPTURES['n']} decode captures"
+            )
+        return out
+
+    def capture_step(self, *a, **k):
+        out = capture(self, *a, **k)
+        _CAPTURES["n"] += 1
+        logger.info(f"pp4 generator diag consts: decode capture {_CAPTURES['n']} ({self.last_variant})")
+        return out
+
+    TtV41Indexer._split_const = split_const
+    TtV41VerifyDecoder._capture_step = capture_step
+    TtV41Indexer._diag_installed = True
+
+
+def _diag_consts(gen, when: str) -> dict:
+    """V41_PP4_GEN_DIAG_CONSTS: the read-back -> {stage: (constants, mismatched)}."""
+    import ttnn
+
+    out = {}
+    try:
+        for s, stage in enumerate(gen.pipe.stages):
+            n, bad = 0, []
+            for block in stage.blocks:
+                ix = getattr(getattr(block, "attn", None), "indexer", None)
+                if ix is None:
+                    continue
+                fills = getattr(ix, "_diag_fills", {})
+                for key, t in ix._split_consts.items():
+                    want = fills.get(key)
+                    for d, dt in enumerate(ttnn.get_device_tensors(t)):
+                        n += 1
+                        got = ttnn.to_torch(dt).to(torch.int64).flatten()
+                        if want is None or not torch.equal(got, want.to(torch.int64).flatten()):
+                            bad.append({"layer": ix.layer, "key": list(key), "chip": d, "got": got[:8].tolist()})
+            dec = gen.decoders[s]
+            for (rows, n_rows), t in getattr(dec, "_stack_idx", {}).items():
+                want = torch.tensor([r for r in rows for _ in range(n_rows)], dtype=torch.int64)
+                for d, dt in enumerate(ttnn.get_device_tensors(t)):
+                    n += 1
+                    got = ttnn.to_torch(dt).to(torch.int64).flatten()
+                    if not torch.equal(got, want):
+                        bad.append({"stack": [list(rows), n_rows], "chip": d, "got": got[:8].tolist()})
+            out[s] = (n, len(bad))
+            logger.info(
+                f"pp4 generator diag consts {when}: stage {s} constants read {n}, mismatched {len(bad)}"
+                + (f" first {bad[:6]}" if bad else "")
+            )
+    except Exception as e:  # a diagnosis never fails the run
+        logger.warning(f"pp4 generator diag consts {when}: failed: {e!r}")
+    return out
 
 
 def _diag(gen, when: str) -> None:
@@ -89,6 +175,8 @@ def _diag_read(gen, when: str) -> None:
 )
 def test_v41_pp4_generator(mesh_device, device_params):
     t0 = time.time()
+    if DIAG_CONSTS:
+        _install_const_diag()
     gen = DeepseekV41PP4ForCausalLM.initialize_vllm_model(None, mesh_device, SLOTS, MAX_SEQ)
     result = {
         "label": "PP4_GENERATOR_contract",
@@ -97,6 +185,9 @@ def test_v41_pp4_generator(mesh_device, device_params):
         "max_seq": MAX_SEQ,
     }
     text = orc.text_tokens(4096)[0]
+    if SPEC and SPEC_ORDER:
+        _spec_order(gen, text, result, mesh_device)
+        return
     if SPEC:
         _spec(gen, text, result, mesh_device)
         return
@@ -308,6 +399,133 @@ def _spec(gen, text, result, mesh_device):
             save_json(OUT, result)
     except BaseException:
         logger.exception("test_v41_pp4_generator spec failed")
+        raise
+    finally:
+        release_stages(mesh_device, gen.meshes)
+
+
+def _spec_lone(gen, key: int, prompt: torch.Tensor, tokens: int) -> tuple[list[int], dict]:
+    """One request alone through the plugin's round contract, greedy on the device, the drafts fed back, until
+    ``tokens`` are committed -> (the committed stream, its first token the prefill's; a record)."""
+    from models.demos.deepseek_v3_d_p.tt.v41.generator_vllm_pp4 import SPEC_K as K
+
+    n = int(prompt.numel())
+    t0 = time.time()
+    out = gen.prefill_forward(
+        prompt.view(1, n), torch.tensor([[key, 0]]), None, False, torch.tensor([n]), torch.zeros(1)
+    )
+    stream, pos, drafts, steps = [int(out[0, 0].argmax())], n, [], []
+    while len(stream) < tokens + 1:
+        toks = torch.full((1, 1 + K), -1, dtype=torch.int32)
+        toks[0, 0] = stream[-1]
+        for j, d in enumerate(drafts[:K]):
+            toks[0, 1 + j] = d
+        got = gen.decode_forward(
+            toks, torch.tensor([[key, 0]], dtype=torch.int32), None, torch.tensor([pos]), sampling_params=_Greedy(1)
+        )
+        emitted = [int(t) for t in got[0].tolist() if int(t) >= 0]
+        assert 1 <= len(emitted) <= 1 + K, emitted
+        drafts = gen.take_drafts().get(0, [])
+        assert len(drafts) == K, drafts
+        stream += emitted
+        pos += len(emitted)
+        steps.append({"emitted": len(emitted), "round": bool(gen.last.get("round"))})
+    gen.release_request(key)
+    stream = stream[: tokens + 1]
+    rec = {
+        "key": key,
+        "steps": len(steps),
+        "rounds": sum(1 for x in steps if x["round"]),
+        "tokens_a_step": round(sum(x["emitted"] for x in steps) / len(steps), 4),
+        "s": round(time.time() - t0, 2),
+    }
+    logger.info(f"pp4 generator spec order: request {key} alone: {rec}")
+    return stream, rec
+
+
+def _spec_order(gen, text, result, mesh_device):
+    """V41_PP4_GEN_SPEC_ORDER: A alone, two at once, A alone again, B alone; A again must commit A's tokens."""
+    from models.demos.deepseek_v3_d_p.tt.v41.generator_vllm_pp4 import SPEC_K as K
+
+    assert K and gen.drafter is not None, "V41_PP4_GEN_SPEC_ORDER needs TT_V41_PP4_SPEC_K"
+    try:
+        n = SPEC_LEN
+        prompt_a = torch.as_tensor(text[0:n], dtype=torch.int64).clone()
+        prompt_b = torch.as_tensor(text[1024 : 1024 + n], dtype=torch.int64).clone()
+        diag = {}
+        if DIAG_CONSTS:
+            diag["after the warm-up"] = _diag_consts(gen, "after the warm-up")
+        reqs, committed = [], {}
+        a, rec = _spec_lone(gen, 51, prompt_a, SPEC)
+        committed["A"], rec["as"] = a, "A"
+        reqs.append(rec)
+        if DIAG_CONSTS:
+            diag["after A"] = _diag_consts(gen, "after A")
+        # two requests at once: the uniform plain step
+        lengths = {52: n, 53: n + 1}
+        tk = torch.zeros(2, n + 1, dtype=torch.int64)
+        for b, m in enumerate(lengths.values()):
+            tk[b, :m] = text[3072 : 3072 + m]
+        out = gen.prefill_forward(
+            tk,
+            torch.tensor([[k, 0] for k in lengths], dtype=torch.int32),
+            None,
+            False,
+            torch.tensor(list(lengths.values())),
+            torch.zeros(2, dtype=torch.int64),
+        )
+        streams = {k: [int(out[b, 0].argmax())] for b, k in enumerate(lengths)}
+        pos = dict(lengths)
+        for _ in range(8):
+            keys = list(pos)
+            toks = torch.full((2, 1 + K), -1, dtype=torch.int32)
+            for b, k in enumerate(keys):
+                toks[b, 0] = streams[k][-1]
+            got = gen.decode_forward(
+                toks,
+                torch.tensor([[k, 0] for k in keys], dtype=torch.int32),
+                None,
+                torch.tensor([pos[k] for k in keys]),
+                sampling_params=_Greedy(2),
+            )
+            assert gen.last["round"] is False
+            gen.take_drafts()
+            for b, k in enumerate(keys):
+                streams[k] += [int(t) for t in got[b].tolist() if int(t) >= 0][:1]
+                pos[k] += 1
+        for k in lengths:
+            gen.release_request(k)
+            committed[f"multi{k}"] = streams[k]
+        if DIAG_CONSTS:
+            diag["after the multi-live step"] = _diag_consts(gen, "after the multi-live step")
+        a2, rec = _spec_lone(gen, 54, prompt_a, SPEC)
+        committed["A again"], rec["as"] = a2, "A again"
+        reqs.append(rec)
+        if DIAG_CONSTS:
+            diag["after A again"] = _diag_consts(gen, "after A again")
+        b_, rec = _spec_lone(gen, 55, prompt_b, SPEC)
+        committed["B"], rec["as"] = b_, "B"
+        reqs.append(rec)
+        first_diff = next((i for i, (x, y) in enumerate(zip(a, a2)) if x != y), None)
+        result.update(
+            {
+                "label": "PP4_GENERATOR_spec_order",
+                "spec_k": K,
+                "tokens": SPEC,
+                "requests": reqs,
+                "committed": committed,
+                "a_again_equal": a == a2,
+                "a_again_first_difference": first_diff,
+                "diag_consts": {w: {str(s): v for s, v in d.items()} for w, d in diag.items()},
+                "spec_stats": gen.spec_stats,
+            }
+        )
+        logger.info("V41_PP4_GENERATOR_RESULT " + json.dumps({k: v for k, v in result.items() if k != "committed"}))
+        if OUT:
+            save_json(OUT, result)
+        assert a == a2, f"A alone after a multi-live step differs from A alone first at committed token {first_diff}"
+    except BaseException:
+        logger.exception("test_v41_pp4_generator spec order failed")
         raise
     finally:
         release_stages(mesh_device, gen.meshes)
