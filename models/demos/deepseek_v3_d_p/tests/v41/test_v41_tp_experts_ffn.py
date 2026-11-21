@@ -568,6 +568,116 @@ def case_pipe_check(stage) -> list[dict]:
     return recs
 
 
+def case_pipe_vs_grouped(stage) -> list[dict]:
+    """The exactness question at the FFN, before any decode integration: the grouped op
+    (``unified_routed_expert_moe``, the control's FFN: bf16 ROW_MAJOR rows tilized and bfp8-packed inside, LoFi,
+    16-bit DST, packer L1 accumulation, bfp8 output) and ``EpFfnPipe`` (the matvec compute: bf16 row tile, LoFi,
+    fp32 DST over the whole K, bf16 output) on the same ``MATVEC_CHECK`` real-weight experts and the same
+    ``max(MATVEC_ROWS)`` rows. The rows are made bfp8-exact on the host first, so both ops see the same input
+    values. Per expert: the grouped op's output rows against the pipe's (as bf16, and as the pipe's bf16 packed to
+    bfp8 on the host), element by element; and each against ``TorchExpert``."""
+    from models.demos.deepseek_v3_d_p.reference.tt.moe.expert import TorchExpert  # noqa: PLC0415
+    from models.demos.deepseek_v3_d_p.tt.v41 import moe_c1  # noqa: PLC0415
+
+    dt, local, rows = "bfp4", 48, max(MATVEC_ROWS)
+    mapper = ttnn.ReplicateTensorToMesh(stage)
+    gates, ups, downs = alloc_expert_weights(stage, local, HID, dt)
+    ref_w = {}
+    for e in MATVEC_CHECK:
+        g = torch.Generator().manual_seed(1000 + e)
+        w = {
+            "gate_proj": torch.randn(HID, EMB, generator=g) * 0.02,
+            "up_proj": torch.randn(HID, EMB, generator=g) * 0.02,
+            "down_proj": torch.randn(EMB, HID, generator=g) * 0.02,
+        }
+        ref_w[e] = w
+
+        def dev(t: torch.Tensor, n: int) -> Any:
+            host = ttnn.from_torch(t.T.contiguous(), dtype=DTYPES[dt], layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper)
+            mc = routed_expert_weight_memory_config(stage, n, dram_nd_sharded=True)
+            return ttnn.to_device(host, stage, memory_config=mc)
+
+        for lst, key, n in ((gates, "gate_proj", HID), (ups, "up_proj", HID), (downs, "down_proj", EMB)):
+            ttnn.deallocate(lst[e])
+            lst[e] = dev(w[key], n)
+    module = routed_expert(stage, (gates, ups, downs), local, HID, dt, WHOLE_MAX_TOKENS)
+    pipe = moe_c1.EpFfnPipe(module, stage, EMB, local, local)
+    # the rows, bfp8-exact: through a bfp8 tile on the host and back
+    xr = torch.randn(rows, EMB, generator=torch.Generator().manual_seed(rows)).to(torch.bfloat16)
+    xt = torch.zeros(32, EMB, dtype=torch.bfloat16)
+    xt[:rows] = xr
+    xt = ttnn.to_torch(ttnn.from_torch(xt, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)).to(torch.bfloat16)
+    rec: dict[str, Any] = {"case": "pipe-vs-grouped", "dtype": dt, "local": local, "rows": rows, "experts": {}}
+    try:
+        # the grouped op: expert e's rows at region 32 e of a ROW_MAJOR dispatch buffer, count ``rows``
+        buf = torch.zeros(WHOLE_ROWS, EMB, dtype=torch.bfloat16)
+        for e in ref_w:
+            buf[32 * e : 32 * e + rows] = xt[:rows]
+        xb = ttnn.from_torch(
+            buf,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=stage,
+            mesh_mapper=mapper,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        cnt = [rows if e in ref_w else 0 for e in range(local)]
+        off = [32 * e if e in ref_w else 0 for e in range(local)]
+        c, o = u32(stage, cnt), u32(stage, off)
+        g_out = module(xb, c, o)
+        ttnn.synchronize_device(stage)
+        g_chips = [ttnn.to_torch(t).float().reshape(-1, EMB) for t in ttnn.get_device_tensors(g_out)]
+        # the pipe: one bf16 row tile, all the experts selected at once
+        xp = ttnn.from_torch(
+            xt.view(1, 1, 32, EMB), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=stage, mesh_mapper=mapper
+        )
+        counts = ttnn.from_torch(
+            torch.tensor([[1 if e in ref_w else 0 for e in range(local)]], dtype=torch.int32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=stage,
+            mesh_mapper=mapper,
+        )
+        y = pipe(xp, counts)
+        ttnn.synchronize_device(stage)
+        p_chips = [ttnn.to_torch(t).reshape(local, 32, EMB) for t in ttnn.get_device_tensors(y)]
+        for e, w in ref_w.items():
+            with torch.no_grad():
+                ref = TorchExpert(EMB, HID, w, activation=C.ROUTED_EXPERT_ACTIVATION)(xt[:rows].float()).float()
+            worst: dict[str, Any] = {"equal_bf16": rows * EMB, "equal_bfp8": rows * EMB, "max_abs": 0.0}
+            for gc, pc in zip(g_chips, p_chips):
+                gv = gc[32 * e : 32 * e + rows]
+                pv = pc[e, :rows]
+                tile = torch.zeros(32, EMB, dtype=torch.bfloat16)
+                tile[:rows] = pv
+                pv8 = ttnn.to_torch(ttnn.from_torch(tile, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)).float()[:rows]
+                worst["equal_bf16"] = min(worst["equal_bf16"], int((gv == pv.float()).sum()))
+                worst["equal_bfp8"] = min(worst["equal_bfp8"], int((gv == pv8).sum()))
+                worst["max_abs"] = max(worst["max_abs"], float((gv - pv.float()).abs().max()))
+            gv, pv = g_chips[0][32 * e : 32 * e + rows], p_chips[0][e, :rows].float()
+
+            def pcc(a: torch.Tensor, b: torch.Tensor) -> float:
+                a, b = a.flatten().double(), b.flatten().double()
+                a, b = a - a.mean(), b - b.mean()
+                return round(float((a @ b) / (a.norm() * b.norm())), 6)
+
+            worst.update(
+                elements=rows * EMB,
+                rms_grouped=round(float(gv.pow(2).mean().sqrt()), 6),
+                pcc_grouped_vs_pipe=pcc(gv, pv),
+                pcc_grouped_vs_torch=pcc(gv, ref),
+                pcc_pipe_vs_torch=pcc(pv, ref),
+            )
+            rec["experts"][str(e)] = worst
+        rec["bit_identical"] = all(v["equal_bfp8"] == v["elements"] for v in rec["experts"].values())
+        free(xb, c, o, g_out, xp, counts)
+    except Exception as ex:
+        rec["error"] = f"{type(ex).__name__}: {ex}"[:2000]
+    logger.info("V41_TE_FFN " + json.dumps(rec))
+    free((gates, ups, downs))
+    return [rec]
+
+
 def case_glue(stage) -> list[dict]:
     """The local gather into 48 slice regions and the weighted combine as one matmul."""
     recs = []
@@ -707,6 +817,8 @@ def test_v41_tp_experts_ffn(mesh_device: Any, device_params: Any) -> None:
             keep(case_matvec_check(stage))
         if "pipe-check" in CASES:
             keep(case_pipe_check(stage))
+        if "pipe-vs-grouped" in CASES:
+            keep(case_pipe_vs_grouped(stage))
         if "glue" in CASES:
             keep(case_glue(stage))
         logger.info("V41_TE_FFN_RESULT " + json.dumps(result))
