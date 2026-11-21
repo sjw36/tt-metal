@@ -44,6 +44,7 @@ select over the full row, as the reference).
 import os
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from unittest import mock
 
 import torch
@@ -52,6 +53,7 @@ import ttnn
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import TtRoutedExpert
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
+from models.demos.deepseek_v3_d_p.tt.v41 import expert_replica
 from models.demos.deepseek_v3_d_p.tt.v41.attention import TOPK_ALIGN, TtV41Attention
 from models.demos.deepseek_v3_d_p.tt.v41.cache import WINDOW_SLOT, V41PrefillState
 from models.demos.deepseek_v3_d_p.tt.v41.head_layout import o_heads, q_heads
@@ -204,6 +206,12 @@ class TtV41Decoder:
             install_decode_tail(moe, ccl=block.attn.ccl)
         if SHARED_IN_FFN != "0":
             install_shared_in_ffn(moe, SHARED_IN_FFN, SHARED_IN_FFN_DTYPE)
+        # replicated experts (V41_EP_REPLICAS=any|partner12, on the layers of
+        # V41_EP_REPLICA_LAYERS), downstream of the gate; the replicas' weights from the same cache's shards
+        replicated = expert_replica.replica_layers()
+        if expert_replica.ARM != "0" and (replicated is None or layer in replicated):
+            assert not DECODE_ROUTING and not DECODE_TAIL, "V41_EP_REPLICAS is built on the stock decode MoE"
+            expert_replica.install_replication(moe, layer, Path(root))
         return moe
 
     def moe_real_rows(self) -> int | None:
