@@ -92,6 +92,20 @@ void kernel_main() {
     if (n_pass == 0) {
         return;
     }
+    // the first pass's strip of this sender's stripe (the later passes' are tilized between a pass's gate / up and
+    // its down; the reader's prologue waits for this one)
+    auto tilize_strip = [&]() {
+        compute_kernel_lib::tilize<
+            X_PER_SENDER,
+            cb_xrm,
+            cb_xt,
+            compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
+            compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
+            compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::UnpackAndPackReconfigure>(1);
+    };
+    if (x_sender) {
+        tilize_strip();
+    }
 
     for (uint32_t p = 0; p < n_pass; ++p) {
         xb.wait_front(KT);
@@ -130,13 +144,7 @@ void kernel_main() {
         xb.pop_front(KT);
         if (x_sender && p + 1 < n_pass) {
             // the next pass's 32-row strip of this sender's stripe, row-major bf16 -> tiles (a data movement)
-            compute_kernel_lib::tilize<
-                X_PER_SENDER,
-                cb_xrm,
-                cb_xt,
-                compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
-                compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
-                compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::UnpackAndPackReconfigure>(1);
+            tilize_strip();
         }
         actf.wait_front(NT_GU);
         if (nd_count > 0) {

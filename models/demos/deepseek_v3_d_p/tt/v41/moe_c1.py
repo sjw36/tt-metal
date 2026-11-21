@@ -473,6 +473,10 @@ class EpFfnDecode(EpFfnPipe):
 
     READER = "ep_dec_reader.cpp"
     OUT_TILE = 1088  # a bfp8 tile
+    # two activated-row slots, not three: a slot is reused two passes later, after every core's done token for the
+    # pass that used it, and a core's down of that pass precedes its gate / up of the next; 147 KB of L1 for the
+    # row-major strips and the tilized stripe
+    ACT_SLOTS = 2
 
     def __init__(self, routed, device, hidden: int, epc: int, E: int, rows: int, fidelity=None):
         super().__init__(routed, device, hidden, epc, E, fidelity)
