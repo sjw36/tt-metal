@@ -812,9 +812,7 @@ def case_decode_vs_grouped(stage) -> list[dict]:
     return [rec]
 
 
-STA_USERS = int(
-    os.environ.get("V41_TE_STA_USERS", "4")
-)  # live rows a chip of the synthetic routing (4: the 8-user step)
+STA_USERS = int(os.environ.get("V41_TE_STA_USERS", "16"))  # live rows a chip of the synthetic routing (16: the dump's)
 
 
 def case_stationary_vs_grouped(stage) -> list[dict]:
@@ -833,14 +831,15 @@ def case_stationary_vs_grouped(stage) -> list[dict]:
     mapper = ttnn.ReplicateTensorToMesh(stage)
     gates, ups, downs = alloc_expert_weights(stage, local, HID, dt)
     ref_w = {}
-    for e in MATVEC_CHECK:
+    for e in range(local):  # every expert real (seed 1000 + e), so every row compares
         g = torch.Generator().manual_seed(1000 + e)
         w = {
             "gate_proj": torch.randn(HID, EMB, generator=g) * 0.02,
             "up_proj": torch.randn(HID, EMB, generator=g) * 0.02,
             "down_proj": torch.randn(EMB, HID, generator=g) * 0.02,
         }
-        ref_w[e] = w
+        if e in MATVEC_CHECK:
+            ref_w[e] = w
 
         def dev(t: torch.Tensor, n: int) -> Any:
             host = ttnn.from_torch(t.T.contiguous(), dtype=DTYPES[dt], layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper)
@@ -968,15 +967,19 @@ def case_stationary_vs_grouped(stage) -> list[dict]:
                 gv, pv = gc[off[e] : off[e] + n], pc[off[e] : off[e] + n]
                 tot += n * EMB
                 eq += int((gv == pv).sum())
+        pccs = [
+            pcc(gc[off[e] : off[e] + cnt[e]], pc[off[e] : off[e] + cnt[e]])
+            for e in range(local)
+            if cnt[e] > 0
+            for gc, pc in zip(g_chips, p_chips, strict=True)
+        ]
+        pccs = [v for v in pccs if v == v]  # a constant row has no PCC
         rec["all_experts"] = {
+            "experts_with_rows": sum(1 for e in range(local) if cnt[e] > 0),
+            "rows": sum(cnt),
             "elements": tot,
             "equal": eq,
-            "pcc_min": min(
-                pcc(gc[off[e] : off[e] + cnt[e]], pc[off[e] : off[e] + cnt[e]])
-                for e in range(local)
-                if cnt[e] > 0
-                for gc, pc in zip(g_chips, p_chips, strict=True)
-            ),
+            "pcc_min": min(pccs) if pccs else None,
         }
         free(xb, c, o, g_out, p_out, gidx)
         # the time: 16 live rows a chip, their duplicates, the experts cyclic: every expert 8 rows, one pass
