@@ -32,6 +32,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_p
 from models.demos.deepseek_v3_d_p.tests.v41.galaxy_meshes import galaxy_meshes
 from models.demos.deepseek_v3_d_p.tests.v41.moe_reference import LAYER, SEQ, device_weights, reference
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import get_sp_mesh_composer, get_tp_mesh_composer
+from models.demos.deepseek_v3_d_p.tt.v41 import moe_c1
 from models.demos.deepseek_v3_d_p.tt.v41.moe import TtV41Moe
 from tests.ttnn.utils_for_testing import comp_pcc
 
@@ -123,6 +124,8 @@ def test_v41_moe(mesh_device, device_params, weights_source, expert_dtype):
         routed_expert_weights_dtype=EXPERT_DTYPES[expert_dtype],
     )
     del weights
+    if moe_c1.EP_FFN_READER == "pipe":  # the unit gate on the pipelined reader
+        moe_c1.install_pipe_ffn(moe)
 
     first = _run(moe, mesh_device, ref["x"])
     repeat = _run(moe, mesh_device, ref["x"])

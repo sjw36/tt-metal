@@ -82,6 +82,10 @@ assert _SHARED in ("fold", "split"), _SHARED
 # tensor a layer at construction, the kernel writes its EPC head words)
 _SELECT = os.environ.get("V41_DECODE_C1_SELECT", "fresh")
 assert _SELECT in ("fresh", "persist"), _SELECT
+# ``pipe`` puts the decode MoE's routed expert FFN on the
+# pipelined reader (EpFfnDecode: the dispatch buffer's expert regions in, bfp8 tiles at the regions out)
+EP_FFN_READER = os.environ.get("V41_EP_FFN_READER", "0")
+assert EP_FFN_READER in ("0", "pipe"), EP_FFN_READER
 _HIFI4 = ttnn.types.BlackholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=False, math_approx_mode=False
 )
@@ -453,6 +457,179 @@ class EpFfnPipe(C1FfnMatvec):
         assert self.KT == self.RING_GU * self.BLK_GU, (self.KT, self.RING_GU, self.BLK_GU)
         assert self.KD == self.RING_D * self.BLK_D, (self.KD, self.RING_D, self.BLK_D)
         assert self.KT // self.BLK_GU + self.KD // self.BLK_D + 1 <= 15, "one transaction id a block"
+
+
+class EpFfnDecode(EpFfnPipe):
+    """:class:`EpFfnPipe` on the stock decode MoE's routed-expert contract
+    (``V41_EP_FFN_READER=pipe``; kernels ``ep_dec_{reader,compute,writer}.cpp``): the dispatch buffer
+    (ROW_MAJOR bf16 ``[rows, hidden]``, local expert l's ``counts[table[l]]`` rows at ``region[table[l]]``) in, a
+    fresh bfp8 TILE ``[rows, hidden]`` out with each expert's rows at its region, as ``unified_routed_expert_moe``
+    returns them to the combine. The work is passes of (local expert, 32-row block of its count): the x senders
+    read the block's rows of their stripe from the region and their compute tilizes them (the LLK; bf16 moved, not
+    rounded); core 0 multicasts the tile row once a pass; the weights are streamed once a pass; the output tiles
+    are packed bfp8. Each output element's arithmetic is :class:`C1FfnMatvec`'s (fp32 accumulation over the whole
+    K from bf16 x), not the grouped op's: argmax-equal is the bar. Runs with
+    ``V41_EP_FFN_NOC=split`` only (the measured arm). ``rows``: the dispatch buffer's rows (a multiple of 32)."""
+
+    READER = "ep_dec_reader.cpp"
+    OUT_TILE = 1088  # a bfp8 tile
+
+    def __init__(self, routed, device, hidden: int, epc: int, E: int, rows: int, fidelity=None):
+        super().__init__(routed, device, hidden, epc, E, fidelity)
+        assert self.split, "EpFfnDecode runs with V41_EP_FFN_NOC=split"
+        assert rows % _TILE == 0 and rows >= _TILE, rows
+        assert self.X_PER_SENDER * self.X_SENDERS == self.KT, (self.X_PER_SENDER, self.X_SENDERS, self.KT)
+        self.rows = rows
+        self.npass_max = rows // _TILE
+        # the scratch page: counts [E], the chip's expert table [EPC], the region offsets [E]
+        self.scr_page = 64 + (2 * E * 4 + epc * 4 + 63) // 64 * 64
+
+    def __call__(self, x_rm, counts, region):
+        """``x_rm``: bf16 ROW_MAJOR ``[rows, hidden]`` (the squeezed dispatch buffer), ``counts`` and ``region``:
+        uint32 row-major ``[1, E]`` -> bfp8 TILE ``[rows, hidden]``, expert l's ``counts`` rows at ``region``."""
+        assert x_rm.dtype == ttnn.bfloat16 and x_rm.layout == ttnn.ROW_MAJOR_LAYOUT, (x_rm.dtype, x_rm.layout)
+        assert tuple(x_rm.shape)[-2:] == (self.rows, self.hidden), (tuple(x_rm.shape), self.rows, self.hidden)
+        device = x_rm.device()
+        out = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([self.rows, self.hidden]), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+        )
+        X_TILE, W_TILE, ACT_TILE = 2048, 576, 2048
+        cb_x, cb_gate, cb_up, cb_down, cb_act, cb_actf, cb_scr, cb_done, cb_stage = range(9)
+        cb_xrm, cb_xt, cb_out = 9, 10, 16
+        rd, wr, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for c in self.per_core:
+            cx, cy = c["xy"]
+            rd[cx][cy] = args = (
+                [
+                    x_rm.buffer_address(),
+                    counts.buffer_address(),
+                    self.table.buffer_address(),
+                    region.buffer_address(),
+                    out.buffer_address(),
+                    c["ngu"],
+                    c["nd"][0],
+                    c["nd"][1],
+                    int(cx == 0 and cy == 0),
+                    self.rect[0],
+                    self.rect[1],
+                ]
+                + self.rect
+                + [0, 1, 2, 3, 4, 5, c["x_sender"], c["x_first"]]
+                + self.waddr
+            )
+            wr[cx][cy] = args
+            cm[cx][cy] = [c["ngu"], c["nd_count"], c["x_sender"]]
+        common = [self.epc, self.E, self.KT, self.NT_GU, self.NGU_FULL, self.KD, self.NT_D, self.ND_FULL]
+        ct = (
+            [cb_x, cb_gate, cb_up, cb_down, cb_act, cb_actf, cb_scr, cb_done, cb_stage]
+            + common
+            + [self.BLK_GU, self.BLK_D, self.n_cores, X_TILE, W_TILE, ACT_TILE, self.ACT_SLOTS, self.probe]
+            + [self.tpc, self.shard_gu, self.shard_d, self.RING_GU, self.RING_D, self.X_SENDERS, self.X_PER_SENDER]
+            + [cb_xrm, cb_xt, self.hidden * 2, self.npass_max, cb_out, self.OUT_TILE]
+            + _accessors(x_rm, self.routed.gate_projs[0], self.routed.up_projs[0], self.routed.down_projs[0])
+            + _accessors(counts, self.table, region, out)
+        )
+        kernels = [
+            ttnn.KernelDescriptor(
+                kernel_source=f"{_KERNELS}/{self.READER}",
+                core_ranges=self.cores,
+                compile_time_args=ct,
+                runtime_args=rd,
+                config=ttnn.ReaderConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=f"{_KERNELS}/ep_dec_writer.cpp",
+                core_ranges=self.cores,
+                compile_time_args=ct,
+                runtime_args=wr,
+                config=ttnn.WriterConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=f"{_KERNELS}/ep_dec_compute.cpp",
+                core_ranges=self.cores,
+                compile_time_args=[cb_x, cb_gate, cb_up, cb_down, cb_act, cb_actf, cb_scr, cb_done, cb_out]
+                + [self.epc, self.E, self.KT, self.NT_GU, self.KD, self.BLK_GU, self.BLK_D, self.probe, self.tpc]
+                + [cb_xrm, cb_xt, self.X_PER_SENDER, self.npass_max],
+                runtime_args=cm,
+                config=self.compute,
+            ),
+        ]
+
+        def cb(index, fmt, pages, page):
+            f = ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=page)
+            return ttnn.CBDescriptor(total_size=pages * page, core_ranges=self.cores, format_descriptors=[f])
+
+        bf16, bfp4, bfp8, u32 = ttnn.bfloat16, ttnn.bfloat4_b, ttnn.bfloat8_b, ttnn.uint32
+        cbs = [
+            cb(cb_x, bf16, self.KT, X_TILE),
+            cb(cb_gate, bfp4, self.RING_GU * self.BLK_GU * self.tpc, W_TILE),
+            cb(cb_up, bfp4, self.RING_GU * self.BLK_GU * self.tpc, W_TILE),
+            cb(cb_down, bfp4, self.RING_D * self.BLK_D * 2, W_TILE),
+            cb(cb_act, bf16, 2 * self.tpc, ACT_TILE),
+            cb(cb_actf, bf16, self.ACT_SLOTS * self.NT_GU, ACT_TILE),
+            cb(cb_scr, u32, 1, self.scr_page),
+            cb(cb_done, u32, 2, 64),
+            cb(cb_stage, bf16, self.NT_GU, ACT_TILE),
+            cb(cb_xrm, bf16, 2 * self.X_PER_SENDER, X_TILE),  # two row-major strips of this sender's stripe
+            cb(cb_xt, bf16, self.X_PER_SENDER, X_TILE),  # the tilized strip, on its way to core 0
+            cb(cb_out, bfp8, 4, self.OUT_TILE),
+        ]
+        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=self.cores, initial_value=0) for i in range(6)]
+        ttnn.generic_op(
+            [x_rm, counts, self.table, region, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
+        )
+        return out
+
+
+class PipeRoutedExpert:
+    """A ``TtRoutedExpert`` whose forward is :class:`EpFfnDecode` (``V41_EP_FFN_READER=pipe``); everything else is
+    the wrapped module's (its weights, table and dtype are what the pipe reads)."""
+
+    def __init__(self, routed, device, hidden: int, E: int, rows: int):
+        self._routed = routed
+        self.pipe = EpFfnDecode(routed, device, hidden, routed.experts_per_chip, E, rows)
+
+    def __getattr__(self, name):
+        return getattr(self._routed, name)
+
+    def forward(self, dispatched_buffer, expert_token_counts, expert_region_offsets):
+        return self.pipe(dispatched_buffer, expert_token_counts, expert_region_offsets)
+
+    __call__ = forward
+
+
+def install_pipe_ffn(v41_moe) -> PipeRoutedExpert:
+    """Put ``v41_moe.moe``'s routed expert FFN on the pipelined reader (after any replication: the pipe reads the
+    module's weights and table as they are). The program is built here, on an empty L1, with a buffer of the step's
+    shape and no selected expert (rule: a routed-expert program compiled after the first
+    reduce-scatter is rejected against its L1 remnant)."""
+    moe = v41_moe.moe
+    routed = moe.routed_expert
+    hidden = int(routed.gate_projs[0].shape[-2])
+    rows = moe.dispatch_module.max_dispatch_buffer_token_size
+    pipe = PipeRoutedExpert(routed, moe.mesh_device, hidden, moe.num_routed_experts, rows)
+    moe.routed_expert = pipe
+    mesh = moe.mesh_device
+    warm = ttnn.from_torch(
+        torch.zeros(rows, hidden),
+        device=mesh,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+    none = ttnn.from_torch(
+        torch.zeros(1, moe.num_routed_experts, dtype=torch.int32),
+        device=mesh,
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+    ttnn.deallocate(pipe(warm, none, none))
+    ttnn.deallocate(warm)
+    ttnn.deallocate(none)
+    return pipe
 
 
 class C1Moe:
