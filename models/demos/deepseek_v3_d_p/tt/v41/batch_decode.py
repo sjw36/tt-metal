@@ -34,7 +34,6 @@ import time
 from dataclasses import dataclass
 
 import torch
-from loguru import logger
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand
@@ -317,6 +316,21 @@ class DeviceSampler:
             layout=ttnn.TILE_LAYOUT,
             mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, (self.sp, self.tp), dims=(None, 0)),
         )
+        # V41_SAMPLER=exact: each chip's fp32 top-32 in two stages over SEGMENTS segments of a row (exact_candidates):
+        # a segment's ids are its local index plus its offset in the vocabulary, chip and segment
+        self.segments = int(os.environ.get("V41_SAMPLER_SEGMENTS", "10"))
+        self.seg_width = per_chip // self.segments
+        assert per_chip % self.segments == 0 and self.seg_width % 32 == 0, (per_chip, self.segments)
+        if self.exact:
+            seg = (torch.arange(ROWS * self.segments) % self.segments * self.seg_width).view(1, 1, -1, 1)
+            seg_offsets = (offsets[:, :, :1, :1] * per_chip + seg).expand(self.tp, 1, ROWS * self.segments, 32)
+            self.seg_offsets = ttnn.from_torch(
+                seg_offsets.to(torch.int32).contiguous(),
+                device=mesh_device,
+                dtype=ttnn.int32,
+                layout=ttnn.TILE_LAYOUT,
+                mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, (self.sp, self.tp), dims=(None, 0)),
+            )
         self.seeded = False
         self.debug = None  # a dict: the last call keeps clones of its logits, candidates and ids (tests)
 
@@ -342,19 +356,29 @@ class DeviceSampler:
 
     def exact_candidates(self, logits):
         """``logits`` ``[1, 1, ROWS, vocab/tp]`` fp32 tiled per chip (not consumed) -> (values, ids), each
-        ``[1, 1, ROWS, 128]`` fp32 tiled: every row's top-128 candidates in fp32 (each TP chip's top-32 of its shard,
-        stable on ties: the lowest index first) and their global ids as fp32 (exact: the vocabulary is under 2^24),
-        the same on the TP chips of a rank."""
-        try:
+        ``[1, 1, ROWS, 128]`` fp32 tiled: every row's top-128 candidates in fp32 (each TP chip's top-32 of its shard)
+        and their global ids as fp32 (exact: the vocabulary is under 2^24), the same on the TP chips of a rank.
+
+        A chip's fp32 top-32 is taken in two stages: the row cut into ``segments`` segments
+        (``[ROWS, vocab/tp]`` reshaped to ``[ROWS x segments, vocab/tp / segments]``), each segment's top-32, then the
+        top-32 of their union with the global ids as labels. The top-32 of the union of the segments' top-32 is the
+        row's, so the values are the row's top-32 bit for bit (the fp32 top-k keeps the bits); only the order among
+        exactly equal fp32 values is the network's. One stage over the 32,320-wide shard cost 9.0 ms traced (stable),
+        ten segments 0.75. ``V41_SAMPLER_SEGMENTS=1`` is the single stage."""
+        if self.segments == 1:
             values, indices = ttnn.topk(logits, 32, dim=-1, largest=True, sorted=True, stable=self.topk_stable)
-        except RuntimeError as e:  # the stable network refused on this input: ties are then the network's order
-            if not self.topk_stable:
-                raise
-            logger.warning(f"DeviceSampler: the stable fp32 top-k refused ({e}); falling back to the unstable one")
-            self.topk_stable = False
-            values, indices = ttnn.topk(logits, 32, dim=-1, largest=True, sorted=True, stable=False)
-        ids = ttnn.add(ttnn.typecast(indices, ttnn.int32), self.vocab_offsets)
-        ttnn.deallocate(indices)
+            ids = ttnn.add(ttnn.typecast(indices, ttnn.int32), self.vocab_offsets)
+            ttnn.deallocate(indices)
+        else:
+            rows = ttnn.reshape(logits, (1, 1, ROWS * self.segments, self.seg_width))
+            v, i = ttnn.topk(rows, 32, dim=-1, largest=True, sorted=True, stable=False)
+            seg_ids = ttnn.add(ttnn.typecast(i, ttnn.int32), self.seg_offsets)
+            ttnn.deallocate(i)
+            v = ttnn.reshape(v, (1, 1, ROWS, 32 * self.segments))
+            seg_ids = ttnn.reshape(seg_ids, (1, 1, ROWS, 32 * self.segments))
+            values, ids = ttnn.topk(v, 32, dim=-1, largest=True, sorted=True, indices_tensor=seg_ids)
+            for x in (v, seg_ids):
+                ttnn.deallocate(x)
         ids = ttnn.typecast(ids, ttnn.float32)
         values = self.ccl.tp_all_gather(values, dim=3)
         ids = self.ccl.tp_all_gather(ids, dim=3)

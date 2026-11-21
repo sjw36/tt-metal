@@ -316,6 +316,7 @@ def test_v41_pp4_exact_sampler(mesh_device, device_params):
             t = _rows_tensor(stage, logits)
             args = _settings_inputs(sp, 0, 1.0, 1.0)  # T 1, no nucleus on every row: the sweep's sampling
             every = {(r, u): (32, 1.0, 1.0) for r in range(sp) for u in range(ROWS)}
+            exact.draws.record = False  # the step's draw records nothing (recording took 5 ms)
             for mode in ("kernel", "exact"):
                 s = exact if mode == "exact" else _sampler(stage, "kernel", 11)
                 b = _buffers(stage, s, sp, *args)

@@ -69,6 +69,34 @@ def exact_probs(values: torch.Tensor, ids: torch.Tensor, k: torch.Tensor, p: tor
     return probs, i, nucleus
 
 
+def exact_draw_np(values, ids, k, p, temperature, u):
+    """``exact_probs`` and ``exact_draw`` in numpy (the host draw of the step: no torch thread pool on tensors of a
+    few rows; 0.065 ms for 4 rows against 0.18, equal to the torch form to 2e-16 and token for token):
+    arrays ``[n, W]`` / ``[n]`` -> (tokens ``[n]``, probs ``[n, 32]``, ids ``[n, 32]``, nucleus ``[n]``)."""
+    import numpy as np
+
+    v = np.asarray(values, dtype=np.float64)
+    i = np.asarray(ids, dtype=np.int64)
+    by_id = np.argsort(i, axis=-1, kind="stable")
+    v, i = np.take_along_axis(v, by_id, 1), np.take_along_axis(i, by_id, 1)
+    by_value = np.argsort(-v, axis=-1, kind="stable")[:, :CANDIDATES]
+    v, i = np.take_along_axis(v, by_value, 1), np.take_along_axis(i, by_value, 1)
+    k = np.asarray(k, dtype=np.int64)
+    k = np.where(k <= 0, TOPK_MAX, np.clip(k, 1, TOPK_MAX))
+    col = np.arange(CANDIDATES)[None, :]
+    in_k = col < k[:, None]
+    scaled = v / np.asarray(temperature, dtype=np.float64)[:, None]
+    w = np.where(in_k, np.exp(scaled - scaled[:, :1]), 0.0)
+    probs = w / w.sum(-1, keepdims=True)
+    over = (np.cumsum(probs, -1) > np.asarray(p, dtype=np.float64)[:, None]) & in_k
+    nucleus = np.where(over.any(-1), over.argmax(-1) + 1, k)
+    probs = np.where(col < nucleus[:, None], probs, 0.0)
+    probs = probs / probs.sum(-1, keepdims=True)
+    hit = np.cumsum(probs, -1) > np.asarray(u, dtype=np.float64)[:, None]
+    c = np.where(hit.any(-1), hit.argmax(-1), nucleus - 1)
+    return i[np.arange(len(c)), c], probs, i, nucleus
+
+
 def exact_draw(probs: torch.Tensor, nucleus: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
     """``exact_probs``' probabilities and nucleus, ``u`` ``[n]`` in [0, 1) -> the drawn column ``[n]``: the first
     whose cumulative probability exceeds ``u``, the nucleus' last if none does (``spec_sample.draw``)."""
@@ -110,10 +138,12 @@ class ExactDraws:
             k = torch.tensor([self.rows[key][0] for key in keys], dtype=torch.int64)
             p = torch.tensor([self.rows[key][1] for key in keys], dtype=torch.float64)
             t = torch.tensor([self.rows[key][2] for key in keys], dtype=torch.float64)
-            probs, cand, nucleus = exact_probs(values[r, u_], ids[r, u_], k, p, t)
             u = torch.rand(len(keys), generator=self.gen, dtype=torch.float64)
-            col = exact_draw(probs, nucleus, u)
-            token = cand[torch.arange(len(keys)), col]
+            tok, probs, cand, nucleus = exact_draw_np(
+                values[r, u_].numpy(), ids[r, u_].numpy(), k.numpy(), p.numpy(), t.numpy(), u.numpy()
+            )
+            token = torch.from_numpy(tok)
+            probs, cand, nucleus = torch.from_numpy(probs), torch.from_numpy(cand), torch.from_numpy(nucleus)
             if not self.audit:
                 out[r, u_] = token
             if self.record:
