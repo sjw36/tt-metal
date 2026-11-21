@@ -467,11 +467,11 @@ class EpFfnDecode(EpFfnPipe):
     returns them to the combine. The work is passes of (local expert, 32-row block of its count): the x senders
     read the block's rows of their stripe from the region and their compute tilizes them (the LLK; bf16 moved, not
     rounded); core 0 multicasts the tile row once a pass; the weights are streamed once a pass; the output tiles
-    are packed bfp8. The x row is multicast to the gate / up cores only (320 KB of bf16 to 72 cores a pass), and
-    the readers push a pass's weight blocks before they wait for its row, so the compute, not the reader, waits for
-    the row and catches up on the blocks (the row's path is ~10 us a pass; waited for by every reader it was the
-    whole gap between 70.7 and the probe pipe's 53.1 us an expert). A bfp8 row (half the
-    bytes) came out garbage from the tilize under the fp32 destination and is not used. Each output element's
+    are packed bfp8. The x row goes to the gate / up cores only, each sender multicasting its own tilized stripe
+    there and raising a flag (core 0 only collects the cores' releases of the previous row): with core 0 multicasting
+    the whole row every pass, a worker's NoC port held the row for 17 us a pass and the step followed it (70.7
+    against the probe pipe's 53.1 us an expert). A bfp8 row (half the bytes) came out garbage
+    from the tilize under the fp32 destination and is not used. Each output element's
     arithmetic is :class:`C1FfnMatvec`'s (fp32 accumulation over the whole K from bf16 x), not the grouped op's:
     argmax-equal is the bar. Runs with
     ``V41_EP_FFN_NOC=split`` only (the measured arm). ``rows``: the dispatch buffer's rows (a multiple of 32).
@@ -514,6 +514,9 @@ class EpFfnDecode(EpFfnPipe):
         assert full_rows > 0, (ngu_cores, self.gx)
         mc1_y1 = noc(0, full_rows - 1).y
         mc2 = [noc(part - 1, full_rows).x, noc(0, full_rows).y, part] if part > 0 else [0, 0, 0]
+        assert self.X_SENDERS <= self.gx, "the senders are the first grid row"
+        snd_x1 = noc(self.X_SENDERS - 1, 0).x
+        SEM_STRIPE0 = 6  # the senders' stripe flags: ids 6 .. 6 + X_SENDERS - 1
         rd, wr, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for c in self.per_core:
             cx, cy = c["xy"]
@@ -534,6 +537,7 @@ class EpFfnDecode(EpFfnPipe):
                 + self.rect
                 + [0, 1, 2, 3, 4, 5, c["x_sender"], c["x_first"], mc1_y1]
                 + mc2
+                + [SEM_STRIPE0, snd_x1]
                 + self.waddr
             )
             wr[cx][cy] = args
@@ -593,7 +597,10 @@ class EpFfnDecode(EpFfnPipe):
             cb(cb_xt, bf16, self.X_PER_SENDER, X_TILE),  # the tilized strip, on its way to core 0
             cb(cb_out, bfp8, 4, self.OUT_TILE),
         ]
-        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=self.cores, initial_value=0) for i in range(6)]
+        sems = [
+            ttnn.SemaphoreDescriptor(id=i, core_ranges=self.cores, initial_value=0)
+            for i in range(SEM_STRIPE0 + self.X_SENDERS)
+        ]
         ttnn.generic_op(
             [x_rm, counts, self.table, region, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
         )
