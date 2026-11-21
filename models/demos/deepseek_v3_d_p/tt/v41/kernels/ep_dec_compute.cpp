@@ -10,9 +10,8 @@
 // **bfp8** to the writer (the combine reads bfp8 tiles at the expert regions). Two things are new: the x row is
 // popped after every pass's gate / up (the reader loads the next pass's row behind it), and on the X_SENDERS cores
 // the next pass's 32-row strip of this sender's stripe is tilized (``cb_xrm``, row-major bf16, 32 rows of
-// X_PER_SENDER tiles -> ``cb_xt``, bfp8) between the pass's gate / up and its down. The x row the matmul reads is
-// bfp8, as the grouped op's is; the arithmetic of every output element is otherwise c1_ffn_compute.cpp's. One
-// mailbox word (the pass count) goes from
+// X_PER_SENDER tiles -> ``cb_xt``) between the pass's gate / up and its down. The arithmetic of every output
+// element is c1_ffn_compute.cpp's; the tilize moves bf16 values. One mailbox word (the pass count) goes from
 // UNPACK, which reads the scratch page, to MATH and PACK.
 //
 // compile_time_args = [cb_x, cb_gate, cb_up, cb_down, cb_act, cb_actf, cb_scr, cb_done, cb_out, EPC, E, KT, NT_GU,

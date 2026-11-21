@@ -21,11 +21,12 @@
 //   never wait for it; it is waited for at the top of pass q + 1 (the compute pops x right after a pass's gate / up
 //   matmuls).
 //   The output is bfp8 TILE rows at the same regions (the writer: tile row region / 32 + i), the combine's input.
-//   The x row travels as bfp8 (the senders' tilize packs it, as the grouped op's own tilize of x does: 174 KB a
-//   pass), and only to the NGU_CORES gate / up cores (two rectangles: the full grid rows and the partial one);
-//   the first run multicast 320 KB of bf16 to all 130 cores every pass, 41.6 MB of NoC delivery beside the 20 MB of
-//   weights, and cost 17 us an expert. PROBE bit 4 (``xonce``, wrong outputs): the row is loaded for the first pass
-//   only, a timing probe of the x path.
+//   The x row goes only to the NGU_CORES gate / up cores (two rectangles: the full grid rows and the partial one),
+//   and a pass's gate / up blocks are pushed to the compute BEFORE the pass's row is waited for (step 1, then x_wait):
+//   the compute waits for the row on its CB and catches up on the blocks, where a reader that waited first idled the
+//   compute for the row's ~10 us path every pass (the first runs: 70.7 us an expert against the probe pipe's 53.1;
+//   with PROBE bit 4, ``xonce``, the row loaded for the first pass only, wrong outputs, 53.0: the x path is the whole
+//   gap). A bfp8 row (half the bytes) came out garbage from the senders' tilize under the fp32 destination; bf16.
 //
 // compile_time_args = ep_ffn_reader.cpp's 32, then [cb_xrm, cb_xt, X_ROW_BYTES, NPASS_MAX, cb_out, OUT_TILE,
 //                      TensorAccessorArgs(x)..., (gate)..., (up)..., (down)..., (counts)..., (idx)..., (region)...,
@@ -316,14 +317,10 @@ void kernel_main() {
     }
     x_fetch(0);
     x_load(0);
-    x_wait(0);
 
     for (uint32_t p = 0; p < n_pass; ++p) {
         const uint32_t l = pl[p];
-        if (p > 0 && !XONCE) {
-            x_wait(p);
-        }
-        // 1. the pass's gate / up land: to the compute block by block
+        // 1. the pass's gate / up land: to the compute block by block (before the row: the compute waits for it)
         if (my_ngu != NONE) {
             for (uint32_t b = 0; b < NB_GU; ++b) {
                 noc_async_read_barrier_with_trid(TRID_GU + b);
@@ -341,6 +338,10 @@ void kernel_main() {
         // 2'. the next pass's rows of this sender's stripe (the compute tilizes them after this pass's gate / up)
         if (p + 1 < n_pass && !XONCE) {
             x_fetch(p + 1);
+        }
+        // 2''. the pass's row (loaded at step 7 of the pass before, or in the prologue)
+        if (p == 0 || !XONCE) {
+            x_wait(p);
         }
         // 3. / 4. this core's activated tile to core 0, then the next pass's gate / up before the gather
         if (my_ngu != NONE) {

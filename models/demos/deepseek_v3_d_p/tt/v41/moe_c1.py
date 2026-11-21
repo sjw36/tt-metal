@@ -467,10 +467,13 @@ class EpFfnDecode(EpFfnPipe):
     returns them to the combine. The work is passes of (local expert, 32-row block of its count): the x senders
     read the block's rows of their stripe from the region and their compute tilizes them (the LLK; bf16 moved, not
     rounded); core 0 multicasts the tile row once a pass; the weights are streamed once a pass; the output tiles
-    are packed bfp8. The x row is bfp8 too (the tilize packs it, as the grouped op's own tilize of x does) and is
-    multicast to the gate / up cores only: 174 KB to 72 cores a pass, where the first run sent 320 KB of bf16 to all
-    130 and paid 17 us an expert for it. Each output element's arithmetic is otherwise :class:`C1FfnMatvec`'s (fp32
-    accumulation over the whole K), not the grouped op's: argmax-equal is the bar. Runs with
+    are packed bfp8. The x row is multicast to the gate / up cores only (320 KB of bf16 to 72 cores a pass), and
+    the readers push a pass's weight blocks before they wait for its row, so the compute, not the reader, waits for
+    the row and catches up on the blocks (the row's path is ~10 us a pass; waited for by every reader it was the
+    whole gap between 70.7 and the probe pipe's 53.1 us an expert). A bfp8 row (half the
+    bytes) came out garbage from the tilize under the fp32 destination and is not used. Each output element's
+    arithmetic is :class:`C1FfnMatvec`'s (fp32 accumulation over the whole K from bf16 x), not the grouped op's:
+    argmax-equal is the bar. Runs with
     ``V41_EP_FFN_NOC=split`` only (the measured arm). ``rows``: the dispatch buffer's rows (a multiple of 32).
     Timing probe ``xonce`` (``V41_DECODE_C1_FFN_PROBE``, wrong outputs): the first pass's row for every pass."""
 
@@ -500,7 +503,7 @@ class EpFfnDecode(EpFfnPipe):
         out = ttnn.allocate_tensor_on_device(
             ttnn.Shape([self.rows, self.hidden]), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
         )
-        X_TILE, RM_TILE, W_TILE, ACT_TILE = 1088, 2048, 576, 2048  # x as bfp8; the row-major strips bf16
+        X_TILE, RM_TILE, W_TILE, ACT_TILE = 2048, 2048, 576, 2048
         cb_x, cb_gate, cb_up, cb_down, cb_act, cb_actf, cb_scr, cb_done, cb_stage = range(9)
         cb_xrm, cb_xt, cb_out = 9, 10, 16
         # the x multicast's two rectangles over the gate / up cores (row-major core i < NGU_CORES): the whole grid
@@ -577,7 +580,7 @@ class EpFfnDecode(EpFfnPipe):
 
         bf16, bfp4, bfp8, u32 = ttnn.bfloat16, ttnn.bfloat4_b, ttnn.bfloat8_b, ttnn.uint32
         cbs = [
-            cb(cb_x, bfp8, self.KT, X_TILE),
+            cb(cb_x, bf16, self.KT, X_TILE),
             cb(cb_gate, bfp4, self.RING_GU * self.BLK_GU * self.tpc, W_TILE),
             cb(cb_up, bfp4, self.RING_GU * self.BLK_GU * self.tpc, W_TILE),
             cb(cb_down, bfp4, self.RING_D * self.BLK_D * 2, W_TILE),
@@ -587,7 +590,7 @@ class EpFfnDecode(EpFfnPipe):
             cb(cb_done, u32, 2, 64),
             cb(cb_stage, bf16, self.NT_GU, ACT_TILE),
             cb(cb_xrm, bf16, 2 * self.X_PER_SENDER, RM_TILE),  # two row-major strips of this sender's stripe
-            cb(cb_xt, bfp8, self.X_PER_SENDER, X_TILE),  # the tilized strip (bfp8), on its way to core 0
+            cb(cb_xt, bf16, self.X_PER_SENDER, X_TILE),  # the tilized strip, on its way to core 0
             cb(cb_out, bfp8, 4, self.OUT_TILE),
         ]
         sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=self.cores, initial_value=0) for i in range(6)]
