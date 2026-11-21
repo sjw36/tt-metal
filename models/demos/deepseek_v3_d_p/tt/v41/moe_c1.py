@@ -575,7 +575,11 @@ class EpFfnDecode(EpFfnPipe):
             + [cb_xrm, cb_xt, self.hidden * 2, self.npass_max, cb_out, self.OUT_TILE]
             + _accessors(x_rm, self.routed.gate_projs[0], self.routed.up_projs[0], self.routed.down_projs[0])
             + _accessors(counts, self.table, region, out)
-            + ([self.stationary[0], self.stationary[1], cb_P, cb_yx] + _accessors(gathered) if sta else [])
+            + (
+                [self.stationary[0], self.stationary[1], cb_P, cb_yx, int(gathered.shape[-1])] + _accessors(gathered)
+                if sta
+                else []
+            )
         )
         kernels = [
             ttnn.KernelDescriptor(

@@ -25,7 +25,7 @@
 //   activation gather), one pass streaming the expert once.
 //
 // compile_time_args = ep_dec_reader.cpp's 38, TensorAccessorArgs(x)..., (gate)..., (up)..., (down)..., (counts)...,
-//                      (idx)..., (region)..., (out)..., then [GH, GROWS, cb_P, cb_yx, TensorAccessorArgs(gidx)...]
+//                      (idx)..., (region)..., (out)..., then [GH, GROWS, cb_P, cb_yx, K, TensorAccessorArgs(gidx)...]
 // runtime args      = ep_dec_reader.cpp's (mc1_y1, mc2_x1, mc2_y, mc2_n at 23 .. 26, the weights from 27), then
 //                      gidx_addr after the weights
 
@@ -112,7 +112,8 @@ void kernel_main() {
     constexpr uint32_t GH = get_compile_time_arg_val(STA);         // chips in the gather (the column's SP ranks)
     constexpr uint32_t GROWS = get_compile_time_arg_val(STA + 1);  // rows a chip (the decode MoE's tile)
     constexpr uint32_t cb_P = get_compile_time_arg_val(STA + 2);
-    constexpr auto gidx_args = TensorAccessorArgs<STA + 4>();
+    constexpr uint32_t K = get_compile_time_arg_val(STA + 4);  // ids a token (the gathered tiles' columns)
+    constexpr auto gidx_args = TensorAccessorArgs<STA + 5>();
     constexpr uint32_t GTPC = GROWS / 32;  // index tiles a chip
     static_assert(GROWS % 32 == 0 && GH * 16 <= 32, "the column's live tokens fit one 32-row tile: 16 a chip");
     const uint32_t gidx_addr = get_arg_val<uint32_t>(WADDR + 3 * EPC);
