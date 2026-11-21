@@ -55,7 +55,7 @@ import torch
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand
 from models.demos.deepseek_v3_d_p.tt.v41.attention import TOPK_ALIGN, TtV41Attention
-from models.demos.deepseek_v3_d_p.tt.v41.batch_decode import ROWS, DeviceSampler, TtV41BatchDecoder
+from models.demos.deepseek_v3_d_p.tt.v41.batch_decode import ROWS, TtV41BatchDecoder
 from models.demos.deepseek_v3_d_p.tt.v41.head_layout import o_heads, q_heads
 from models.demos.deepseek_v3_d_p.tt.v41.indexer import CandidateBlocks, DecodePins, TtV41Indexer, _gather_cols
 from models.demos.deepseek_v3_d_p.tt.v41.indexer_kernels import range_scores, split_geometry
@@ -461,6 +461,7 @@ class TtV41VerifyDecoder(TtV41BatchDecoder):
             ints["k"] = torch.ones(sp, ROWS, dtype=torch.int32)
             floats["p"] = torch.zeros(sp, ROWS, dtype=torch.float32)
             floats["temp"] = torch.ones(sp, ROWS, dtype=torch.float32)
+            exact_rows = {}  # V41_SAMPLER=exact: the sampled rows drawn on the host (DeviceSampler.read_rows)
             for slot, (sk, sp_, st) in (sampling or {}).items():
                 if slot not in tokens or st <= 0:
                     continue
@@ -468,6 +469,8 @@ class TtV41VerifyDecoder(TtV41BatchDecoder):
                 for row in self.rows[slot]:
                     ints["k"][r, row] = max(1, min(int(sk), 32)) if sk > 0 else 32
                     floats["p"][r, row], floats["temp"][r, row] = float(sp_), 1.0 / float(st)
+                    exact_rows[(r, row)] = (int(ints["k"][r, row]), float(sp_), float(st))
+            self.sampler.set_rows(exact_rows)
         ints.update((k, v) for k, v in pre["ints"].items() if k not in ints)
         tick("tokens")
         inputs = self.packer.pack(ints, floats, pre["rope"], pre["visible"], pre["wide"])
@@ -557,7 +560,7 @@ class TtV41VerifyDecoder(TtV41BatchDecoder):
                 for layer, x in capture.blocks:
                     self.on_block(layer, x)
         t6 = time.time()
-        read = DeviceSampler.rows_to_host(logits).tolist()  # [sp][32 (+ 32 drafts)]: one conversion, not 128
+        read = self.sampler.read_rows(logits).tolist()  # [sp][32 (+ 32 drafts)]: one conversion, not 128
         out = {slot: [read[slot // self.users][r] for r in rows] for slot, rows in self.rows.items()}
         self.drafts = {}
         if self.draft_layout is not None:
@@ -649,6 +652,8 @@ class TtV41VerifyDecoder(TtV41BatchDecoder):
         logits, _ = model.head(final, 0)
         ids = self.sampler.sample(logits, self.inputs)  # [1, 1, 1, ROWS]: the rows' argmaxes
         if self.draft_layout is not None:
+            # the fused draft reads the device's ids: under V41_SAMPLER=exact a sampled row's token is the host's
+            assert not self.sampler.exact, "V41_SAMPLER=exact draws on the host: the fused draft call is not exact"
             drafts = self.drafter.fused_draft(self.taps, ids, self.inputs, self.draft_rows, self.draft_layout[0])
             ids = ttnn.concat([ids, drafts], dim=3)  # [1, 1, 1, 64]
         return self.sampler.gather(ids)

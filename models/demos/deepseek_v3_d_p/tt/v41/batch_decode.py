@@ -34,6 +34,7 @@ import time
 from dataclasses import dataclass
 
 import torch
+from loguru import logger
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand
@@ -42,6 +43,9 @@ from models.demos.deepseek_v3_d_p.tt.v41.attention import TOPK_ALIGN, TtV41Atten
 from models.demos.deepseek_v3_d_p.tt.v41.cache import V41PrefillState
 from models.demos.deepseek_v3_d_p.tt.v41.decode import MOE_ROWS, ROWS, TtV41Decoder
 from models.demos.deepseek_v3_d_p.tt.v41.decode_norm import DECODE_NORM, DecodeRmsNorm
+from models.demos.deepseek_v3_d_p.tt.v41.exact_sampler import GATHERED
+from models.demos.deepseek_v3_d_p.tt.v41.exact_sampler import MODE as SAMPLER_MODE
+from models.demos.deepseek_v3_d_p.tt.v41.exact_sampler import PACKED, ExactDraws
 from models.demos.deepseek_v3_d_p.tt.v41.flash_sdpa import FlashSdpa
 from models.demos.deepseek_v3_d_p.tt.v41.head_layout import o_heads, q_heads
 from models.demos.deepseek_v3_d_p.tt.v41.indexer import CandidateBlocks, DecodePins, TtV41Indexer
@@ -284,13 +288,25 @@ class DeviceSampler:
     gathered over SP. The cores' random generators are seeded once (``ttnn.manual_seed``; random seeds, or the
     per-row seeds derived from ``seed`` / ``V41_SAMPLE_SEED`` so that two processes draw the same stream,
     as a comparison needs); the captured sampling (seed None) leaves them running, so replays draw fresh numbers.
-    The seeds are replicated over the mesh: the same row index on every rank draws the same uniform."""
+    The seeds are replicated over the mesh: the same row index on every rank draws the same uniform.
+
+    ``V41_SAMPLER=exact`` (``mode``):
+    the step also takes each TP chip's fp32 top-32 of its logits (no typecast), gathered into
+    every row's 128 fp32 candidates, and returns them with the kernel's ids in one fp32 tile a rank; ``read_rows``
+    draws every sampled row on the host from ``spec_sample.served_probs``' law (``tt/v41/exact_sampler.py``) and keeps
+    the kernel's id on every other row (the argmax rows bit for bit). ``audit``: the same graph and read, the kernel's
+    ids on every row, the exact law recorded beside them. ``kernel`` (the default): the step as it was."""
 
     SEED = "V41_SAMPLE_SEED"  # an integer: reproducible draws (unset or 0: random seeds)
 
-    def __init__(self, mesh_device, config, ccl, gather_sp, seed: int | None = None):
+    def __init__(self, mesh_device, config, ccl, gather_sp, seed: int | None = None, mode: str | None = None):
         self.mesh_device, self.ccl, self.gather_sp = mesh_device, ccl, gather_sp
         self.seed = int(os.environ.get(self.SEED, "0")) if seed is None else seed
+        self.mode = SAMPLER_MODE if mode is None else mode
+        assert self.mode in ("kernel", "exact", "audit"), self.mode
+        self.exact = self.mode != "kernel"
+        self.draws = ExactDraws(self.seed, audit=self.mode == "audit") if self.exact else None
+        self.topk_stable = True  # the fp32 top-k's tie order: the lowest index first (served_probs' order)
         self.sp, self.tp = tuple(mesh_device.shape)
         per_chip = config.VOCAB_SIZE // self.tp
         offsets = torch.arange(self.tp, dtype=torch.int32).view(self.tp, 1, 1, 1).expand(self.tp, 1, ROWS, 32)
@@ -324,6 +340,26 @@ class DeviceSampler:
         indices = ttnn.to_layout(self.ccl.tp_all_gather(indices, dim=3), ttnn.ROW_MAJOR_LAYOUT)
         return values, indices
 
+    def exact_candidates(self, logits):
+        """``logits`` ``[1, 1, ROWS, vocab/tp]`` fp32 tiled per chip (not consumed) -> (values, ids), each
+        ``[1, 1, ROWS, 128]`` fp32 tiled: every row's top-128 candidates in fp32 (each TP chip's top-32 of its shard,
+        stable on ties: the lowest index first) and their global ids as fp32 (exact: the vocabulary is under 2^24),
+        the same on the TP chips of a rank."""
+        try:
+            values, indices = ttnn.topk(logits, 32, dim=-1, largest=True, sorted=True, stable=self.topk_stable)
+        except RuntimeError as e:  # the stable network refused on this input: ties are then the network's order
+            if not self.topk_stable:
+                raise
+            logger.warning(f"DeviceSampler: the stable fp32 top-k refused ({e}); falling back to the unstable one")
+            self.topk_stable = False
+            values, indices = ttnn.topk(logits, 32, dim=-1, largest=True, sorted=True, stable=False)
+        ids = ttnn.add(ttnn.typecast(indices, ttnn.int32), self.vocab_offsets)
+        ttnn.deallocate(indices)
+        ids = ttnn.typecast(ids, ttnn.float32)
+        values = self.ccl.tp_all_gather(values, dim=3)
+        ids = self.ccl.tp_all_gather(ids, dim=3)
+        return values, ids
+
     def __call__(self, logits, buffers: dict):
         """``logits`` ``[1, 1, ROWS, vocab/tp]`` fp32 tiled per chip (consumed) -> the sampled ids of every rank's
         rows on every chip (``to_host`` reads them)."""
@@ -334,6 +370,7 @@ class DeviceSampler:
         rank's TP chips)."""
         if self.debug is not None:
             self.debug["logits"] = ttnn.clone(logits)
+        exact = self.exact_candidates(logits) if self.exact else None  # before ``candidates`` consumes the logits
         values, indices = self.candidates(logits)
         if self.debug is not None:
             self.debug["values"], self.debug["indices"] = values, indices
@@ -358,14 +395,44 @@ class DeviceSampler:
         ids = ttnn.sampling(values, indices, buffers["k"], buffers["p"], buffers["temp"])
         if self.debug is not None:
             self.debug["ids"] = ids
-        return ids
+        if exact is None:
+            return ids
+        # exact / audit: one fp32 tile a rank, row u: its 128 candidate values, their 128 ids, the kernel's 32 ids
+        # (every row the rank's row of ids, as ``gather`` lays them out)
+        kernel = ttnn.typecast(ttnn.to_layout(ttnn.concat([ids] * ROWS, dim=2), ttnn.TILE_LAYOUT), ttnn.float32)
+        packed = ttnn.concat([exact[0], exact[1], kernel], dim=3)
+        for t in (*exact, kernel):
+            ttnn.deallocate(t)
+        return packed
 
     def gather(self, row):
         """A rank's row ``[1, 1, 1, W]`` uint32 row-major (``W`` a multiple of 32) -> one tile per rank gathered over
         SP: ``[1, 1, sp * 32, W]`` uint32 tiled, rows ``[r * 32, (r + 1) * 32)`` rank r's row, every row the same
-        (the 128-byte row of ids gathered by all_gather_async arrived on the other ranks' chips as stale memory)."""
+        (the 128-byte row of ids gathered by all_gather_async arrived on the other ranks' chips as stale memory).
+        Under ``V41_SAMPLER=exact`` / ``audit`` ``sample`` returns the rank's packed fp32 tile ``[1, 1, ROWS, PACKED]``,
+        gathered as it is."""
+        if self.exact and int(row.shape[2]) == ROWS and int(row.shape[3]) == PACKED:
+            return self.gather_sp(row, dim=2)
         tile = ttnn.to_layout(ttnn.concat([row] * ROWS, dim=2), ttnn.TILE_LAYOUT)
         return self.gather_sp(tile, dim=2)
+
+    def read_rows(self, gathered) -> torch.Tensor:
+        """``gather``'s result -> ``[sp, W]`` int64, rank r's row (``rows_to_host``); under ``V41_SAMPLER=exact`` the
+        packed tile's kernel ids with every sampled row (``draws.set_rows``) drawn on the host from the read fp32
+        candidates in the kernel's place. A tile that is not the packed one (a stage before the last) reads as
+        ``rows_to_host``."""
+        if not self.exact or int(gathered.shape[-1]) != PACKED:
+            return DeviceSampler.rows_to_host(gathered)
+        t = ttnn.to_torch(ttnn.get_device_tensors(gathered)[0])[0, 0].to(torch.float64)  # [sp * ROWS, PACKED]
+        t = t.view(-1, ROWS, PACKED)
+        values, ids = t[:, :, :GATHERED], t[:, :, GATHERED : 2 * GATHERED].round().to(torch.int64)
+        kernel = t[:, 0, 2 * GATHERED :].round().to(torch.int64)  # [sp, ROWS]
+        return self.draws.draw(values, ids, kernel)
+
+    def set_rows(self, rows: dict) -> None:
+        """The step's sampled rows (rank, tile row) -> (k, p, temperature) for ``read_rows`` (exact / audit)."""
+        if self.exact:
+            self.draws.set_rows(rows)
 
     @staticmethod
     def to_host(gathered) -> torch.Tensor:
@@ -744,12 +811,15 @@ class TtV41BatchDecoder(TtV41Decoder):
             k = torch.ones(sp * ROWS, dtype=torch.int32)
             p = torch.zeros(sp * ROWS, dtype=torch.float32)
             temp = torch.ones(sp * ROWS, dtype=torch.float32)
+            exact_rows = {}  # V41_SAMPLER=exact: the sampled rows drawn on the host (DeviceSampler.read_rows)
             for slot, (sk, sp_, st) in (sampling or {}).items():
                 r, u = divmod(slot, users)
                 i = r * ROWS + u
                 if st <= 0:
                     continue  # argmax
                 k[i], p[i], temp[i] = max(1, min(int(sk), 32)) if sk > 0 else 32, float(sp_), 1.0 / float(st)
+                exact_rows[(r, u)] = (int(k[i]), float(sp_), float(st))
+            self.sampler.set_rows(exact_rows)
             if packed:
                 ints["k"], floats["p"], floats["temp"] = k.view(sp, ROWS), p.view(sp, ROWS), temp.view(sp, ROWS)
             else:
@@ -911,7 +981,7 @@ class TtV41BatchDecoder(TtV41Decoder):
 
     def _tokens_to_host(self, ids, tokens: dict[int, int]) -> dict[int, int]:
         """The gathered sampled ids -> slot -> token id."""
-        row = DeviceSampler.to_host(ids)
+        row = self.sampler.read_rows(ids).reshape(-1)
         return {slot: int(row[(slot // self.users) * ROWS + slot % self.users]) for slot in tokens}
 
     def _logits_to_host(self, logits, tokens: dict[int, int]) -> dict[int, torch.Tensor]:

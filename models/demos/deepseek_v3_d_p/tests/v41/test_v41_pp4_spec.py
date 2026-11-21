@@ -113,6 +113,11 @@ RESIDENTS = int(os.environ.get("V41_PP4_RESIDENTS", 0))  # 0: every slot (2 x US
 SESSIONS = int(os.environ.get("V41_PP4_SESSIONS", 1))
 STEADY_END = int(os.environ.get("V41_PP4_STEADY_END", 32))
 PASS = os.environ.get("V41_PP4_PASS", "sync")
+# V41_PP4_SAMPLE="k,p,T": every live row sampled
+# with those parameters instead of the argmax (the sync pass only: the queued pass stages argmax inputs); with
+# V41_SAMPLER=exact or audit and V41_SAMPLER_RECORD=1 the committed tokens are tallied against the exact law
+SAMPLE = tuple(float(x) for x in os.environ["V41_PP4_SAMPLE"].split(",")) if os.environ.get("V41_PP4_SAMPLE") else None
+assert SAMPLE is None or PASS == "sync", "V41_PP4_SAMPLE needs V41_PP4_PASS=sync"
 assert PASS in ("sync", "queued"), f"V41_PP4_PASS must be sync or queued, not {PASS!r}"
 assert SESSIONS >= 1 and STEADY_END > 4, (SESSIONS, STEADY_END)
 TRACE_REGION_MB = int(os.environ.get("V41_PP4_TRACE_REGION_MB", TRACE_REGION // (1024 * 1024)))
@@ -289,6 +294,9 @@ def test_v41_pp4_spec(mesh_device, device_params):
         def serial_pass(g: list, step_tokens: dict) -> tuple[dict, dict]:
             if PASS == "queued" and all(dec.trace and dec.variant(step_tokens) in dec.captures for dec in g):
                 return queued_pass(g, step_tokens)
+            sampling = None
+            if SAMPLE is not None:
+                sampling = {slot: (int(SAMPLE[0]), SAMPLE[1], SAMPLE[2]) for slot in step_tokens}
             stage_s, hand_s, last, recv = [], [], [], None
             w0 = time.perf_counter()
             for s, dec in enumerate(g):
@@ -298,7 +306,7 @@ def test_v41_pp4_spec(mesh_device, device_params):
                     dec.candidates_in = g[s - 1].candidates_out
                 ttnn.synchronize_device(meshes[s])
                 t0 = time.perf_counter()
-                out = dec.decode(step_tokens)
+                out = dec.decode(step_tokens, sampling)
                 ttnn.synchronize_device(meshes[s])
                 stage_s.append(time.perf_counter() - t0)
                 last.append({k: dec.last[k] for k in _LAST if k in dec.last})
@@ -307,8 +315,10 @@ def test_v41_pp4_spec(mesh_device, device_params):
                     recv = pipe.carry_decode(s, dec.outb)
                     ttnn.synchronize_device(meshes[s + 1])
                     hand_s.append(time.perf_counter() - t0)
+            draws = getattr(g[-1].sampler, "draws", None) if getattr(g[-1], "sampler", None) is not None else None
             rec = {
                 "pass": "sync",
+                "host_draw_s": round(draws.last_s, 5) if draws is not None else None,
                 "stage_s": [round(x, 4) for x in stage_s],
                 "handoff_s": [round(x, 4) for x in hand_s],
                 "pass_s": round(time.perf_counter() - w0, 4),
@@ -360,6 +370,15 @@ def test_v41_pp4_spec(mesh_device, device_params):
                 "stage_last": last,
             }
             return out, rec
+
+        from models.demos.deepseek_v3_d_p.tt.v41.exact_sampler import new_tally, tally_chi2, tally_committed
+
+        law_tally = new_tally()
+
+        def tally(d3, keys) -> None:
+            draws = getattr(d3.sampler, "draws", None) if getattr(d3, "sampler", None) is not None else None
+            if SAMPLE is not None and draws is not None and draws.record:
+                tally_committed(law_tally, draws.last, keys)
 
         t_join, records = 0.0, []
         # the prefill states are made by the first prefill (before any capture) and reused by every later one, as the
@@ -414,6 +433,7 @@ def test_v41_pp4_spec(mesh_device, device_params):
                         gu = session * residents + n
                         step_tokens[slot] = int(text[prompts[gu] + PROMPT + t]) if TEACHER else cm(n)[-1]
                     out, rec = serial_pass(g, step_tokens)
+                    tally(g[-1], [divmod(where(n)[1], g[-1].users) for n in range(residents)])
                     for n in range(residents):
                         cm(n).append(int(out[where(n)[1]]))
                     rec = {"session": session, "t": t, **rec, "wall_s": round(time.perf_counter() - w0, 4)}
@@ -454,6 +474,7 @@ def test_v41_pp4_spec(mesh_device, device_params):
                             slot = slot_of[n]
                             m = real[slot]
                             a, emitted = d3.accept(blocks[slot][: 1 + m], out[slot][: 1 + m])
+                            tally(d3, [(slot // d3.users, row) for row in d3.rows[slot][: a + 1]])
                             p = d3.position(slot)
                             for dec in g:
                                 dec.commit(slot, a)
@@ -479,6 +500,9 @@ def test_v41_pp4_spec(mesh_device, device_params):
             for m in meshes:
                 ttnn.synchronize_device(m)
         result["prefill_join_s"] = round(t_join, 1)
+        if SAMPLE is not None:
+            result["sample"] = list(SAMPLE)
+            result["law_tally"] = {**law_tally, **tally_chi2(law_tally)} if law_tally["n"] else None
 
         # --- the readout ---
         # steps or rounds 4 to STEADY_END - 1 of every session (one session: records[4:32], as before)

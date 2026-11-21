@@ -32,7 +32,6 @@ import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41_flash_config import DeepSeekV41FlashConfig as C
 from models.demos.deepseek_v3_d_p.tests.v41.pp4_decode import StageDecoder, _empty
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand
-from models.demos.deepseek_v3_d_p.tt.v41.batch_decode import DeviceSampler
 from models.demos.deepseek_v3_d_p.tt.v41.decode import ROWS
 from models.demos.deepseek_v3_d_p.tt.v41.dspark_weights import DSPARK_BLOCK_SIZE
 from models.demos.deepseek_v3_d_p.tt.v41.indexer import CandidateBlocks
@@ -116,7 +115,7 @@ class StageVerifyDecoder(StageDecoder, TtV41VerifyDecoder):
         t0 = time.perf_counter()
         out = {}
         if self.is_last:
-            read = DeviceSampler.rows_to_host(self.captures[variant].logits).tolist()
+            read = self.sampler.read_rows(self.captures[variant].logits).tolist()
             out = {slot: [read[slot // self.users][r] for r in rows] for slot, rows in self.rows.items()}
         self.drafts = {}
         self.last["read_s"] = round(time.perf_counter() - t0, 4)

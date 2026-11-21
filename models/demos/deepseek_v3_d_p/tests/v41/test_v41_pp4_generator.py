@@ -62,6 +62,14 @@ SPEC_ORDER = os.environ.get("V41_PP4_GEN_SPEC_ORDER", "0") == "1"
 # against the values they were built from, after the warm-up and after each request of the order test; and every new
 # split constant logged with the number of decode captures made before it. Reads only.
 DIAG_CONSTS = os.environ.get("V41_PP4_GEN_DIAG_CONSTS", "0") == "1"
+# V41_PP4_GEN_SAMPLE="k,p,T[;k,p,T ...]" (with V41_PP4_GEN_SPEC=N):
+# the three lone requests run once greedy and then once at each setting,
+# sampled with those parameters (the plugin's device sampling_params); with V41_SAMPLER=exact or audit and
+# V41_SAMPLER_RECORD=1 every committed token of a setting is tallied against the exact law of its row
+# (tt/v41/exact_sampler.tally_*: the committed stream's law, the match rule's claim)
+GEN_SAMPLE = [
+    tuple(float(x) for x in part.split(",")) for part in os.environ.get("V41_PP4_GEN_SAMPLE", "").split(";") if part
+]
 # V41_PP4_GEN_WAVE=1:
 # the generator built with TT_V41_PP4_PREFILL_WAVE=1 (and TT_V41_PP4_PREFILL_LENGTHS; the round under
 # TT_V41_PP4_SPEC_K) driven through the same requests twice, serially (``gen.wave_on = False``, the generator's
@@ -341,15 +349,43 @@ class _Greedy:
         self.repetition_penalty = [1.0] * rows
 
 
+class _Sampled(_Greedy):
+    """The plugin's device ``sampling_params`` for ``rows`` rows sampled at (top_k, top_p, temperature)."""
+
+    def __init__(self, rows: int, k: int, p: float, temperature: float):
+        super().__init__(rows)
+        self.temperature, self.top_k, self.top_p = [temperature] * rows, [k] * rows, [p] * rows
+
+
+def _lone_tally(gen, tally) -> None:
+    """V41_PP4_GEN_SAMPLE: the last decode_forward's committed rows of slot 0 (a round's rows 0 .. a, a plain step's
+    row) into ``tally`` from stage 3's recorded draws."""
+    from models.demos.deepseek_v3_d_p.tt.v41.exact_sampler import tally_committed
+
+    d3 = gen.decoders[-1]
+    draws = getattr(d3.sampler, "draws", None)
+    if draws is None or not draws.record:
+        return
+    a = gen.last.get("accepted", 0) if gen.last.get("round") else 0
+    tally_committed(tally, draws.last, [(0, row) for row in d3.rows[0][: a + 1]])
+
+
 def _spec(gen, text, result, mesh_device):
     """V41_PP4_GEN_SPEC: the round through the plugin's contract (the module's switch)."""
     from models.demos.deepseek_v3_d_p.tt.v41.generator_vllm_pp4 import SPEC_K
 
     assert SPEC_K and gen.drafter is not None, "V41_PP4_GEN_SPEC needs TT_V41_PP4_SPEC_K"
     K = SPEC_K
+    from models.demos.deepseek_v3_d_p.tt.v41.exact_sampler import new_tally, tally_chi2
+
     try:
         reqs, committed = [], {}
-        for k, key in enumerate((31, 32, 33)):
+        runs = [(None, k, key) for k, key in enumerate((31, 32, 33))]
+        for si, setting in enumerate(GEN_SAMPLE):
+            runs += [(setting, k, 100 + 10 * si + k) for k in range(3)]
+        tallies = {setting: new_tally() for setting in GEN_SAMPLE}
+        for setting, k, key in runs:
+            params = _Greedy(1) if setting is None else _Sampled(1, int(setting[0]), setting[1], setting[2])
             start, n = k * 1024, SPEC_LEN
             tk = torch.zeros(1, n, dtype=torch.int64)
             tk[0] = text[start : start + n]
@@ -367,8 +403,10 @@ def _spec(gen, text, result, mesh_device):
                     torch.tensor([[key, 0]], dtype=torch.int32),
                     None,
                     torch.tensor([pos]),
-                    sampling_params=_Greedy(1),
+                    sampling_params=params,
                 )
+                if setting is not None:
+                    _lone_tally(gen, tallies[setting])
                 emitted = [int(t) for t in got[0].tolist() if int(t) >= 0]
                 assert 1 <= len(emitted) <= 1 + K, emitted
                 drafts = gen.take_drafts().get(0, [])
@@ -382,6 +420,7 @@ def _spec(gen, text, result, mesh_device):
             reqs.append(
                 {
                     "key": key,
+                    "sample": list(setting) if setting is not None else None,
                     "prefill_s": round(t1 - t0, 2) if steps else None,
                     "steps": len(steps),
                     "tokens": len(stream) - 1,
@@ -435,6 +474,10 @@ def _spec(gen, text, result, mesh_device):
                 "requests": reqs,
                 "committed": committed,
                 "spec_stats": gen.spec_stats,
+                "laws": {
+                    ",".join(str(x) for x in setting): ({**t, **tally_chi2(t)} if t["n"] else None)
+                    for setting, t in tallies.items()
+                },
             }
         )
         logger.info("V41_PP4_GENERATOR_RESULT " + json.dumps({k: v for k, v in result.items() if k != "committed"}))
