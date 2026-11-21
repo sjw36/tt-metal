@@ -49,7 +49,7 @@ void kernel_main() {
     constexpr uint32_t PROBE = get_compile_time_arg_val(16);  // 2 / 3: no matmuls (a timing probe, wrong output)
     constexpr uint32_t TPC = get_compile_time_arg_val(17);    // gate/up column tiles a core
     static_assert(TPC >= 1 && TPC <= 2, "gate and up of TPC columns must fit four fp32 DST tiles");
-    static_assert(EPC <= 32, "the expert mask is one word");
+    static_assert(EPC <= 64, "the expert mask is two words");
 
     DataflowBuffer xb(cb_x), gate(cb_gate), up(cb_up), down(cb_down), act(cb_act), actf(cb_actf), scr(cb_scr);
     DataflowBuffer done(cb_done), out(cb_out);
@@ -58,7 +58,8 @@ void kernel_main() {
     // the selected local experts as a bit mask, read by UNPACK (the only thread a CB wait synchronizes) and handed
     // to MATH and PACK through the mailbox: the three threads' control flow must agree, and MATH / PACK reading the
     // scratch themselves read it before the reader has filled it (the first attempt hung)
-    uint32_t mask = 0;
+    // two words (EPC <= 64: a stage of the PP4 mapping holds 48 experts a chip), each handed down the mailbox FIFO
+    uint32_t mask = 0, mask_hi = 0;
     UNPACK(({
         scr.wait_front(1);
         // a TRISC's CB pointers are in 16-byte words (circular_buffer_init.h's cb_addr_shift), the reader's in bytes:
@@ -68,20 +69,29 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* cnt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1);
         volatile tt_l1_ptr uint32_t* table = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1 + E * 4);
         for (uint32_t l = 0; l < EPC; ++l) {
-            mask |= (cnt[table[l]] != 0) << l;
+            const uint32_t bit = (cnt[table[l]] != 0);
+            if (l < 32) {
+                mask |= bit << l;
+            } else {
+                mask_hi |= bit << (l - 32);
+            }
         }
         ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, mask);
+        ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, mask_hi);
         ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, mask);
+        ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, mask_hi);
     }));
-    MATH(mask = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);)
-    PACK(mask = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);)
-    if (mask == 0) {
+    MATH(mask = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);
+         mask_hi = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);)
+    PACK(mask = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);
+         mask_hi = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);)
+    if ((mask | mask_hi) == 0) {
         return;
     }
     xb.wait_front(KT);
 
     for (uint32_t l = 0; l < EPC; ++l) {
-        if (((mask >> l) & 1) == 0) {
+        if ((((l < 32) ? (mask >> l) : (mask_hi >> (l - 32))) & 1) == 0) {
             continue;
         }
         if (my_ngu != NONE) {
