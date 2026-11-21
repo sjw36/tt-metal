@@ -236,6 +236,7 @@ class C1FfnMatvec:
     ACT_SLOTS = 3  # activated-row slots (an expert's slot is reused three experts later, after a done barrier)
     NONE = 0xFFFFFFFF
     READER = "c1_ffn_reader.cpp"  # EpFfnPipe: the pipelined reader on the same CBs, compute and writer
+    split = False  # EpFfnPipe under V41_EP_FFN_NOC=split: the up weights streamed by the writer on NoC 1
     _shared_y = {}  # (device, epc, hidden) -> the output buffer shared by the layers
 
     def __init__(self, routed, device, hidden: int, epc: int, E: int, fidelity=None):
@@ -342,7 +343,7 @@ class C1FfnMatvec:
         rd, wr, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for c in self.per_core:
             cx, cy = c["xy"]
-            rd[cx][cy] = (
+            rd[cx][cy] = args = (
                 [
                     x.buffer_address(),
                     counts.buffer_address(),
@@ -358,26 +359,37 @@ class C1FfnMatvec:
                 + [0, 1, 2, 3, 4, c["x_sender"], c["x_first"]]
                 + self.waddr
             )
-            wr[cx][cy] = [self.y.buffer_address(), c["nd"][0], c["nd"][1]]
+            # the split writer (EpFfnPipe, V41_EP_FFN_NOC=split) takes the reader's arguments and the output's
+            wr[cx][cy] = (
+                args + [self.y.buffer_address()] if self.split else [self.y.buffer_address(), c["nd"][0], c["nd"][1]]
+            )
             cm[cx][cy] = [c["ngu"], c["nd_count"]]
         common = [self.epc, self.E, self.KT, self.NT_GU, self.NGU_FULL, self.KD, self.NT_D, self.ND_FULL]
+        reader_ct = (
+            [cb_x, cb_gate, cb_up, cb_down, cb_act, cb_actf, cb_scr, cb_done, cb_stage]
+            + common
+            + [self.BLK_GU, self.BLK_D, self.n_cores, X_TILE, W_TILE, ACT_TILE, self.ACT_SLOTS, self.probe]
+            + [self.tpc, self.shard_gu, self.shard_d, self.RING_GU, self.RING_D, self.X_SENDERS, self.X_PER_SENDER]
+            + _accessors(x, self.routed.gate_projs[0], self.routed.up_projs[0], self.routed.down_projs[0])
+            + _accessors(counts, self.table)
+        )
+        if self.split:
+            writer_src, writer_ct = "ep_ffn_writer.cpp", reader_ct + [cb_out, ACT_TILE] + _accessors(self.y)
+        else:
+            writer_src = "c1_ffn_writer.cpp"
+            writer_ct = [cb_scr, cb_out, self.epc, self.E, self.NT_D, ACT_TILE] + _accessors(self.y)
         kernels = [
             ttnn.KernelDescriptor(
                 kernel_source=f"{_KERNELS}/{self.READER}",
                 core_ranges=self.cores,
-                compile_time_args=[cb_x, cb_gate, cb_up, cb_down, cb_act, cb_actf, cb_scr, cb_done, cb_stage]
-                + common
-                + [self.BLK_GU, self.BLK_D, self.n_cores, X_TILE, W_TILE, ACT_TILE, self.ACT_SLOTS, self.probe]
-                + [self.tpc, self.shard_gu, self.shard_d, self.RING_GU, self.RING_D, self.X_SENDERS, self.X_PER_SENDER]
-                + _accessors(x, self.routed.gate_projs[0], self.routed.up_projs[0], self.routed.down_projs[0])
-                + _accessors(counts, self.table),
+                compile_time_args=reader_ct,
                 runtime_args=rd,
                 config=ttnn.ReaderConfigDescriptor(),
             ),
             ttnn.KernelDescriptor(
-                kernel_source=f"{_KERNELS}/c1_ffn_writer.cpp",
+                kernel_source=f"{_KERNELS}/{writer_src}",
                 core_ranges=self.cores,
-                compile_time_args=[cb_scr, cb_out, self.epc, self.E, self.NT_D, ACT_TILE] + _accessors(self.y),
+                compile_time_args=writer_ct,
                 runtime_args=wr,
                 config=ttnn.WriterConfigDescriptor(),
             ),
@@ -423,12 +435,20 @@ class EpFfnPipe(C1FfnMatvec):
     experts). The CBs, the compute and the writer are C1FfnMatvec's, so
     the outputs are its outputs bit for bit. Both rings must hold an expert's whole K (true of 5120 x 2304 at
     BLK_GU 32 / RING_GU 5 and BLK_D 24 / RING_D 3); the ``cols`` probes are not supported. Timing probes: the base
-    class's, plus ``nogather`` and ``readsonly`` (no gather, no matmuls: the weight stream alone)."""
+    class's, plus ``nogather`` and ``readsonly`` (no gather, no matmuls: the weight stream alone).
+    ``V41_EP_FFN_NOC``: ``one`` (default) streams every weight on the reader's NoC 0; ``split`` leaves the up
+    weights to the writer (``kernels/ep_ffn_writer.cpp``), which streams them on NoC 1 in the same order (the
+    reader's PROBE bit 3)."""
 
     READER = "ep_ffn_reader.cpp"
 
     def __init__(self, routed, device, hidden: int, epc: int, E: int, fidelity=None):
         super().__init__(routed, device, hidden, epc, E, fidelity)
+        noc = os.environ.get("V41_EP_FFN_NOC", "one")
+        assert noc in ("one", "split"), noc
+        self.split = noc == "split"
+        if self.split:
+            self.probe |= 8
         assert not self.cols, "EpFfnPipe: the cols probes are C1FfnMatvec's"
         assert self.KT == self.RING_GU * self.BLK_GU, (self.KT, self.RING_GU, self.BLK_GU)
         assert self.KD == self.RING_D * self.BLK_D, (self.KD, self.RING_D, self.BLK_D)

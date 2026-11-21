@@ -32,7 +32,9 @@
 //
 // Timing probes (PROBE, wrong outputs): bit 0 no weight reads, bit 1 no matmuls (the compute's), bit 2 no gather
 // (step 3's tile popped and dropped, no staging write, no core-0 multicast, no go; the activated slot pushed
-// unfilled; the done tokens popped locally). 6 (``readsonly``) is the weight stream alone.
+// unfilled; the done tokens popped locally). 6 (``readsonly``) is the weight stream alone. Bit 3 (not a probe:
+// ``V41_EP_FFN_NOC=split``) leaves the up weights to the writer, kernels/ep_ffn_writer.cpp, which streams them on
+// NoC 1 in the same order; this reader then streams gate and down only.
 //
 // compile_time_args, runtime args: c1_ffn_reader.cpp's.
 
@@ -112,6 +114,7 @@ void kernel_main() {
     static_assert(TRID_X <= 15, "one transaction id a block");
     constexpr bool NOREAD = (PROBE & 1) != 0;
     constexpr bool NOGATHER = (PROBE & 4) != 0;
+    constexpr bool UP_HERE = (PROBE & 8) == 0;  // bit 3: the writer streams the up weights on NoC 1
     constexpr uint32_t NGU_CORES = (NT_GU + TPC - 1) / TPC;
     (void)NT_D;
 
@@ -188,7 +191,9 @@ void kernel_main() {
                         run = 1;
                     }
                     noc_async_read(gate_w.get_noc_addr(page + j), gate_l1 + l1 + j * W_TILE, run * W_TILE);
-                    noc_async_read(up_w.get_noc_addr(page + j), up_l1 + l1 + j * W_TILE, run * W_TILE);
+                    if (UP_HERE) {
+                        noc_async_read(up_w.get_noc_addr(page + j), up_l1 + l1 + j * W_TILE, run * W_TILE);
+                    }
                     j += run;
                 }
             }
@@ -216,7 +221,9 @@ void kernel_main() {
     // prologue: the first expert's gate / up, then the row to every core under them (c1_ffn_reader.cpp's)
     if (my_ngu != NONE) {
         gate.reserve_back(NB_GU * BLK_GU * TPC);
-        up.reserve_back(NB_GU * BLK_GU * TPC);
+        if (UP_HERE) {
+            up.reserve_back(NB_GU * BLK_GU * TPC);
+        }
         issue_gu(sel[0]);
     }
     if (x_sender) {
@@ -249,7 +256,9 @@ void kernel_main() {
             for (uint32_t b = 0; b < NB_GU; ++b) {
                 noc_async_read_barrier_with_trid(TRID_GU + b);
                 gate.push_back(BLK_GU * TPC);
-                up.push_back(BLK_GU * TPC);
+                if (UP_HERE) {
+                    up.push_back(BLK_GU * TPC);
+                }
             }
         }
         // 2. all of e's down reads (the compute released e - 1's down blocks before its gate / up of e)
@@ -271,7 +280,9 @@ void kernel_main() {
             if (eidx + 1 < n_sel) {
                 // the compute has consumed every gate / up block of e (it packed e's activated tile after them)
                 gate.reserve_back(NB_GU * BLK_GU * TPC);
-                up.reserve_back(NB_GU * BLK_GU * TPC);
+                if (UP_HERE) {
+                    up.reserve_back(NB_GU * BLK_GU * TPC);
+                }
                 issue_gu(sel[eidx + 1]);
             }
         }
