@@ -94,6 +94,10 @@ MATVEC_ROWS = _ints("V41_TE_MATVEC_ROWS", "1")
 MATVEC_PROBES = os.environ.get("V41_TE_MATVEC_PROBES", ",cols9").split(",")
 WHOLE_TOKENS = _ints("V41_TE_WHOLE_TOKENS", "1,8")
 MATVEC_CHECK = _ints("V41_TE_MATVEC_CHECK", "")
+# the readers the matvec cases run (``matvec`` C1FfnMatvec's c1_ffn_reader.cpp,
+# ``pipe`` EpFfnPipe's pipelined ep_ffn_reader.cpp); ``pipe-check`` runs both on the same weights and rows and
+# compares their outputs bit for bit (and each against TorchExpert)
+MATVEC_READERS = [r for r in os.environ.get("V41_TE_MATVEC_READERS", "matvec").split(",") if r]
 CASES = [c for c in os.environ.get("V41_TE_CASES", "check,whole,slice,plain,matvec,glue").split(",") if c]
 TRACE_REGION = 512 * 1024 * 1024
 WHOLE_MAX_TOKENS, WHOLE_ROWS = 128, 2272  # the decode MoE's (64-row tile, dispatch group of two, capacity 6)
@@ -344,12 +348,19 @@ def case_matvec(stage, n_list) -> list[dict]:
     weights = alloc_expert_weights(stage, local, HID, dt)
     module = routed_expert(stage, weights, local, HID, dt, WHOLE_MAX_TOKENS)
     recs = []
-    for probe in MATVEC_PROBES:
+    classes = {"matvec": moe_c1.C1FfnMatvec, "pipe": moe_c1.EpFfnPipe}
+    for reader, probe in [(r, p) for r in MATVEC_READERS for p in MATVEC_PROBES]:
+        if reader == "matvec" and probe in ("nogather", "readsonly"):
+            continue  # bit 2 is the pipelined reader's
+        if reader == "pipe" and probe.startswith("cols"):
+            continue
         os.environ["V41_DECODE_C1_FFN_PROBE"] = probe
         try:
-            mv = moe_c1.C1FfnMatvec(module, stage, EMB, local, local)
+            mv = classes[reader](module, stage, EMB, local, local)
         except Exception as e:
-            recs.append({"case": "matvec", "probe": probe, "error": f"{type(e).__name__}: {e}"[:2000]})
+            recs.append(
+                {"case": "matvec", "reader": reader, "probe": probe, "error": f"{type(e).__name__}: {e}"[:2000]}
+            )
             logger.info("V41_TE_FFN " + json.dumps(recs[-1]))
             continue
         finally:
@@ -370,6 +381,7 @@ def case_matvec(stage, n_list) -> list[dict]:
                 hidden = SLICE if sliced else HID
                 rec: dict[str, Any] = {
                     "case": "matvec-slice" if sliced else "matvec-whole",
+                    "reader": reader,
                     "probe": probe or "none",
                     "dtype": dt,
                     "local": local,
@@ -458,6 +470,102 @@ def case_matvec_check(stage) -> list[dict]:
     logger.info("V41_TE_FFN " + json.dumps(rec))
     free(x, counts, (gates, ups, downs))
     return [rec]
+
+
+def case_pipe_check(stage) -> list[dict]:
+    """``C1FfnMatvec`` and ``EpFfnPipe`` on the same ``MATVEC_LOCAL`` bfp4 experts (real random weights at the local
+    experts ``MATVEC_CHECK``, the others uninitialized and unselected) and the same ``max(MATVEC_ROWS)`` live rows:
+    every selected expert's output region equal bit for bit between the two readers on every chip, and each against
+    ``TorchExpert`` by PCC; then every local expert selected (the unchecked ones on uninitialized weights: a
+    comparison of the two readers only, bit for bit over all the regions)."""
+    from models.demos.deepseek_v3_d_p.reference.tt.moe.expert import TorchExpert  # noqa: PLC0415
+    from models.demos.deepseek_v3_d_p.tt.v41 import moe_c1  # noqa: PLC0415
+
+    dt, local, rows = "bfp4", MATVEC_LOCAL, max(MATVEC_ROWS)
+    mapper = ttnn.ReplicateTensorToMesh(stage)
+    gates, ups, downs = alloc_expert_weights(stage, local, HID, dt)
+    ref_w = {}
+    for e in MATVEC_CHECK:
+        g = torch.Generator().manual_seed(1000 + e)
+        w = {
+            "gate_proj": torch.randn(HID, EMB, generator=g) * 0.02,
+            "up_proj": torch.randn(HID, EMB, generator=g) * 0.02,
+            "down_proj": torch.randn(EMB, HID, generator=g) * 0.02,
+        }
+        ref_w[e] = w
+
+        def dev(t: torch.Tensor, n: int) -> Any:
+            host = ttnn.from_torch(t.T.contiguous(), dtype=DTYPES[dt], layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper)
+            mc = routed_expert_weight_memory_config(stage, n, dram_nd_sharded=True)
+            return ttnn.to_device(host, stage, memory_config=mc)
+
+        for lst, key, n in ((gates, "gate_proj", HID), (ups, "up_proj", HID), (downs, "down_proj", EMB)):
+            ttnn.deallocate(lst[e])
+            lst[e] = dev(w[key], n)
+    module = routed_expert(stage, (gates, ups, downs), local, HID, dt, WHOLE_MAX_TOKENS)
+    readers = {"matvec": moe_c1.C1FfnMatvec(module, stage, EMB, local, local)}
+    readers["pipe"] = moe_c1.EpFfnPipe(module, stage, EMB, local, local)
+    x = matvec_x(stage, rows)
+    xt = torch.zeros(32, EMB)
+    xt[:rows] = torch.randn(1, 1, rows, EMB, generator=torch.Generator().manual_seed(rows)).reshape(rows, EMB)
+    xt = xt.to(torch.bfloat16).float()
+    zeros = ttnn.from_torch(
+        torch.zeros(1, 1, local * 32, EMB).to(torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=stage,
+        mesh_mapper=mapper,
+    )
+    recs = []
+    for label, selected in (("checked", sorted(ref_w)), ("all", list(range(local)))):
+        counts = ttnn.from_torch(
+            torch.tensor([[1 if e in selected else 0 for e in range(local)]], dtype=torch.int32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=stage,
+            mesh_mapper=mapper,
+        )
+        rec: dict[str, Any] = {"case": "pipe-check", "selected": label, "dtype": dt, "local": local, "rows": rows}
+        try:
+            outs = {}
+            for name, mv in readers.items():
+                # the shared output buffer zeroed first: a region a reader did not write cannot pass as written
+                ttnn.copy(zeros, mv.y)
+                y = mv(x, counts)
+                ttnn.synchronize_device(stage)
+                outs[name] = [ttnn.to_torch(t).reshape(local, 32, EMB) for t in ttnn.get_device_tensors(y)]
+            worst = 0
+            for a, b in zip(outs["matvec"], outs["pipe"]):
+                av, bv = a[selected].contiguous().view(torch.int16), b[selected].contiguous().view(torch.int16)
+                worst = max(worst, int((av != bv).sum()))
+            rec["bit_identical"] = worst == 0
+            rec["differing_elements_worst_chip"] = worst
+            rec["written_regions"] = {
+                n: int((o[0][selected].float().abs().sum(dim=(1, 2)) != 0).sum()) for n, o in outs.items()
+            }
+            rec["selected_regions"] = len(selected)
+            if label == "checked":
+                rec["experts"] = {}
+                for e, w in ref_w.items():
+                    with torch.no_grad():
+                        ref = TorchExpert(EMB, HID, w, activation=C.ROUTED_EXPERT_ACTIVATION)(xt[:rows]).float()
+                    pccs = {}
+                    for name, per_chip in outs.items():
+                        vals = []
+                        for got in per_chip:
+                            a = got[e, :rows].float().flatten().double()
+                            b = ref.flatten().double()
+                            a, b = a - a.mean(), b - b.mean()
+                            vals.append(round(float((a @ b) / (a.norm() * b.norm())), 5))
+                        pccs[name] = min(vals)
+                    rec["experts"][str(e)] = pccs
+        except Exception as e:
+            rec["error"] = f"{type(e).__name__}: {e}"[:2000]
+        logger.info("V41_TE_FFN " + json.dumps(rec))
+        recs.append(rec)
+        free(counts)
+    free(x, zeros, (gates, ups, downs))
+    return recs
 
 
 def case_glue(stage) -> list[dict]:
@@ -597,6 +705,8 @@ def test_v41_tp_experts_ffn(mesh_device: Any, device_params: Any) -> None:
             keep(case_matvec(stage, WHOLE_N))
         if "matvec-check" in CASES:
             keep(case_matvec_check(stage))
+        if "pipe-check" in CASES:
+            keep(case_pipe_check(stage))
         if "glue" in CASES:
             keep(case_glue(stage))
         logger.info("V41_TE_FFN_RESULT " + json.dumps(result))

@@ -235,6 +235,7 @@ class C1FfnMatvec:
     RING_D = 3  # down ring blocks of two columns: the whole K, issued before the activation gather
     ACT_SLOTS = 3  # activated-row slots (an expert's slot is reused three experts later, after a done barrier)
     NONE = 0xFFFFFFFF
+    READER = "c1_ffn_reader.cpp"  # EpFfnPipe: the pipelined reader on the same CBs, compute and writer
     _shared_y = {}  # (device, epc, hidden) -> the output buffer shared by the layers
 
     def __init__(self, routed, device, hidden: int, epc: int, E: int, fidelity=None):
@@ -254,7 +255,8 @@ class C1FfnMatvec:
         if probe.startswith("cols"):  # ``cols18`` or ``cols18:noread``
             cols, _, probe = probe[4:].partition(":")
             self.cols = int(cols)
-        self.probe = {"": 0, "noread": 1, "nocompute": 2, "none": 3}[probe]
+        # ``nogather`` / ``readsonly`` (bit 2: no activation gather) are EpFfnPipe's; c1_ffn_reader.cpp ignores bit 2
+        self.probe = {"": 0, "noread": 1, "nocompute": 2, "none": 3, "nogather": 4, "readsonly": 6}[probe]
         if self.cols:
             assert 0 < self.cols <= self.NT_GU, (self.cols, self.NT_GU)
             self.NT_GU = self.KD = self.BLK_D = self.cols
@@ -361,7 +363,7 @@ class C1FfnMatvec:
         common = [self.epc, self.E, self.KT, self.NT_GU, self.NGU_FULL, self.KD, self.NT_D, self.ND_FULL]
         kernels = [
             ttnn.KernelDescriptor(
-                kernel_source=f"{_KERNELS}/c1_ffn_reader.cpp",
+                kernel_source=f"{_KERNELS}/{self.READER}",
                 core_ranges=self.cores,
                 compile_time_args=[cb_x, cb_gate, cb_up, cb_down, cb_act, cb_actf, cb_scr, cb_done, cb_stage]
                 + common
@@ -411,6 +413,26 @@ class C1FfnMatvec:
             [x, counts, self.table, self.y], ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
         )
         return self.y
+
+
+class EpFfnPipe(C1FfnMatvec):
+    """:class:`C1FfnMatvec` with the pipelined reader ``kernels/ep_ffn_reader.cpp``
+    (``V41_EP_FFN_READER=pipe``): every core issues an expert's whole down K and the next
+    selected expert's whole gate / up K before the expert's activation gather, so the gather and the ring refills sit
+    under the weight stream instead of between two experts' reads (c1_ffn_reader.cpp's 16.7 us an expert at 48 local
+    experts). The CBs, the compute and the writer are C1FfnMatvec's, so
+    the outputs are its outputs bit for bit. Both rings must hold an expert's whole K (true of 5120 x 2304 at
+    BLK_GU 32 / RING_GU 5 and BLK_D 24 / RING_D 3); the ``cols`` probes are not supported. Timing probes: the base
+    class's, plus ``nogather`` and ``readsonly`` (no gather, no matmuls: the weight stream alone)."""
+
+    READER = "ep_ffn_reader.cpp"
+
+    def __init__(self, routed, device, hidden: int, epc: int, E: int, fidelity=None):
+        super().__init__(routed, device, hidden, epc, E, fidelity)
+        assert not self.cols, "EpFfnPipe: the cols probes are C1FfnMatvec's"
+        assert self.KT == self.RING_GU * self.BLK_GU, (self.KT, self.RING_GU, self.BLK_GU)
+        assert self.KD == self.RING_D * self.BLK_D, (self.KD, self.RING_D, self.BLK_D)
+        assert self.KT // self.BLK_GU + self.KD // self.BLK_D + 1 <= 15, "one transaction id a block"
 
 
 class C1Moe:
