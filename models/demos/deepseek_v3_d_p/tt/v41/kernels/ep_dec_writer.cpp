@@ -23,7 +23,7 @@ void kernel_main() {
     const uint32_t out_addr = get_arg_val<uint32_t>(4);
     const uint32_t my_ngu = get_arg_val<uint32_t>(5);
     const uint32_t nd[2] = {get_arg_val<uint32_t>(6), get_arg_val<uint32_t>(7)};
-    constexpr uint32_t WADDR = 29;
+    constexpr uint32_t WADDR = 27;
 
     constexpr uint32_t cb_up = get_compile_time_arg_val(2);
     constexpr uint32_t cb_scr = get_compile_time_arg_val(6);

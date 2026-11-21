@@ -22,23 +22,20 @@
 //   matmuls).
 //   The output is bfp8 TILE rows at the same regions (the writer: tile row region / 32 + i), the combine's input.
 //   The x row goes only to the NGU_CORES gate / up cores (two rectangles: the full grid rows and the partial one),
-//   and each sender multicasts its own tilized 16-tile stripe there itself (a loopback multicast: its own row too)
-//   and raises its flag on every one of them; the receivers wait for the X_SENDERS flags. Core 0 only collects the
-//   gate / up cores' releases of the previous row and tells the senders. The first runs had core 0 multicast the
-//   whole 320 KB row every pass: a gate / up worker whose NoC port the row then held for 17 us a pass, so its own
-//   reads, compute and activation tile lagged and the gather waited for it (70.7 us an expert against the probe
-//   pipe's 53.1; with PROBE bit 4, ``xonce``, the row loaded for the first pass only, wrong outputs, 53.0: the x
-//   path was the whole gap). A bfp8 row came out garbage from the senders' tilize under the fp32 destination; bf16.
+//   and a pass's gate / up blocks are pushed to the compute BEFORE the pass's row is waited for (step 1, then x_wait):
+//   the compute waits for the row on its CB and catches up on the blocks, where a reader that waited first idled the
+//   compute for the row's ~10 us path every pass (the first runs: 70.7 us an expert against the probe pipe's 53.1;
+//   with PROBE bit 4, ``xonce``, the row loaded for the first pass only, wrong outputs, 53.0: the x path is the whole
+//   gap). A bfp8 row (half the bytes) came out garbage from the senders' tilize under the fp32 destination; bf16.
 //
 // compile_time_args = ep_ffn_reader.cpp's 32, then [cb_xrm, cb_xt, X_ROW_BYTES, NPASS_MAX, cb_out, OUT_TILE,
 //                      TensorAccessorArgs(x)..., (gate)..., (up)..., (down)..., (counts)..., (idx)..., (region)...,
 //                      (out)...]
 // runtime args      = [x_addr, counts_addr, idx_addr, region_addr, out_addr, my_ngu, nd0, nd1, is_core0, core0_nx,
-//                      core0_ny, grid_x0, grid_y0, grid_x1, grid_y1, sem_xgo (unused), sem_act, sem_actgo, sem_done,
-//                      sem_xfreego, sem_xfree, x_sender, x_first, mc1_y1, mc2_x1, mc2_y, mc2_n (the x multicast's two
+//                      core0_ny, grid_x0, grid_y0, grid_x1, grid_y1, sem_xgo, sem_act, sem_actgo, sem_done,
+//                      sem_xready, sem_xfree, x_sender, x_first, mc1_y1, mc2_x1, mc2_y, mc2_n (the x multicast's two
 //                      rectangles: grid rows grid_y0 .. mc1_y1 whole, then row mc2_y up to mc2_x1, mc2_n cores (0:
-//                      none)), sem_stripe0 (the X_SENDERS stripe flags' first id), snd_x1 (the senders' rectangle:
-//                      row grid_y0 up to it), gate_addr[EPC], up_addr[EPC], down_addr[EPC]]
+//                      none)), gate_addr[EPC], up_addr[EPC], down_addr[EPC]]
 
 #include <cstdint>
 
@@ -65,7 +62,7 @@ void kernel_main() {
     const uint32_t sem_act_id = get_arg_val<uint32_t>(16);
     const uint32_t sem_actgo_id = get_arg_val<uint32_t>(17);
     const uint32_t sem_done_id = get_arg_val<uint32_t>(18);
-    const uint32_t sem_xfreego_id = get_arg_val<uint32_t>(19);
+    const uint32_t sem_xready_id = get_arg_val<uint32_t>(19);
     const uint32_t sem_xfree_id = get_arg_val<uint32_t>(20);
     const uint32_t x_sender = get_arg_val<uint32_t>(21);
     const uint32_t x_first = get_arg_val<uint32_t>(22);
@@ -73,9 +70,7 @@ void kernel_main() {
     const uint32_t mc2_x1 = get_arg_val<uint32_t>(24);
     const uint32_t mc2_y = get_arg_val<uint32_t>(25);
     const uint32_t mc2_n = get_arg_val<uint32_t>(26);
-    const uint32_t sem_stripe0_id = get_arg_val<uint32_t>(27);
-    const uint32_t snd_x1 = get_arg_val<uint32_t>(28);
-    constexpr uint32_t WADDR = 29;
+    constexpr uint32_t WADDR = 27;
 
     constexpr uint32_t cb_x = get_compile_time_arg_val(0);
     constexpr uint32_t cb_gate = get_compile_time_arg_val(1);
@@ -143,19 +138,19 @@ void kernel_main() {
     const auto region = TensorAccessor(region_args, region_addr);
     DataflowBuffer xb(cb_x), gate(cb_gate), up(cb_up), down(cb_down), act(cb_act), actf(cb_actf), scr(cb_scr);
     DataflowBuffer done(cb_done), stage(cb_stage), xrm(cb_xrm), xt(cb_xt);
-    (void)sem_xgo_id;
+    volatile tt_l1_ptr uint32_t* sem_xgo = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_xgo_id));
     volatile tt_l1_ptr uint32_t* sem_act = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_act_id));
     volatile tt_l1_ptr uint32_t* sem_actgo =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_actgo_id));
     volatile tt_l1_ptr uint32_t* sem_done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_done_id));
-    volatile tt_l1_ptr uint32_t* sem_xfreego =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_xfreego_id));
+    volatile tt_l1_ptr uint32_t* sem_xready =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_xready_id));
     volatile tt_l1_ptr uint32_t* sem_xfree =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_xfree_id));
     const uint64_t core0_act = get_noc_addr(core0_nx, core0_ny, get_semaphore(sem_act_id));
     const uint64_t core0_done = get_noc_addr(core0_nx, core0_ny, get_semaphore(sem_done_id));
+    const uint64_t core0_xready = get_noc_addr(core0_nx, core0_ny, get_semaphore(sem_xready_id));
     const uint64_t core0_xfree = get_noc_addr(core0_nx, core0_ny, get_semaphore(sem_xfree_id));
-    const uint32_t my_stripe_id = sem_stripe0_id + x_first / X_PER_SENDER;  // this sender's flag (senders only)
     const uint64_t grid_actgo = get_noc_multicast_addr(gx0, gy0, gx1, gy1, get_semaphore(sem_actgo_id));
     const uint32_t nd_count = (nd[0] == NONE) ? 0 : ((nd[1] == NONE) ? 1 : 2);
     const bool nd_pair = (nd_count == 2) && (nd[1] == nd[0] + 1) && (SHARD_D == 0 || (nd[0] % SHARD_D) + 1 < SHARD_D);
@@ -269,57 +264,45 @@ void kernel_main() {
         }
     };
     auto x_load = [&](uint32_t q) {
-        // the gate / up cores release the previous row (the compute popped it after its gate / up); core 0, once
-        // every one has, tells the senders
         if (is_ngu) {
             if (q > 0) {
                 xb.reserve_back(KT);
             }
             noc_semaphore_inc(core0_xfree, 1);
         }
-        if (is_core0) {
-            noc_semaphore_wait_min(sem_xfree, NGU_CORES * (q + 1));
-            *sem_xfreego = q + 1;
-            noc_semaphore_set_multicast(
-                get_semaphore(sem_xfreego_id),
-                get_noc_multicast_addr(gx0, gy0, snd_x1, gy0, get_semaphore(sem_xfreego_id)),
-                X_SENDERS - 1);
-        }
-        // each sender: its tilized stripe to the gate / up cores (its own row included), then its flag there
         if (x_sender) {
-            noc_semaphore_wait_min(sem_xfreego, q + 1);
             xt.wait_front(X_PER_SENDER);
-            const uint32_t src = xt.get_read_ptr();
-            const uint32_t dst = x_l1 + x_first * X_TILE;
-            noc_async_write_multicast_loopback_src(
-                src, get_noc_multicast_addr(gx0, gy0, gx1, mc1_y1, dst), X_PER_SENDER * X_TILE, mc1_n);
-            if (mc2_n > 0) {
-                noc_async_write_multicast(
-                    src, get_noc_multicast_addr(gx0, mc2_y, mc2_x1, mc2_y, dst), X_PER_SENDER * X_TILE, mc2_n);
-            }
+            noc_async_write(xt.get_read_ptr(), core0_x + x_first * X_TILE, X_PER_SENDER * X_TILE);
             noc_async_write_barrier();
             xt.pop_front(X_PER_SENDER);
-            volatile tt_l1_ptr uint32_t* my_stripe =
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(my_stripe_id));
-            *my_stripe = q + 1;
+            noc_semaphore_inc(core0_xready, 1);
+        }
+        if (is_core0) {
+            noc_semaphore_wait_min(sem_xready, X_SENDERS * (q + 1));
+            noc_semaphore_wait_min(sem_xfree, NGU_CORES * (q + 1));
+            noc_async_write_multicast(
+                x_l1, get_noc_multicast_addr(gx0, gy0, gx1, mc1_y1, x_l1), KT * X_TILE, mc1_n - 1);
+            if (mc2_n > 0) {
+                noc_async_write_multicast(
+                    x_l1, get_noc_multicast_addr(gx0, mc2_y, mc2_x1, mc2_y, x_l1), KT * X_TILE, mc2_n);
+            }
+            noc_async_write_barrier();
+            *sem_xgo = q + 1;
             noc_semaphore_set_multicast(
-                get_semaphore(my_stripe_id),
-                get_noc_multicast_addr(gx0, gy0, gx1, mc1_y1, get_semaphore(my_stripe_id)),
+                get_semaphore(sem_xgo_id),
+                get_noc_multicast_addr(gx0, gy0, gx1, mc1_y1, get_semaphore(sem_xgo_id)),
                 mc1_n - 1);
             if (mc2_n > 0) {
                 noc_semaphore_set_multicast(
-                    get_semaphore(my_stripe_id),
-                    get_noc_multicast_addr(gx0, mc2_y, mc2_x1, mc2_y, get_semaphore(my_stripe_id)),
+                    get_semaphore(sem_xgo_id),
+                    get_noc_multicast_addr(gx0, mc2_y, mc2_x1, mc2_y, get_semaphore(sem_xgo_id)),
                     mc2_n);
             }
         }
     };
     auto x_wait = [&](uint32_t q) {
         if (is_ngu) {
-            for (uint32_t s = 0; s < X_SENDERS; ++s) {
-                noc_semaphore_wait_min(
-                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_stripe0_id + s)), q + 1);
-            }
+            noc_semaphore_wait_min(sem_xgo, q + 1);
             xb.push_back(KT);
         }
     };
@@ -379,11 +362,6 @@ void kernel_main() {
                 issue_gu(pl[p + 1]);
             }
         }
-        // 4'. the next pass's row: the gate / up cores release this pass's (their compute popped it), core 0 tells
-        // the senders, the senders multicast their stripes (under this pass's down stream and the next gate / up's)
-        if (p + 1 < n_pass && !XONCE) {
-            x_load(p + 1);
-        }
         // 5. the gather
         if (p > 0) {
             done.wait_front(1);
@@ -417,6 +395,10 @@ void kernel_main() {
                 noc_async_read_barrier_with_trid(TRID_D + b);
                 down.push_back(d_blk_tiles);
             }
+        }
+        // 7. the next pass's x row, under this pass's down matmul (its gate / up weights are already streaming)
+        if (p + 1 < n_pass && !XONCE) {
+            x_load(p + 1);
         }
     }
     noc_async_read_set_trid(0);
