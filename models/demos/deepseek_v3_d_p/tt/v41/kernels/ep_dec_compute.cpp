@@ -10,8 +10,9 @@
 // **bfp8** to the writer (the combine reads bfp8 tiles at the expert regions). Two things are new: the x row is
 // popped after every pass's gate / up (the reader loads the next pass's row behind it), and on the X_SENDERS cores
 // the next pass's 32-row strip of this sender's stripe is tilized (``cb_xrm``, row-major bf16, 32 rows of
-// X_PER_SENDER tiles -> ``cb_xt``) between the pass's gate / up and its down. The arithmetic of every output
-// element is c1_ffn_compute.cpp's; the tilize moves bf16 values. One mailbox word (the pass count) goes from
+// X_PER_SENDER tiles -> ``cb_xt``, bfp8) between the pass's gate / up and its down. The x row the matmul reads is
+// bfp8, as the grouped op's is; the arithmetic of every output element is otherwise c1_ffn_compute.cpp's. One
+// mailbox word (the pass count) goes from
 // UNPACK, which reads the scratch page, to MATH and PACK.
 //
 // compile_time_args = [cb_x, cb_gate, cb_up, cb_down, cb_act, cb_actf, cb_scr, cb_done, cb_out, EPC, E, KT, NT_GU,
@@ -60,6 +61,7 @@ void kernel_main() {
     constexpr uint32_t cb_xt = get_compile_time_arg_val(19);
     constexpr uint32_t X_PER_SENDER = get_compile_time_arg_val(20);
     constexpr uint32_t NPASS_MAX = get_compile_time_arg_val(21);
+    constexpr bool XONCE = (PROBE & 16) != 0;  // bit 4: the first pass's row for every pass (a timing probe)
     static_assert(TPC >= 1 && TPC <= 2, "gate and up of TPC columns must fit four fp32 DST tiles");
     static_assert(EPC <= 64, "the expert mask is two words");
     (void)NPASS_MAX;
@@ -108,7 +110,9 @@ void kernel_main() {
     }
 
     for (uint32_t p = 0; p < n_pass; ++p) {
-        xb.wait_front(KT);
+        if (my_ngu != NONE && (p == 0 || !XONCE)) {
+            xb.wait_front(KT);
+        }
         if (my_ngu != NONE) {
             tile_regs_acquire();
             // the unpacker's A operand is bfp4 weights again (a tilize leaves it at the row-major x's bf16)
@@ -140,9 +144,11 @@ void kernel_main() {
             act.push_back(TPC);
             tile_regs_release();
         }
-        // the x row is consumed: the reader loads the next pass's behind this pass's down stream and gather
-        xb.pop_front(KT);
-        if (x_sender && p + 1 < n_pass) {
+        // the x row is consumed: the reader loads the next pass's behind this pass's down matmul
+        if (my_ngu != NONE && !XONCE) {
+            xb.pop_front(KT);
+        }
+        if (x_sender && p + 1 < n_pass && !XONCE) {
             // the next pass's 32-row strip of this sender's stripe, row-major bf16 -> tiles (a data movement)
             tilize_strip();
         }

@@ -681,6 +681,9 @@ def case_pipe_vs_grouped(stage) -> list[dict]:
 DECODE_COUNTS = _ints(
     "V41_TE_DECODE_COUNTS", "8,33,1,64"
 )  # rows of MATVEC_CHECK's experts, in order (passes 1, 2, 1, 2)
+DECODE_PROBES = [
+    p for p in os.environ.get("V41_TE_DECODE_PROBES", "xonce").split(",") if p
+]  # timed too (wrong outputs)
 
 
 def case_decode_vs_grouped(stage) -> list[dict]:
@@ -788,12 +791,18 @@ def case_decode_vs_grouped(stage) -> list[dict]:
         free(c, o, g_out, p_out)
         # the time: every local expert at ``rows`` rows (one pass each at 8), the pipe beside the grouped op
         rec["timing"] = {}
+        probes = {}
+        for name in DECODE_PROBES:
+            with mock.patch.dict(os.environ, {"V41_DECODE_C1_FFN_PROBE": name}):
+                probes[name] = moe_c1.EpFfnDecode(module, stage, EMB, local, local, WHOLE_ROWS)
         for rows in sorted(set(MATVEC_ROWS) | {8}):
             c8, o8 = u32(stage, [rows] * local), u32(stage, [32 * e for e in range(local)])
             rec["timing"][str(rows)] = {
                 "pipe": timed(stage, lambda: pipe(xb, c8, o8)),
                 "grouped": timed(stage, lambda: module(xb, c8, o8)),
             }
+            for name, pr in probes.items():
+                rec["timing"][str(rows)]["pipe-" + name] = timed(stage, lambda: pr(xb, c8, o8))
             free(c8, o8)
         free(xb)
     except Exception as ex:

@@ -21,13 +21,20 @@
 //   never wait for it; it is waited for at the top of pass q + 1 (the compute pops x right after a pass's gate / up
 //   matmuls).
 //   The output is bfp8 TILE rows at the same regions (the writer: tile row region / 32 + i), the combine's input.
+//   The x row travels as bfp8 (the senders' tilize packs it, as the grouped op's own tilize of x does: 174 KB a
+//   pass), and only to the NGU_CORES gate / up cores (two rectangles: the full grid rows and the partial one);
+//   the first run multicast 320 KB of bf16 to all 130 cores every pass, 41.6 MB of NoC delivery beside the 20 MB of
+//   weights, and cost 17 us an expert. PROBE bit 4 (``xonce``, wrong outputs): the row is loaded for the first pass
+//   only, a timing probe of the x path.
 //
 // compile_time_args = ep_ffn_reader.cpp's 32, then [cb_xrm, cb_xt, X_ROW_BYTES, NPASS_MAX, cb_out, OUT_TILE,
 //                      TensorAccessorArgs(x)..., (gate)..., (up)..., (down)..., (counts)..., (idx)..., (region)...,
 //                      (out)...]
 // runtime args      = [x_addr, counts_addr, idx_addr, region_addr, out_addr, my_ngu, nd0, nd1, is_core0, core0_nx,
 //                      core0_ny, grid_x0, grid_y0, grid_x1, grid_y1, sem_xgo, sem_act, sem_actgo, sem_done,
-//                      sem_xready, sem_xfree, x_sender, x_first, gate_addr[EPC], up_addr[EPC], down_addr[EPC]]
+//                      sem_xready, sem_xfree, x_sender, x_first, mc1_y1, mc2_x1, mc2_y, mc2_n (the x multicast's two
+//                      rectangles: grid rows grid_y0 .. mc1_y1 whole, then row mc2_y up to mc2_x1, mc2_n cores (0:
+//                      none)), gate_addr[EPC], up_addr[EPC], down_addr[EPC]]
 
 #include <cstdint>
 
@@ -58,7 +65,11 @@ void kernel_main() {
     const uint32_t sem_xfree_id = get_arg_val<uint32_t>(20);
     const uint32_t x_sender = get_arg_val<uint32_t>(21);
     const uint32_t x_first = get_arg_val<uint32_t>(22);
-    constexpr uint32_t WADDR = 23;
+    const uint32_t mc1_y1 = get_arg_val<uint32_t>(23);
+    const uint32_t mc2_x1 = get_arg_val<uint32_t>(24);
+    const uint32_t mc2_y = get_arg_val<uint32_t>(25);
+    const uint32_t mc2_n = get_arg_val<uint32_t>(26);
+    constexpr uint32_t WADDR = 27;
 
     constexpr uint32_t cb_x = get_compile_time_arg_val(0);
     constexpr uint32_t cb_gate = get_compile_time_arg_val(1);
@@ -114,6 +125,7 @@ void kernel_main() {
     constexpr bool NOREAD = (PROBE & 1) != 0;
     constexpr bool NOGATHER = (PROBE & 4) != 0;
     constexpr bool UP_HERE = (PROBE & 8) == 0;  // bit 3: the writer streams the up weights on NoC 1
+    constexpr bool XONCE = (PROBE & 16) != 0;   // bit 4: the first pass's row for every pass (a timing probe)
     constexpr uint32_t NGU_CORES = (NT_GU + TPC - 1) / TPC;
     constexpr uint32_t X_STRIPE_BYTES = X_PER_SENDER * 64;  // a row's bytes of this sender's stripe (32 bf16 a tile)
     (void)NT_D;
@@ -142,6 +154,8 @@ void kernel_main() {
     const uint32_t nd_count = (nd[0] == NONE) ? 0 : ((nd[1] == NONE) ? 1 : 2);
     const bool nd_pair = (nd_count == 2) && (nd[1] == nd[0] + 1) && (SHARD_D == 0 || (nd[0] % SHARD_D) + 1 < SHARD_D);
     const uint32_t d_blk_tiles = BLK_D * nd_count;
+    const bool is_ngu = my_ngu != NONE;        // the cores that read x
+    const uint32_t mc1_n = NGU_CORES - mc2_n;  // cores of the first rectangle (core 0 among them)
 
     // the counts, the chip's expert table and the region offsets, for every RISC of this core (the scratch page)
     scr.reserve_back(1);
@@ -170,7 +184,9 @@ void kernel_main() {
         return;
     }
 
-    xb.reserve_back(KT);
+    if (is_ngu) {
+        xb.reserve_back(KT);
+    }
     const uint32_t x_l1 = xb.get_write_ptr();  // the x CB holds exactly one row: every reserve returns here
     const uint64_t core0_x = get_noc_addr(core0_nx, core0_ny, x_l1);
     stage.reserve_back(NT_GU);
@@ -247,10 +263,12 @@ void kernel_main() {
         }
     };
     auto x_load = [&](uint32_t q) {
-        if (q > 0) {
-            xb.reserve_back(KT);
+        if (is_ngu) {
+            if (q > 0) {
+                xb.reserve_back(KT);
+            }
+            noc_semaphore_inc(core0_xfree, 1);
         }
-        noc_semaphore_inc(core0_xfree, 1);
         if (x_sender) {
             xt.wait_front(X_PER_SENDER);
             noc_async_write(xt.get_read_ptr(), core0_x + x_first * X_TILE, X_PER_SENDER * X_TILE);
@@ -260,19 +278,32 @@ void kernel_main() {
         }
         if (is_core0) {
             noc_semaphore_wait_min(sem_xready, X_SENDERS * (q + 1));
-            noc_semaphore_wait_min(sem_xfree, GRID_N * (q + 1));
-            noc_async_write_multicast(x_l1, get_noc_multicast_addr(gx0, gy0, gx1, gy1, x_l1), KT * X_TILE, GRID_N - 1);
+            noc_semaphore_wait_min(sem_xfree, NGU_CORES * (q + 1));
+            noc_async_write_multicast(
+                x_l1, get_noc_multicast_addr(gx0, gy0, gx1, mc1_y1, x_l1), KT * X_TILE, mc1_n - 1);
+            if (mc2_n > 0) {
+                noc_async_write_multicast(
+                    x_l1, get_noc_multicast_addr(gx0, mc2_y, mc2_x1, mc2_y, x_l1), KT * X_TILE, mc2_n);
+            }
             noc_async_write_barrier();
             *sem_xgo = q + 1;
             noc_semaphore_set_multicast(
                 get_semaphore(sem_xgo_id),
-                get_noc_multicast_addr(gx0, gy0, gx1, gy1, get_semaphore(sem_xgo_id)),
-                GRID_N - 1);
+                get_noc_multicast_addr(gx0, gy0, gx1, mc1_y1, get_semaphore(sem_xgo_id)),
+                mc1_n - 1);
+            if (mc2_n > 0) {
+                noc_semaphore_set_multicast(
+                    get_semaphore(sem_xgo_id),
+                    get_noc_multicast_addr(gx0, mc2_y, mc2_x1, mc2_y, get_semaphore(sem_xgo_id)),
+                    mc2_n);
+            }
         }
     };
     auto x_wait = [&](uint32_t q) {
-        noc_semaphore_wait_min(sem_xgo, q + 1);
-        xb.push_back(KT);
+        if (is_ngu) {
+            noc_semaphore_wait_min(sem_xgo, q + 1);
+            xb.push_back(KT);
+        }
     };
 
     // prologue: the first pass's gate / up, then its x under them
@@ -289,7 +320,7 @@ void kernel_main() {
 
     for (uint32_t p = 0; p < n_pass; ++p) {
         const uint32_t l = pl[p];
-        if (p > 0) {
+        if (p > 0 && !XONCE) {
             x_wait(p);
         }
         // 1. the pass's gate / up land: to the compute block by block
@@ -308,7 +339,7 @@ void kernel_main() {
             issue_d(l);
         }
         // 2'. the next pass's rows of this sender's stripe (the compute tilizes them after this pass's gate / up)
-        if (p + 1 < n_pass) {
+        if (p + 1 < n_pass && !XONCE) {
             x_fetch(p + 1);
         }
         // 3. / 4. this core's activated tile to core 0, then the next pass's gate / up before the gather
@@ -365,7 +396,7 @@ void kernel_main() {
             }
         }
         // 7. the next pass's x row, under this pass's down matmul (its gate / up weights are already streaming)
-        if (p + 1 < n_pass) {
+        if (p + 1 < n_pass && !XONCE) {
             x_load(p + 1);
         }
     }
