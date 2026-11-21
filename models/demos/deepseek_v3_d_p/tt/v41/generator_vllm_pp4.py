@@ -38,8 +38,10 @@ DSpark drafter (``TtDSparkDrafter``, a ring per slot) on stage 3. The decode ste
 * more live requests: one plain row each, every slot of the pool in the step (the slots without a request at their
   last joined position, never committed: one capture whatever the live set), no drafts.
 
-The warm-up joins every slot from the warm-up prompt and captures the uniform step, the one-slot round and only then
-the draft call (a capture after the drafter's would place its outputs in the drafter's freed intermediates). The
+The warm-up joins every slot from the warm-up prompt, runs the uniform step's and the one-slot round's eager steps
+before either capture (a memo the round's eager path builds after the uniform capture is rewritten by its replays),
+then captures the uniform step, the round and only then the draft call (a capture after the drafter's would place its
+outputs in the drafter's freed intermediates). The
 prefill sets' drafter rings are made with the sets, before any capture (the hang fix's rule).
 ``TT_V41_PP4_SAMPLE_ON_DEVICE=1`` alone (K 0) samples the plain step on the device the same way (the round's sampling
 without the round, its control). The round needs ``V41_DECODE_SINGLE_QUERY=1`` and ``V41_DECODE_HOST_INPUTS=packed``
@@ -300,8 +302,9 @@ class DeepseekV41PP4ForCausalLM:
     def _warmup_spec(self, prompt: torch.Tensor, states: list) -> None:
         """The round's warm-up (TT_V41_PP4_SPEC_K): every slot joined from the warm-up prompt (the idle slots of
         every uniform step), then the uniform plain step of every slot and the one-slot round on slot 0, each run
-        eagerly and captured (``warmup`` eager steps, the capture, a replay), and only then the draft call. Nothing is
-        committed: every slot stays at the prompt's end, the warm-up's writes past it."""
+        eagerly (``warmup`` steps each, both before either capture), then each captured and replayed once, and only
+        then the draft call. Nothing is committed: every slot stays at the prompt's end, the warm-up's writes past
+        it."""
         n = self.decoders[0].num_slots
         for slot in range(n):
             for dec, state in zip(self.decoders, states, strict=True):
@@ -310,12 +313,20 @@ class DeepseekV41PP4ForCausalLM:
         self.drafter.load_rings_from_device(states[-1].dspark_rings, start=int(prompt.numel()), user=0, rank=0)
         token = int(prompt[-1])
         greedy = (1, 0.0, 0.0)
-        reps = self.decoders[0].warmup + 2
         uniform = {slot: [token] for slot in range(n)}
-        for _ in range(reps):
-            self._step(uniform, {slot: greedy for slot in uniform})
         block = {0: [token] + [SPEC_PAD] * SPEC_K}
-        for _ in range(reps):
+        # every layout's eager steps before the first capture, then each layout's capture and a replay: a memo the
+        # round's eager path builds (the index sources' split-selection constants of its merged selection,
+        # TtV41Indexer._split_const) must exist before the uniform step's capture, or it takes that capture's freed
+        # intermediates and every uniform replay rewrites it
+        # (every lone round after a multi-live step decoded garbage)
+        for _ in range(self.decoders[0].warmup):
+            self._step(uniform, {slot: greedy for slot in uniform})
+        for _ in range(self.decoders[0].warmup):
+            self._step(block, {0: greedy})
+        for _ in range(2):
+            self._step(uniform, {slot: greedy for slot in uniform})
+        for _ in range(2):
             self._step(block, {0: greedy})
         d3 = self.decoders[-1]
         p = d3.position(0)
