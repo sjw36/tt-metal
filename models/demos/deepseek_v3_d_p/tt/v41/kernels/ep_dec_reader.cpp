@@ -16,8 +16,10 @@
 //   (32 reads of X_PER_SENDER * 64 bytes) into ``cb_xrm``; their compute tilizes the strip into ``cb_xt``; the
 //   sender writes the 16 tiles to core 0's x row; core 0, once every sender's stripe is in and every core has
 //   released the previous x (``sem_xfree``: a core's reserve of the x CB returns when its compute popped the last
-//   pass's x), multicasts the row and the go. Pass q + 1's x is loaded under pass q's down stream and gather (step
-//   4'), and waited for at the top of pass q + 1 (the compute pops x right after a pass's gate / up matmuls).
+//   pass's x), multicasts the row and the go. Pass q + 1's rows are fetched at step 2' of pass q and its tile row
+//   is loaded at step 7, after pass q's down blocks are handed to the compute, so the gather and the down matmul
+//   never wait for it; it is waited for at the top of pass q + 1 (the compute pops x right after a pass's gate / up
+//   matmuls).
 //   The output is bfp8 TILE rows at the same regions (the writer: tile row region / 32 + i), the combine's input.
 //
 // compile_time_args = ep_ffn_reader.cpp's 32, then [cb_xrm, cb_xt, X_ROW_BYTES, NPASS_MAX, cb_out, OUT_TILE,
@@ -226,14 +228,12 @@ void kernel_main() {
             }
         }
     };
-    // pass q's x tile row to every core: this core's part (the x CB's reserve waits for the compute's pop of the
-    // previous pass's x; the senders read and hand over their tilized stripe; core 0 multicasts once every stripe
-    // is in and every core has released the previous row)
-    auto x_load = [&](uint32_t q) {
-        if (q > 0) {
-            xb.reserve_back(KT);
-        }
-        noc_semaphore_inc(core0_xfree, 1);
+    // pass q's x tile row to every core, in two parts. x_fetch: the senders read the block's 32 rows of their stripe
+    // into the row-major CB (issued early, at step 2 of the pass before: the compute tilizes them after that pass's
+    // gate / up). x_load (after step 6, so the gather and the down stream do not wait for it): the x CB's reserve
+    // (the compute popped the previous row after its gate / up), the senders hand over their tilized stripe, and
+    // core 0 multicasts once every stripe is in and every core has released the previous row.
+    auto x_fetch = [&](uint32_t q) {
         if (x_sender) {
             xrm.reserve_back(X_PER_SENDER);
             const uint32_t rm_l1 = xrm.get_write_ptr();
@@ -244,6 +244,14 @@ void kernel_main() {
             }
             noc_async_read_barrier_with_trid(TRID_X);
             xrm.push_back(X_PER_SENDER);
+        }
+    };
+    auto x_load = [&](uint32_t q) {
+        if (q > 0) {
+            xb.reserve_back(KT);
+        }
+        noc_semaphore_inc(core0_xfree, 1);
+        if (x_sender) {
             xt.wait_front(X_PER_SENDER);
             noc_async_write(xt.get_read_ptr(), core0_x + x_first * X_TILE, X_PER_SENDER * X_TILE);
             noc_async_write_barrier();
@@ -275,6 +283,7 @@ void kernel_main() {
         }
         issue_gu(pl[0]);
     }
+    x_fetch(0);
     x_load(0);
     x_wait(0);
 
@@ -298,6 +307,10 @@ void kernel_main() {
             down.reserve_back(NB_D * d_blk_tiles);
             issue_d(l);
         }
+        // 2'. the next pass's rows of this sender's stripe (the compute tilizes them after this pass's gate / up)
+        if (p + 1 < n_pass) {
+            x_fetch(p + 1);
+        }
         // 3. / 4. this core's activated tile to core 0, then the next pass's gate / up before the gather
         if (my_ngu != NONE) {
             act.wait_front(TPC);
@@ -316,10 +329,6 @@ void kernel_main() {
                 }
                 issue_gu(pl[p + 1]);
             }
-        }
-        // 4'. the next pass's x row, under this pass's down stream and gather
-        if (p + 1 < n_pass) {
-            x_load(p + 1);
         }
         // 5. the gather
         if (p > 0) {
@@ -354,6 +363,10 @@ void kernel_main() {
                 noc_async_read_barrier_with_trid(TRID_D + b);
                 down.push_back(d_blk_tiles);
             }
+        }
+        // 7. the next pass's x row, under this pass's down matmul (its gate / up weights are already streaming)
+        if (p + 1 < n_pass) {
+            x_load(p + 1);
         }
     }
     noc_async_read_set_trid(0);
