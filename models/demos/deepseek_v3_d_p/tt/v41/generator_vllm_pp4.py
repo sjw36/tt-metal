@@ -21,6 +21,29 @@ declared chunk; 10,240 does not compile on a stage), ``TT_V41_PP4_WARMUP`` (1: a
 build, so the first served request pays no kernel compile), ``TT_V41_PP4_DECODE_TRACE`` (1: each stage's decode step
 captured during the warm-up and replayed; needs the plugin's ``trace_region_size``), ``TT_V41_PREFILL_SLOTS`` (2:
 prefill state sets, allocated before the capture).
+
+**The speculative round** (``TT_V41_PP4_SPEC_K=K``, default 0: the generator exactly as without it;
+speculative decoding is out of scope, so it is a measured option, not the served configuration). Each stage's decoder is
+then a ``StageVerifyDecoder`` (tests/v41/pp4_spec: the verify step cut into the stage) with the slots' 16 real MoE
+rows a rank, the DSpark seeder on stage 3's PP4Stage (the prefill seeds each prefill state's drafter rings) and the
+DSpark drafter (``TtDSparkDrafter``, a ring per slot) on stage 3. The decode step samples on the device (the plugin's
+``sample_on_device_mode: decode_only``; the plugin's model-owned round contract, ``config.MODEL_OWNED_SPEC``):
+
+* one live request, on slot 0 (a request takes the lowest free slot; the round's one capture is slot 0's): a round. Its block (the last
+  token and the drafts the scheduler hands back, padded to ``1 + K``) on the slot's row and the next ``K`` (idle)
+  slots' rows, consecutive (the ratio-2 pooling needs them so), through the four stages; the
+  accept on the host (the longest prefix whose draws equal the drafts: the match rule, exact for greedy, and the
+  sampled round's law with the device sampler); the commit on every stage; one draft call on stage 3, whose drafts
+  ``take_drafts`` hands the scheduler;
+* more live requests: one plain row each, every slot of the pool in the step (the slots without a request at their
+  last joined position, never committed: one capture whatever the live set), no drafts.
+
+The warm-up joins every slot from the warm-up prompt and captures the uniform step, the one-slot round and only then
+the draft call (a capture after the drafter's would place its outputs in the drafter's freed intermediates). The
+prefill sets' drafter rings are made with the sets, before any capture (the hang fix's rule).
+``TT_V41_PP4_SAMPLE_ON_DEVICE=1`` alone (K 0) samples the plain step on the device the same way (the round's sampling
+without the round, its control). The round needs ``V41_DECODE_SINGLE_QUERY=1`` and ``V41_DECODE_HOST_INPUTS=packed``
+(the verify decoder asserts them).
 """
 
 import os
@@ -42,6 +65,10 @@ from models.demos.deepseek_v3_d_p.tt.v41.weights import resolve_checkpoint
 # V41_PP4_GEN_CALL_LOG=1 (diagnosis): every entry point
 # the plugin calls is logged with its arguments, the slots, the pending prefills and the prefill set
 CALL_LOG = os.environ.get("V41_PP4_GEN_CALL_LOG", "0") == "1"
+# the speculative round (the module docstring): K drafts a round, 0 off; device sampling of the decode step
+SPEC_K = int(os.environ.get("TT_V41_PP4_SPEC_K", "0"))
+SAMPLE_ON_DEVICE = SPEC_K > 0 or os.environ.get("TT_V41_PP4_SAMPLE_ON_DEVICE", "0") == "1"
+SPEC_PAD = 0  # a pad draft and an idle slot's token: never committed
 
 
 def _call(what: str, **kw) -> None:
@@ -56,12 +83,16 @@ def _round_up(x: int, m: int) -> int:
 class DeepseekV41PP4ForCausalLM:
     model_capabilities = {
         "supports_prefix_caching": False,
-        "supports_sample_on_device": False,
+        "supports_sample_on_device": SAMPLE_ON_DEVICE,
         "supports_async_decode": False,
     }
 
-    def __init__(self, meshes, pipe, decoders, max_batch_size: int, vllm_config=None):
+    def __init__(self, meshes, pipe, decoders, max_batch_size: int, vllm_config=None, drafter=None):
         self.meshes, self.pipe, self.decoders = meshes, pipe, decoders
+        self.drafter = drafter  # the speculative round's (TT_V41_PP4_SPEC_K), else None
+        self.last_drafts: dict[int, list[int]] = {}  # decode_forward's row -> its next drafts (take_drafts)
+        self.last_draft: dict = {}
+        self.spec_stats = {"rounds": 0, "accepted": 0, "emitted": 0, "plain_steps": 0}
         self.max_batch_size = max_batch_size
         self.slots: OrderedDict[int, int] = OrderedDict()  # request key -> decode slot
         self.free = list(range(decoders[0].num_slots))
@@ -71,6 +102,10 @@ class DeepseekV41PP4ForCausalLM:
         # decode step's capture, which a state allocated after it could overlap (the validate skill's trace rules)
         n = int(os.environ.get("TT_V41_PREFILL_SLOTS", 2))
         self.prefill_sets = [[st.new_state() for st in pipe.stages] for _ in range(n)]
+        if drafter is not None:  # the drafter rings each prefill state seeds, made with the set, before any capture
+            for states in self.prefill_sets:
+                states[-1].dspark_rings = pipe.stages[-1].dspark.new_rings()
+            # a request takes the lowest free slot (``_join``): a lone request is on slot 0, whose round is captured
         self.next_set = 0
         # the MoE gates' memoized padding configs (TtMoEGatePrefill.build_padding_config: one device tensor per chunk
         # valid length) that live for the run: built here, before the decode capture. Any other length's config is
@@ -113,23 +148,51 @@ class DeepseekV41PP4ForCausalLM:
         )
 
         def build(mesh, layers, embedding, head):
-            return PP4Stage(
+            st = PP4Stage(
                 mesh, layers, ckpt, top, root, tokenizer, max_seq=max_seq, chunk=chunk, embedding=embedding, head=head
             )
+            if head and SPEC_K:
+                from models.demos.deepseek_v3_d_p.tt.v41.dspark import TtV41DSpark
+                from models.demos.deepseek_v3_d_p.tt.v41.dspark_weights import seeding_weights
+
+                st.dspark = TtV41DSpark(mesh, C, seeding_weights(ckpt, C))  # the prefill seeds the drafter's rings
+            return st
 
         pipe = PP4Pipeline(meshes, [cut_layers("literal", s) for s in range(STAGES)], build)
-        decoders = [
-            StageDecoder(
-                st,
-                root,
-                max_batch_size // sp,
-                plan_in=pipe.plan[s - 1] if s else None,
-                plan_out=pipe.plan[s] if s < STAGES - 1 else None,
-                trace=os.environ.get("TT_V41_PP4_DECODE_TRACE", "0") == "1",
-            )
-            for s, st in enumerate(pipe.stages)
-        ]
-        gen = cls(meshes, pipe, decoders, max_batch_size)
+        users = max_batch_size // sp
+        trace = os.environ.get("TT_V41_PP4_DECODE_TRACE", "0") == "1"
+        if SPEC_K:
+            from models.demos.deepseek_v3_d_p.tests.v41.pp4_spec import StageVerifyDecoder
+
+            assert 1 <= SPEC_K <= 3 and SPEC_K < users, f"TT_V41_PP4_SPEC_K {SPEC_K}: 1 to 3 drafts"
+            decoders = [
+                StageVerifyDecoder(
+                    st,
+                    root,
+                    users,
+                    plan_in=pipe.plan[s - 1] if s else None,
+                    plan_out=pipe.plan[s] if s < STAGES - 1 else None,
+                    trace=trace,
+                    real_rows=users,  # the slots' rows: a one-slot block on consecutive rows
+                )
+                for s, st in enumerate(pipe.stages)
+            ]
+            drafter = cls._build_drafter(meshes[-1], ckpt, top, pipe.stages[-1], decoders, users, trace)
+        else:
+            decoders = [
+                StageDecoder(
+                    st,
+                    root,
+                    users,
+                    plan_in=pipe.plan[s - 1] if s else None,
+                    plan_out=pipe.plan[s] if s < STAGES - 1 else None,
+                    trace=trace,
+                    sample_on_device=SAMPLE_ON_DEVICE,
+                )
+                for s, st in enumerate(pipe.stages)
+            ]
+            drafter = None
+        gen = cls(meshes, pipe, decoders, max_batch_size, drafter=drafter)
         logger.info(
             f"DeepSeek-V4.1-Flash PP4: four (2,4) stages built in {time.time() - t0:.0f} s; max_seq_len {max_seq}, "
             f"chunk {chunk}, {decoders[0].num_slots} decode slots a stage"
@@ -139,6 +202,43 @@ class DeepseekV41PP4ForCausalLM:
             # environment has no TT_V41_HF_SNAPSHOT for the oracle's text (the engine died on it)
             gen._warmup(torch.randint(1, C.VOCAB_SIZE, (1023,), generator=torch.Generator().manual_seed(0)))
         return gen
+
+    @staticmethod
+    def _build_drafter(mesh, ckpt, top, st3, decoders, users: int, trace: bool):
+        """The DSpark drafter on stage 3 (TT_V41_PP4_SPEC_K): a ring per slot at the verify pool's ring slots, bfp8
+        routed experts (``V41_PP4_DRAFTER_DTYPE``) from ``V41_PP4_DSPARK_CACHE``, a tied embedding of its own, the
+        stage's head shared; its buffers staged and every verify decoder's merged-selection pages for the one-slot
+        block built, before any capture."""
+        from pathlib import Path
+
+        from models.demos.deepseek_v3_d_p.tests.v41.pp4_spec import ring_dummy
+        from models.demos.deepseek_v3_d_p.tests.v41.weight_cache import EXPERT_DTYPES
+        from models.demos.deepseek_v3_d_p.tt.v41.dspark_drafter import TtDSparkDrafter
+        from models.demos.deepseek_v3_d_p.tt.v41.head import TtV41Embedding
+
+        for dec in decoders:
+            dec.prepare_merge([dec.block_rows(0, SPEC_K, one_slot=True)])
+        root = os.environ.get("V41_PP4_DSPARK_CACHE")
+        assert root, "TT_V41_PP4_SPEC_K needs V41_PP4_DSPARK_CACHE (the drafter's device-weight cache root)"
+        dtype = EXPERT_DTYPES[os.environ.get("V41_PP4_DRAFTER_DTYPE", "bfp8")]
+        dec3 = decoders[-1]
+        embedding = TtV41Embedding(mesh, C, top["embed.weight"])
+        drafter = TtDSparkDrafter(
+            mesh,
+            C,
+            ckpt,
+            embedding,
+            None,
+            Path(root),
+            dtype,
+            shared_head=st3.head,
+            trace=trace,
+            ring_slots=dec3.ring_slots,
+            users=users,
+        )
+        drafter.gather_sp = dec3.pool.gather_sp
+        drafter.stage(drafter.host_inputs_blocks([ring_dummy(users)] * dec3.sp))
+        return drafter
 
     @staticmethod
     def _gates(stage) -> list:
@@ -183,14 +283,62 @@ class DeepseekV41PP4ForCausalLM:
         self._padding_configs(sorted({self.pipe.stages[0].chunk, *self._chunk_lengths(int(prompt.numel()))}), pin=True)
         states = self.prefill_sets[0]
         self.pipe.prefill(prompt, 1, states=states)
+        if self.drafter is not None:
+            self._warmup_spec(prompt, states)
+            logger.info(f"DeepSeek-V4.1-Flash PP4: speculative warm-up (K {SPEC_K}) in {time.time() - t0:.0f} s")
+            return
         for dec, state in zip(self.decoders, states, strict=True):
             dec.join(0, prompt, state)
         token = int(prompt[-1])
         for _ in range(steps):
-            token = int(self._step({0: token})[0].argmax())
+            out = self._step({0: token}, {0: (1, 0.0, 0.0)} if SAMPLE_ON_DEVICE else None)[0]
+            token = int(out) if SAMPLE_ON_DEVICE else int(out.argmax())
         for dec in self.decoders:
             dec.leave(0)
         logger.info(f"DeepSeek-V4.1-Flash PP4: warm-up in {time.time() - t0:.0f} s")
+
+    def _warmup_spec(self, prompt: torch.Tensor, states: list) -> None:
+        """The round's warm-up (TT_V41_PP4_SPEC_K): every slot joined from the warm-up prompt (the idle slots of
+        every uniform step), then the uniform plain step of every slot and the one-slot round on slot 0, each run
+        eagerly and captured (``warmup`` eager steps, the capture, a replay), and only then the draft call. Nothing is
+        committed: every slot stays at the prompt's end, the warm-up's writes past it."""
+        n = self.decoders[0].num_slots
+        for slot in range(n):
+            for dec, state in zip(self.decoders, states, strict=True):
+                dec.join(slot, prompt, state)
+        users = self.decoders[0].users
+        self.drafter.load_rings_from_device(states[-1].dspark_rings, start=int(prompt.numel()), user=0, rank=0)
+        token = int(prompt[-1])
+        greedy = (1, 0.0, 0.0)
+        reps = self.decoders[0].warmup + 2
+        uniform = {slot: [token] for slot in range(n)}
+        for _ in range(reps):
+            self._step(uniform, {slot: greedy for slot in uniform})
+        block = {0: [token] + [SPEC_PAD] * SPEC_K}
+        for _ in range(reps):
+            self._step(block, {0: greedy})
+        d3 = self.decoders[-1]
+        p = d3.position(0)
+        self.drafter.trace = True
+        for _ in range(self.drafter.warmup + 2):
+            self._draft({0: (0, token, p, [(d3.rows[0][0], p)])}, users)
+        for dec in self.decoders:
+            for slot in range(n):
+                dec.pending_carry.pop(slot, None)
+
+    def _draft(self, entries: dict, users: int) -> dict:
+        """One stage-3 draft call: ``entries`` slot -> (user, token, position, taps), the idle ranks padded ->
+        slot -> its K next drafts."""
+        from models.demos.deepseek_v3_d_p.tests.v41.pp4_spec import draft_calls, pad_entries
+
+        d3 = self.decoders[-1]
+        by_rank: list = [[] for _ in range(d3.sp)]
+        for slot, (u, token, position, taps) in entries.items():
+            by_rank[slot // users].append({"user": u, "token": token, "position": position, "taps": taps})
+        rec: dict = {}
+        got = draft_calls(self.drafter, d3, pad_entries(by_rank, users), rec)
+        self.last_draft = rec
+        return {slot: got[(slot // users, e[0])][:SPEC_K] for slot, e in entries.items()}
 
     @classmethod
     def get_max_tokens_all_users(
@@ -278,21 +426,31 @@ class DeepseekV41PP4ForCausalLM:
         if key in self.slots:
             return self.slots[key]
         states, prompt = self.pending.pop(key)
-        slot = self.free.pop() if self.free else self.slots.popitem(last=False)[1]
+        if self.drafter is not None and self.free:  # the round: the lowest free slot (slot 0 is the captured round's)
+            slot = min(self.free)
+            self.free.remove(slot)
+        else:
+            slot = self.free.pop() if self.free else self.slots.popitem(last=False)[1]
         for dec, state in zip(self.decoders, states, strict=True):
             dec.join(slot, prompt, state)
+        if self.drafter is not None:
+            users = self.decoders[0].users
+            self.drafter.load_rings_from_device(
+                states[-1].dspark_rings, start=int(prompt.numel()), user=slot % users, rank=slot // users
+            )
         self.slots[key] = slot
         return slot
 
-    def _step(self, tokens: dict[int, int]) -> dict[int, torch.Tensor]:
-        """One token for ``tokens`` (slot -> token) through the four stages, serially; slot -> fp32 logits."""
+    def _step(self, tokens: dict, sampling: dict | None = None) -> dict:
+        """One token for ``tokens`` (slot -> token, or a verify block) through the four stages, serially; slot -> fp32
+        logits, or (sampling on the device: ``sampling`` slot -> (top_k, top_p, temperature)) the sampled ids."""
         recv, out = None, None
         for s, dec in enumerate(self.decoders):
             if s:
                 for name, buf in dec.inb.items():
                     ttnn.copy(recv[name], buf)
                 dec.candidates_in = self.decoders[s - 1].candidates_out
-            out = dec.decode(tokens)
+            out = dec.decode(tokens, sampling) if SAMPLE_ON_DEVICE else dec.decode(tokens)
             if s < STAGES - 1:
                 recv = self.pipe.carry_decode(s, dec.outb)
         return out
@@ -300,8 +458,16 @@ class DeepseekV41PP4ForCausalLM:
     def decode_forward(
         self, tokens, page_table, kv_cache=None, start_pos=None, enable_trace=False, read_from_device=True, **kwargs
     ):
-        """-> fp32 [B, 1, vocab] on the host; idle rows (key 0) are zeros."""
-        assert kwargs.get("sampling_params") is None, "PP4: host sampling only"
+        """-> fp32 [B, 1, vocab] on the host; idle rows (key 0) are zeros. Sampling on the device (``sampling_params``
+        given): the sampled ids [B] int32, or under the round ``[B, 1 + K]`` int32, each row's emitted tokens and -1
+        past them."""
+        params = kwargs.get("sampling_params")
+        assert (params is not None) == SAMPLE_ON_DEVICE, (
+            f"PP4: the decode step samples {'on the device' if SAMPLE_ON_DEVICE else 'on the host'}; sampling_params "
+            f"{'given' if params is not None else 'missing'}"
+        )
+        if self.drafter is not None:
+            return self._decode_forward_spec(tokens, page_table, start_pos, params)
         rows = tokens.shape[0]
         keys = [self._key(page_table, b) for b in range(rows)]
         _call(
@@ -328,14 +494,104 @@ class DeepseekV41PP4ForCausalLM:
             assert start_pos is None or int(start_pos[b]) == user.position, (int(start_pos[b]), user.position)
             step[slot] = int(tokens[b, 0])
             where[b] = slot
-        out = torch.zeros(rows, 1, C.VOCAB_SIZE, dtype=torch.float32)
+        sampling = {slot: self._sampling(params, b) for b, slot in where.items()} if SAMPLE_ON_DEVICE else None
+        if SAMPLE_ON_DEVICE:
+            out = torch.zeros(rows, dtype=torch.int32)
+        else:
+            out = torch.zeros(rows, 1, C.VOCAB_SIZE, dtype=torch.float32)
         if step:
             t0 = time.time()
-            logits = self._step(step)
+            logits = self._step(step, sampling)
             for b, slot in where.items():
-                out[b, 0] = logits[slot]
+                if SAMPLE_ON_DEVICE:
+                    out[b] = int(logits[slot])
+                else:
+                    out[b, 0] = logits[slot]
             self.last = {"decode_rows": len(step), "decode_s": round(time.time() - t0, 4)}
         return out
+
+    @staticmethod
+    def _sampling(params, b: int) -> tuple:
+        """Row ``b``'s (top_k, top_p, temperature) of the plugin's device ``sampling_params``."""
+
+        def at(v):
+            if isinstance(v, (list, tuple)):
+                return v[b]
+            return v[b].item() if hasattr(v, "shape") and len(v.shape) else v
+
+        penalty = getattr(params, "repetition_penalty", 1.0)
+        assert float(at(penalty) if penalty is not None else 1.0) == 1.0, "PP4 device sampling: no repetition penalty"
+        return int(at(params.top_k)), float(at(params.top_p)), float(at(params.temperature))
+
+    def _decode_forward_spec(self, tokens, page_table, start_pos, params) -> torch.Tensor:
+        """``decode_forward`` under TT_V41_PP4_SPEC_K (the module docstring): one live request on a slot whose block
+        fits its rank runs a round; otherwise every slot of the pool steps one plain row (the live ones committed)."""
+        K, users = SPEC_K, self.decoders[0].users
+        rows = tokens.shape[0]
+        ragged = tokens.shape[1] > 1
+        assert not ragged or tokens.shape[1] == 1 + K, (tuple(tokens.shape), K)
+        out = torch.full((rows, 1 + K), -1, dtype=torch.int32) if ragged else torch.zeros(rows, dtype=torch.int32)
+        self.last_drafts = {}
+        live, given = {}, {}
+        for b in range(rows):
+            key = self._key(page_table, b)
+            if key == 0:
+                continue
+            slot = self._join(key)
+            self.slots.move_to_end(key)
+            pos = self.decoders[0].position(slot)
+            assert start_pos is None or int(start_pos[b]) == pos, (int(start_pos[b]), pos)
+            live[slot] = b
+            given[slot] = [int(t) for t in tokens[b, 1:].tolist() if int(t) >= 0] if ragged else []
+        if not live:
+            return out
+        t0 = time.time()
+        d3 = self.decoders[-1]
+        if ragged and len(live) == 1 and next(iter(live)) == 0:  # the round's one capture is slot 0's block
+            ((slot, b),) = live.items()
+            drafts = given[slot][:K]
+            block = [int(tokens[b, 0])] + drafts + [SPEC_PAD] * (K - len(drafts))
+            res = self._step({slot: block}, {slot: self._sampling(params, b)})[slot]
+            a, emitted = d3.accept(block[: 1 + len(drafts)], res[: 1 + len(drafts)])
+            p = d3.position(slot)
+            for dec in self.decoders:
+                dec.commit(slot, a)
+            taps = [(d3.rows[slot][j], p + j) for j in range(a + 1)]
+            nxt = self._draft({slot: (slot % users, int(emitted[-1]), p + a, taps)}, users)[slot]
+            out[b, : len(emitted)] = torch.tensor(emitted, dtype=torch.int32)
+            self.last_drafts[b] = list(nxt)
+            self.spec_stats["rounds"] += 1
+            self.spec_stats["accepted"] += a
+            self.spec_stats["emitted"] += len(emitted)
+            self.last = {"decode_rows": 1, "round": True, "accepted": a, "decode_s": round(time.time() - t0, 4)}
+            return out
+        # every slot one plain row: the live ones' tokens, the idle slots at their last position, uncommitted
+        step = {slot: [SPEC_PAD] for slot in range(self.decoders[0].num_slots)}
+        sampling = {slot: (1, 0.0, 0.0) for slot in step}
+        for slot, b in live.items():
+            step[slot] = [int(tokens[b, 0])]
+            sampling[slot] = self._sampling(params, b)
+        res = self._step(step, sampling)
+        for slot, b in live.items():
+            for dec in self.decoders:
+                dec.commit(slot, 0)
+            if ragged:
+                out[b, 0] = int(res[slot][0])
+            else:
+                out[b] = int(res[slot][0])
+            self.last_drafts[b] = []
+        for dec in self.decoders:  # the idle slots' uncommitted rows leave no carry to place
+            for slot in step:
+                if slot not in live:
+                    dec.pending_carry.pop(slot, None)
+        self.spec_stats["plain_steps"] += 1
+        self.last = {"decode_rows": len(live), "round": False, "decode_s": round(time.time() - t0, 4)}
+        return out
+
+    def take_drafts(self) -> dict[int, list[int]]:
+        """The model-owned round's drafts after a ``decode_forward``: row -> the drafts of its next step, once."""
+        drafts, self.last_drafts = self.last_drafts, {}
+        return drafts
 
     def read_decode_output(self, tt_out, async_read=False):
         return tt_out, []

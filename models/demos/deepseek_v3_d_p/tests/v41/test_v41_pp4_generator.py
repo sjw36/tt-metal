@@ -7,7 +7,7 @@ way the plugin issues them: ``prefill_forward`` of two prompts in one call (rows
 ``decode_forward`` round of both, ``release_request`` of one, a third request reusing its slot, and decode steps
 teacher-forced on the text. Judged by ``book_top1`` over the decoded steps (>= 0.9).
 
-``V41_PP4_GEN_STEPS`` (16), ``V41_PP4_GEN_SLOTS`` (max_batch_size, 32), ``V41_PP4_GEN_MAX_SEQ`` (the
+``V41_PP4_GEN_SPEC`` (the speculative round, below), ``V41_PP4_GEN_STEPS`` (16), ``V41_PP4_GEN_SLOTS`` (max_batch_size, 32), ``V41_PP4_GEN_MAX_SEQ`` (the
 max_seq_len handed to initialize_vllm_model, 10240: the served catalog's max_context), ``V41_PP4_OUT``.
 """
 
@@ -34,6 +34,16 @@ SERIAL = int(os.environ.get("V41_PP4_GEN_SERIAL", 0))
 # V41_PP4_GEN_SERIAL_LEN=n: every serial request n tokens long (default 300, 301, 302), e.g. 220, the served gate's prompt
 SERIAL_LEN = int(os.environ.get("V41_PP4_GEN_SERIAL_LEN", 0))
 OUT = os.environ.get("V41_PP4_OUT")
+# V41_PP4_GEN_SPEC=N: the generator built with
+# TT_V41_PP4_SPEC_K (the speculative round) driven as the plugin's model-owned round contract drives it, greedy on
+# the device: three requests one after another (prompts of V41_PP4_GEN_SPEC_LEN tokens, 1,023 by default, from the
+# book at 0, 1,024 and 2,048), each decoded until N tokens are committed, the drafts ``take_drafts`` returned fed back
+# as the scheduler would (V41_PP4_GEN_SPEC_NODRAFT=1: never, every round then commits one token: the same graph
+# without drafts, the exactness reference), then two requests at once (the uniform plain step). Every committed token
+# is recorded; two runs are compared token by token.
+SPEC = int(os.environ.get("V41_PP4_GEN_SPEC", 0))
+SPEC_LEN = int(os.environ.get("V41_PP4_GEN_SPEC_LEN", 1023))
+SPEC_NODRAFT = os.environ.get("V41_PP4_GEN_SPEC_NODRAFT", "0") == "1"
 # V41_PP4_GEN_DIAG=1: around each serial request's
 # prefill, log each stage's program-cache entries and read every MoE gate's memoized padding config back from every
 # chip against the rows it was built from. A config allocated after the decode capture can sit in the capture's freed
@@ -87,6 +97,9 @@ def test_v41_pp4_generator(mesh_device, device_params):
         "max_seq": MAX_SEQ,
     }
     text = orc.text_tokens(4096)[0]
+    if SPEC:
+        _spec(gen, text, result, mesh_device)
+        return
     if SERIAL:
         _serial(gen, text, result, mesh_device)
         return
@@ -181,6 +194,120 @@ def _serial(gen, text, result, mesh_device):
         assert result["book_top1"] >= 0.9, result["book_top1"]
     except BaseException:
         logger.exception("test_v41_pp4_generator serial failed")
+        raise
+    finally:
+        release_stages(mesh_device, gen.meshes)
+
+
+class _Greedy:
+    """The plugin's device ``sampling_params`` for ``rows`` greedy rows."""
+
+    def __init__(self, rows: int):
+        self.temperature, self.top_k, self.top_p = [0.0] * rows, [1] * rows, [0.0] * rows
+        self.repetition_penalty = [1.0] * rows
+
+
+def _spec(gen, text, result, mesh_device):
+    """V41_PP4_GEN_SPEC: the round through the plugin's contract (the module's switch)."""
+    from models.demos.deepseek_v3_d_p.tt.v41.generator_vllm_pp4 import SPEC_K
+
+    assert SPEC_K and gen.drafter is not None, "V41_PP4_GEN_SPEC needs TT_V41_PP4_SPEC_K"
+    K = SPEC_K
+    try:
+        reqs, committed = [], {}
+        for k, key in enumerate((31, 32, 33)):
+            start, n = k * 1024, SPEC_LEN
+            tk = torch.zeros(1, n, dtype=torch.int64)
+            tk[0] = text[start : start + n]
+            t0 = time.time()
+            out = gen.prefill_forward(tk, torch.tensor([[key, 0]]), None, False, torch.tensor([n]), torch.zeros(1))
+            stream, pos, drafts, steps = [int(out[0, 0].argmax())], n, [], []
+            while len(stream) < SPEC + 1:
+                toks = torch.full((1, 1 + K), -1, dtype=torch.int32)
+                toks[0, 0] = stream[-1]
+                for j, d in enumerate([] if SPEC_NODRAFT else drafts[:K]):
+                    toks[0, 1 + j] = d
+                t1 = time.time()
+                got = gen.decode_forward(
+                    toks,
+                    torch.tensor([[key, 0]], dtype=torch.int32),
+                    None,
+                    torch.tensor([pos]),
+                    sampling_params=_Greedy(1),
+                )
+                emitted = [int(t) for t in got[0].tolist() if int(t) >= 0]
+                assert 1 <= len(emitted) <= 1 + K, emitted
+                drafts = gen.take_drafts().get(0, [])
+                assert len(drafts) == K, drafts
+                stream += emitted
+                pos += len(emitted)
+                steps.append({"s": round(time.time() - t1, 4), "emitted": len(emitted), **gen.last})
+            gen.release_request(key)
+            committed[str(key)] = stream
+            dts = sorted(x["s"] for x in steps[4:]) or [0.0]
+            reqs.append(
+                {
+                    "key": key,
+                    "prefill_s": round(t1 - t0, 2) if steps else None,
+                    "steps": len(steps),
+                    "tokens": len(stream) - 1,
+                    "median_step_s": dts[len(dts) // 2],
+                    "tokens_a_step": round((len(stream) - 1) / len(steps), 4),
+                    "rounds": sum(1 for x in steps if x.get("round")),
+                }
+            )
+            logger.info(f"pp4 generator spec: {reqs[-1]}")
+        # two requests at once: the uniform plain step (no round, no drafts)
+        lengths = {41: SPEC_LEN, 42: SPEC_LEN + 1}
+        tk = torch.zeros(2, max(lengths.values()), dtype=torch.int64)
+        for b, n in enumerate(lengths.values()):
+            tk[b, :n] = text[3072 : 3072 + n]
+        out = gen.prefill_forward(
+            tk,
+            torch.tensor([[k, 0] for k in lengths], dtype=torch.int32),
+            None,
+            False,
+            torch.tensor(list(lengths.values())),
+            torch.zeros(2, dtype=torch.int64),
+        )
+        streams = {k: [int(out[b, 0].argmax())] for b, k in enumerate(lengths)}
+        pos = dict(lengths)
+        for _ in range(8):
+            keys = list(pos)
+            toks = torch.full((2, 1 + K), -1, dtype=torch.int32)
+            for b, k in enumerate(keys):
+                toks[b, 0] = streams[k][-1]
+            got = gen.decode_forward(
+                toks,
+                torch.tensor([[k, 0] for k in keys], dtype=torch.int32),
+                None,
+                torch.tensor([pos[k] for k in keys]),
+                sampling_params=_Greedy(2),
+            )
+            assert gen.last["round"] is False and gen.take_drafts() == {0: [], 1: []}
+            for b, k in enumerate(keys):
+                emitted = [int(t) for t in got[b].tolist() if int(t) >= 0]
+                assert len(emitted) == 1, emitted
+                streams[k] += emitted
+                pos[k] += 1
+        for k in lengths:
+            gen.release_request(k)
+            committed[str(k)] = streams[k]
+        result.update(
+            {
+                "label": "PP4_GENERATOR_spec",
+                "spec_k": K,
+                "nodraft": SPEC_NODRAFT,
+                "requests": reqs,
+                "committed": committed,
+                "spec_stats": gen.spec_stats,
+            }
+        )
+        logger.info("V41_PP4_GENERATOR_RESULT " + json.dumps({k: v for k, v in result.items() if k != "committed"}))
+        if OUT:
+            save_json(OUT, result)
+    except BaseException:
+        logger.exception("test_v41_pp4_generator spec failed")
         raise
     finally:
         release_stages(mesh_device, gen.meshes)
