@@ -812,6 +812,192 @@ def case_decode_vs_grouped(stage) -> list[dict]:
     return [rec]
 
 
+STA_USERS = int(
+    os.environ.get("V41_TE_STA_USERS", "4")
+)  # live rows a chip of the synthetic routing (4: the 8-user step)
+
+
+def case_stationary_vs_grouped(stage) -> list[dict]:
+    """The stationary row: ``EpFfnDecode`` in its stationary mode against the
+    grouped op on one dispatch buffer built as the dispatch builds it. A synthetic routing of two chips' 64-row tiles
+    (``STA_USERS`` live rows a chip, rows 32 .. repeating them as the decode tile does, the pad rows the sentinel) over
+    the 48 local experts: every (chip, token, slot) in order takes its expert's next region row, the regions packed as
+    ``route_offsets`` packs them, the rows bfp8-exact. The grouped op and the pipe (fed the gathered index tiles) on
+    that buffer: per expert (the four real-weight experts of ``MATVEC_CHECK``), equal elements, PCC between and each
+    against ``TorchExpert`` on the expert's rows. Then both timed on a routing where every expert has 8 rows (16 live
+    rows a chip, their duplicates, 6 experts a token cyclically)."""
+    from models.demos.deepseek_v3_d_p.reference.tt.moe.expert import TorchExpert  # noqa: PLC0415
+    from models.demos.deepseek_v3_d_p.tt.v41 import moe_c1  # noqa: PLC0415
+
+    dt, local, GH, GROWS, K = "bfp4", 48, 2, 64, 6
+    mapper = ttnn.ReplicateTensorToMesh(stage)
+    gates, ups, downs = alloc_expert_weights(stage, local, HID, dt)
+    ref_w = {}
+    for e in MATVEC_CHECK:
+        g = torch.Generator().manual_seed(1000 + e)
+        w = {
+            "gate_proj": torch.randn(HID, EMB, generator=g) * 0.02,
+            "up_proj": torch.randn(HID, EMB, generator=g) * 0.02,
+            "down_proj": torch.randn(EMB, HID, generator=g) * 0.02,
+        }
+        ref_w[e] = w
+
+        def dev(t: torch.Tensor, n: int) -> Any:
+            host = ttnn.from_torch(t.T.contiguous(), dtype=DTYPES[dt], layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper)
+            mc = routed_expert_weight_memory_config(stage, n, dram_nd_sharded=True)
+            return ttnn.to_device(host, stage, memory_config=mc)
+
+        for lst, key, n in ((gates, "gate_proj", HID), (ups, "up_proj", HID), (downs, "down_proj", EMB)):
+            ttnn.deallocate(lst[e])
+            lst[e] = dev(w[key], n)
+    module = routed_expert(stage, (gates, ups, downs), local, HID, dt, WHOLE_MAX_TOKENS)
+    pipe = moe_c1.EpFfnDecode(module, stage, EMB, local, local, WHOLE_ROWS, stationary=(GH, GROWS))
+
+    def routing(users: int, seed: int, cyclic: bool) -> torch.Tensor:
+        """``[GH, GROWS, K]`` int32 slot ids: rows < users and 32 .. 32 + users live (the same picks), else E."""
+        g = torch.Generator().manual_seed(seed)
+        ids = torch.full((GH, GROWS, K), local, dtype=torch.int32)
+        for h in range(GH):
+            for t in range(users):
+                if cyclic:
+                    pick = torch.tensor([((h * users + t) * K + k) % local for k in range(K)], dtype=torch.int32)
+                else:
+                    pick = torch.randperm(local, generator=g)[:K].to(torch.int32)
+                ids[h, t] = pick
+                ids[h, 32 + t] = pick
+        return ids
+
+    def dispatch(ids: torch.Tensor, x: torch.Tensor):
+        """The dispatch's placement: ``(buffer, counts, region, rows_of)`` with ``rows_of[e]`` the (chip, token) of
+        each region row in order."""
+        rows_of: dict[int, list[tuple[int, int]]] = {e: [] for e in range(local)}
+        for h in range(GH):
+            for t in range(GROWS):
+                for k in range(K):
+                    e = int(ids[h, t, k])
+                    if e < local:
+                        rows_of[e].append((h, t))
+        cnt = [len(rows_of[e]) for e in range(local)]
+        off, prefix = [], 0
+        for e in range(local):
+            off.append(prefix)
+            prefix += -(-cnt[e] // 32) * 32
+        assert prefix <= WHOLE_ROWS, (prefix, WHOLE_ROWS)
+        buf = torch.zeros(WHOLE_ROWS, EMB, dtype=torch.bfloat16)
+        for e in range(local):
+            for r, (h, t) in enumerate(rows_of[e]):
+                buf[off[e] + r] = x[h, t % 32]
+        return buf, cnt, off, rows_of
+
+    def to_dev(buf, cnt, off, ids):
+        xb = ttnn.from_torch(
+            buf,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=stage,
+            mesh_mapper=mapper,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        gidx = ttnn.from_torch(
+            ids.reshape(1, 1, GH * GROWS, K),
+            dtype=ttnn.uint16,
+            layout=ttnn.TILE_LAYOUT,
+            device=stage,
+            mesh_mapper=mapper,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        return xb, u32(stage, cnt), u32(stage, off), gidx
+
+    rec: dict[str, Any] = {
+        "case": "stationary-vs-grouped",
+        "dtype": dt,
+        "local": local,
+        "users": STA_USERS,
+        "experts": {},
+    }
+    try:
+        # the rows, bfp8-exact: x[h, t] for the live tokens
+        x = torch.zeros(GH, 32, EMB, dtype=torch.bfloat16)
+        for h in range(GH):
+            xt = torch.randn(32, EMB, generator=torch.Generator().manual_seed(7100 + h)).to(torch.bfloat16)
+            x[h] = ttnn.to_torch(ttnn.from_torch(xt, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)).to(torch.bfloat16)
+        ids = routing(STA_USERS, 11, cyclic=False)
+        buf, cnt, off, rows_of = dispatch(ids, x)
+        xb, c, o, gidx = to_dev(buf, cnt, off, ids)
+        rec["counts"] = {str(e): cnt[e] for e in MATVEC_CHECK}
+        g_out = module(xb, c, o)
+        ttnn.synchronize_device(stage)
+        g_chips = [ttnn.to_torch(t).float().reshape(-1, EMB) for t in ttnn.get_device_tensors(g_out)]
+        p_out = pipe(xb, c, o, gidx)
+        ttnn.synchronize_device(stage)
+        p_chips = [ttnn.to_torch(t).float().reshape(-1, EMB) for t in ttnn.get_device_tensors(p_out)]
+
+        def pcc(a: torch.Tensor, b: torch.Tensor) -> float:
+            a, b = a.flatten().double(), b.flatten().double()
+            a, b = a - a.mean(), b - b.mean()
+            return round(float((a @ b) / (a.norm() * b.norm())), 6)
+
+        for e, w in ref_w.items():
+            n = cnt[e]
+            if n == 0:
+                rec["experts"][str(e)] = {"rows": 0}
+                continue
+            xin = torch.stack([x[h, t % 32] for h, t in rows_of[e]]).float()
+            with torch.no_grad():
+                ref = TorchExpert(EMB, HID, w, activation=C.ROUTED_EXPERT_ACTIVATION)(xin).float()
+            worst: dict[str, Any] = {"rows": n, "passes": -(-n // 32), "elements": n * EMB, "equal": n * EMB}
+            worst["max_abs"], worst["pcc_grouped_vs_pipe"] = 0.0, 1.0
+            for gc, pc in zip(g_chips, p_chips, strict=True):
+                gv, pv = gc[off[e] : off[e] + n], pc[off[e] : off[e] + n]
+                worst["equal"] = min(worst["equal"], int((gv == pv).sum()))
+                worst["max_abs"] = max(worst["max_abs"], float((gv - pv).abs().max()))
+                worst["pcc_grouped_vs_pipe"] = min(worst["pcc_grouped_vs_pipe"], pcc(gv, pv))
+            gv, pv = g_chips[0][off[e] : off[e] + n], p_chips[0][off[e] : off[e] + n]
+            worst.update(
+                rms_grouped=round(float(gv.pow(2).mean().sqrt()), 6),
+                pcc_grouped_vs_torch=pcc(gv, ref),
+                pcc_pipe_vs_torch=pcc(pv, ref),
+                finite=bool(torch.isfinite(pv).all()),
+            )
+            rec["experts"][str(e)] = worst
+        # every row of every expert, pipe against grouped: the rows in region order are the test of the selection
+        tot = eq = 0
+        for e in range(local):
+            n = cnt[e]
+            for gc, pc in zip(g_chips, p_chips, strict=True):
+                gv, pv = gc[off[e] : off[e] + n], pc[off[e] : off[e] + n]
+                tot += n * EMB
+                eq += int((gv == pv).sum())
+        rec["all_experts"] = {
+            "elements": tot,
+            "equal": eq,
+            "pcc_min": min(
+                pcc(gc[off[e] : off[e] + cnt[e]], pc[off[e] : off[e] + cnt[e]])
+                for e in range(local)
+                if cnt[e] > 0
+                for gc, pc in zip(g_chips, p_chips, strict=True)
+            ),
+        }
+        free(xb, c, o, g_out, p_out, gidx)
+        # the time: 16 live rows a chip, their duplicates, the experts cyclic: every expert 8 rows, one pass
+        ids8 = routing(16, 0, cyclic=True)
+        buf8, cnt8, off8, _ = dispatch(ids8, x)
+        assert set(cnt8) == {8}, cnt8
+        xb8, c8, o8, gidx8 = to_dev(buf8, cnt8, off8, ids8)
+        rec["timing"] = {
+            "8": {
+                "pipe": timed(stage, lambda: pipe(xb8, c8, o8, gidx8)),
+                "grouped": timed(stage, lambda: module(xb8, c8, o8)),
+            }
+        }
+        free(xb8, c8, o8, gidx8)
+    except Exception as ex:
+        rec["error"] = f"{type(ex).__name__}: {ex}"[:2000]
+    logger.info("V41_TE_FFN " + json.dumps(rec))
+    free((gates, ups, downs))
+    return [rec]
+
+
 def case_glue(stage) -> list[dict]:
     """The local gather into 48 slice regions and the weighted combine as one matmul."""
     recs = []
@@ -955,6 +1141,8 @@ def test_v41_tp_experts_ffn(mesh_device: Any, device_params: Any) -> None:
             keep(case_pipe_vs_grouped(stage))
         if "decode-vs-grouped" in CASES:
             keep(case_decode_vs_grouped(stage))
+        if "stationary-vs-grouped" in CASES:
+            keep(case_stationary_vs_grouped(stage))
         if "glue" in CASES:
             keep(case_glue(stage))
         logger.info("V41_TE_FFN_RESULT " + json.dumps(result))

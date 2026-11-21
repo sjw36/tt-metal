@@ -58,11 +58,14 @@ on every chip's critical path, so the saving (~35 us a layer: the 9-core and 12-
 import os
 
 import torch
+from loguru import logger
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import _fused_compute_config
 from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import clamped_silu_glu, get_program_configs
+from models.demos.deepseek_v3_d_p.tt.v41.ccl import fabric_num_links
 from models.demos.deepseek_v3_d_p.tt.v41.indexer_kernels import _cores
+from models.demos.deepseek_v3_d_p.tt.v41.layout import SP_AXIS
 from models.demos.deepseek_v3_d_p.tt.v41.qdq import fp8_qdq
 from models.demos.deepseek_v3_d_p.tt.v41.routing import DecodeGate, router_select
 
@@ -484,20 +487,44 @@ class EpFfnDecode(EpFfnPipe):
     # row-major strips and the tilized stripe
     ACT_SLOTS = 2
 
-    def __init__(self, routed, device, hidden: int, epc: int, E: int, rows: int, fidelity=None):
+    def __init__(
+        self, routed, device, hidden: int, epc: int, E: int, rows: int, fidelity=None, stationary: tuple | None = None
+    ):
+        """``stationary``: ``(chips, rows a chip)`` of the index tiles' SP all-gather, for the stationary-row mode
+        (the column's live tokens, at most 16 a chip, as one x row for the whole call: ``ep_sta_{reader,compute}.cpp``,
+        the row moved once); None: the row read from each pass's region (``ep_dec_{reader,compute}.cpp``, any count,
+        the prefill-shaped MoE's mode)."""
         super().__init__(routed, device, hidden, epc, E, fidelity)
         assert self.split, "EpFfnDecode runs with V41_EP_FFN_NOC=split"
         assert rows % _TILE == 0 and rows >= _TILE, rows
         assert self.X_PER_SENDER * self.X_SENDERS == self.KT, (self.X_PER_SENDER, self.X_SENDERS, self.KT)
         self.rows = rows
         self.npass_max = rows // _TILE
-        # the scratch page: counts [E], the chip's expert table [EPC], the region offsets [E]
+        self.stationary = stationary
+        if stationary is not None:
+            gh, grows = stationary
+            assert gh * 16 <= _TILE and grows % _TILE == 0, stationary
+            self.gtiles = gh * (grows // _TILE)
+        # the scratch page: counts [E], the chip's expert table [EPC], the region offsets [E]; the stationary mode
+        # adds the gathered index tiles and the reader's own tables (local_of [E] bytes, cnt_so_far [E] uint16, src_row)
         self.scr_page = 64 + (2 * E * 4 + epc * 4 + 63) // 64 * 64
+        if stationary is not None:
+            self.scr_page += self.gtiles * 2048 + (E + 63) // 64 * 64 + (2 * E + 63) // 64 * 64 + 256
 
-    def __call__(self, x_rm, counts, region):
+    def __call__(self, x_rm, counts, region, gathered=None):
         """``x_rm``: bf16 ROW_MAJOR ``[rows, hidden]`` (the squeezed dispatch buffer), ``counts`` and ``region``:
-        uint32 row-major ``[1, E]`` -> bfp8 TILE ``[rows, hidden]``, expert l's ``counts`` rows at ``region``."""
+        uint32 row-major ``[1, E]`` -> bfp8 TILE ``[rows, hidden]``, expert l's ``counts`` rows at ``region``.
+        ``gathered`` (the stationary mode): the SP all-gather of the column's index tiles, uint16 TILE
+        ``[1, 1, chips * rows, k]``."""
         assert x_rm.dtype == ttnn.bfloat16 and x_rm.layout == ttnn.ROW_MAJOR_LAYOUT, (x_rm.dtype, x_rm.layout)
+        sta = self.stationary is not None
+        assert sta == (gathered is not None), "the stationary mode takes the gathered index tiles"
+        if sta:
+            assert gathered.dtype == ttnn.uint16 and gathered.layout == ttnn.TILE_LAYOUT, (
+                gathered.dtype,
+                gathered.layout,
+            )
+            assert int(gathered.shape[-2]) == self.stationary[0] * self.stationary[1], tuple(gathered.shape)
         assert tuple(x_rm.shape)[-2:] == (self.rows, self.hidden), (tuple(x_rm.shape), self.rows, self.hidden)
         device = x_rm.device()
         out = ttnn.allocate_tensor_on_device(
@@ -505,7 +532,7 @@ class EpFfnDecode(EpFfnPipe):
         )
         X_TILE, RM_TILE, W_TILE, ACT_TILE = 2048, 2048, 576, 2048
         cb_x, cb_gate, cb_up, cb_down, cb_act, cb_actf, cb_scr, cb_done, cb_stage = range(9)
-        cb_xrm, cb_xt, cb_out = 9, 10, 16
+        cb_xrm, cb_xt, cb_P, cb_yx, cb_out = 9, 10, 11, 12, 16
         # the x multicast's two rectangles over the gate / up cores (row-major core i < NGU_CORES): the whole grid
         # rows, then the partial row
         ngu_cores = -(-self.NT_GU // self.tpc)
@@ -535,6 +562,7 @@ class EpFfnDecode(EpFfnPipe):
                 + [0, 1, 2, 3, 4, 5, c["x_sender"], c["x_first"], mc1_y1]
                 + mc2
                 + self.waddr
+                + ([gathered.buffer_address()] if sta else [])
             )
             wr[cx][cy] = args
             cm[cx][cy] = [c["ngu"], c["nd_count"], c["x_sender"]]
@@ -547,10 +575,11 @@ class EpFfnDecode(EpFfnPipe):
             + [cb_xrm, cb_xt, self.hidden * 2, self.npass_max, cb_out, self.OUT_TILE]
             + _accessors(x_rm, self.routed.gate_projs[0], self.routed.up_projs[0], self.routed.down_projs[0])
             + _accessors(counts, self.table, region, out)
+            + ([self.stationary[0], self.stationary[1], cb_P, cb_yx] + _accessors(gathered) if sta else [])
         )
         kernels = [
             ttnn.KernelDescriptor(
-                kernel_source=f"{_KERNELS}/{self.READER}",
+                kernel_source=f"{_KERNELS}/{'ep_sta_reader.cpp' if sta else self.READER}",
                 core_ranges=self.cores,
                 compile_time_args=ct,
                 runtime_args=rd,
@@ -564,11 +593,12 @@ class EpFfnDecode(EpFfnPipe):
                 config=ttnn.WriterConfigDescriptor(),
             ),
             ttnn.KernelDescriptor(
-                kernel_source=f"{_KERNELS}/ep_dec_compute.cpp",
+                kernel_source=f"{_KERNELS}/{'ep_sta_compute.cpp' if sta else 'ep_dec_compute.cpp'}",
                 core_ranges=self.cores,
                 compile_time_args=[cb_x, cb_gate, cb_up, cb_down, cb_act, cb_actf, cb_scr, cb_done, cb_out]
                 + [self.epc, self.E, self.KT, self.NT_GU, self.KD, self.BLK_GU, self.BLK_D, self.probe, self.tpc]
-                + [cb_xrm, cb_xt, self.X_PER_SENDER, self.npass_max],
+                + [cb_xrm, cb_xt, self.X_PER_SENDER, self.npass_max]
+                + ([cb_P, cb_yx] if sta else []),
                 runtime_args=cm,
                 config=self.compute,
             ),
@@ -593,42 +623,111 @@ class EpFfnDecode(EpFfnPipe):
             cb(cb_xt, bf16, self.X_PER_SENDER, X_TILE),  # the tilized strip, on its way to core 0
             cb(cb_out, bfp8, 4, self.OUT_TILE),
         ]
+        if sta:
+            cbs += [
+                cb(cb_P, bf16, 2, X_TILE),
+                cb(cb_yx, bf16, 4, ACT_TILE),
+            ]  # the selection tile; the tiles it reorders
         sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=self.cores, initial_value=0) for i in range(6)]
         ttnn.generic_op(
-            [x_rm, counts, self.table, region, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
+            [x_rm, counts, self.table, region, out] + ([gathered] if sta else []),
+            ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs),
         )
         return out
 
 
 class PipeRoutedExpert:
     """A ``TtRoutedExpert`` whose forward is :class:`EpFfnDecode` (``V41_EP_FFN_READER=pipe``); everything else is
-    the wrapped module's (its weights, table and dtype are what the pipe reads)."""
+    the wrapped module's (its weights, table and dtype are what the pipe reads). In the stationary mode the gathered
+    index tiles of the call wait in ``gathered`` (put there by :class:`StashRoutingSetup`) and are freed after."""
 
-    def __init__(self, routed, device, hidden: int, E: int, rows: int):
+    def __init__(self, routed, device, hidden: int, E: int, rows: int, stationary: tuple | None = None):
         self._routed = routed
-        self.pipe = EpFfnDecode(routed, device, hidden, routed.experts_per_chip, E, rows)
+        self.pipe = EpFfnDecode(routed, device, hidden, routed.experts_per_chip, E, rows, stationary=stationary)
+        self.gathered = None
 
     def __getattr__(self, name):
         return getattr(self._routed, name)
 
     def forward(self, dispatched_buffer, expert_token_counts, expert_region_offsets):
-        return self.pipe(dispatched_buffer, expert_token_counts, expert_region_offsets)
+        if self.pipe.stationary is None:
+            return self.pipe(dispatched_buffer, expert_token_counts, expert_region_offsets)
+        g, self.gathered = self.gathered, None
+        assert g is not None, "the stationary pipe needs the call's gathered index tiles (StashRoutingSetup)"
+        out = self.pipe(dispatched_buffer, expert_token_counts, expert_region_offsets, g)
+        ttnn.deallocate(g)
+        return out
 
     __call__ = forward
 
 
+class StashRoutingSetup:
+    """The MoE's routing setup, and the SP all-gather of the index tiles it is called with, kept for the stationary
+    pipe (:class:`PipeRoutedExpert`). Everything else is the wrapped setup's. (A fused replicated routing setup has
+    these tiles in L1 already; handing them on would save this 2 KB all-gather a layer.)"""
+
+    def __init__(self, setup, pipe: PipeRoutedExpert, mesh_device):
+        self._setup = setup
+        self._pipe = pipe
+        self._num_links = fabric_num_links()
+        self._mesh = mesh_device
+
+    def __getattr__(self, name):
+        return getattr(self._setup, name)
+
+    def gather(self, indices):
+        T, K = int(indices.shape[-2]), int(indices.shape[-1])
+        return ttnn.all_gather(
+            ttnn.reshape(indices, (1, 1, T, K)),
+            dim=2,
+            cluster_axis=SP_AXIS,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            num_links=self._num_links,
+        )
+
+    def __call__(self, ttnn_top_k_experts_indices, num_routed_experts: int, num_experts_per_tok: int):
+        if self._pipe.gathered is not None:
+            ttnn.deallocate(self._pipe.gathered)
+        self._pipe.gathered = self.gather(ttnn_top_k_experts_indices)
+        return self._setup(
+            ttnn_top_k_experts_indices=ttnn_top_k_experts_indices,
+            num_routed_experts=num_routed_experts,
+            num_experts_per_tok=num_experts_per_tok,
+        )
+
+    forward = __call__
+
+
 def install_pipe_ffn(v41_moe) -> PipeRoutedExpert:
     """Put ``v41_moe.moe``'s routed expert FFN on the pipelined reader (after any replication: the pipe reads the
-    module's weights and table as they are). The program is built here, on an empty L1, with a buffer of the step's
-    shape and no selected expert (rule: a routed-expert program compiled after the first
-    reduce-scatter is rejected against its L1 remnant)."""
+    module's weights and table as they are): the stationary-row mode when the MoE's tile is the decode's (at most
+    64 rows a chip: the column's live tokens, at most 16 a chip, fit one row), else the per-region mode. The program
+    is built here, on an empty L1, with a buffer of the step's shape and no selected expert (the
+    rule: a routed-expert program compiled after the first reduce-scatter is rejected against its L1 remnant); so is
+    the stationary mode's all-gather (its semaphores land in main L1 when first built: tt/v41/routing.py's rule)."""
     moe = v41_moe.moe
     routed = moe.routed_expert
     hidden = int(routed.gate_projs[0].shape[-2])
     rows = moe.dispatch_module.max_dispatch_buffer_token_size
-    pipe = PipeRoutedExpert(routed, moe.mesh_device, hidden, moe.num_routed_experts, rows)
-    moe.routed_expert = pipe
     mesh = moe.mesh_device
+    seq, k = moe.seq_len_per_chip, moe.num_experts_per_tok
+    sp = tuple(mesh.shape)[SP_AXIS]
+    stationary = (sp, seq) if seq <= 2 * _TILE else None
+    pipe = PipeRoutedExpert(routed, mesh, hidden, moe.num_routed_experts, rows, stationary=stationary)
+    moe.routed_expert = pipe
+    gathered = None
+    if stationary is not None:
+        moe.routing_setup = StashRoutingSetup(moe.routing_setup, pipe, mesh)
+        warm_idx = ttnn.from_torch(
+            torch.full((seq, k), moe.num_routed_experts, dtype=torch.int32),
+            device=mesh,
+            dtype=ttnn.uint16,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+        gathered = moe.routing_setup.gather(warm_idx)
+        ttnn.deallocate(warm_idx)
     warm = ttnn.from_torch(
         torch.zeros(rows, hidden),
         device=mesh,
@@ -645,9 +744,12 @@ def install_pipe_ffn(v41_moe) -> PipeRoutedExpert:
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
     )
-    ttnn.deallocate(pipe(warm, none, none))
+    ttnn.deallocate(pipe.pipe(warm, none, none, gathered))
     ttnn.deallocate(warm)
     ttnn.deallocate(none)
+    if gathered is not None:
+        ttnn.deallocate(gathered)
+    logger.info(f"V41_EP_FFN_READER=pipe: {'stationary row' if stationary else 'per-region rows'}, {rows} rows")
     return pipe
 
 
