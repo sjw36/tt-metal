@@ -361,24 +361,29 @@ class DeviceSampler:
 
         A chip's fp32 top-32 is taken in two stages: the row cut into ``segments`` segments
         (``[ROWS, vocab/tp]`` reshaped to ``[ROWS x segments, vocab/tp / segments]``), each segment's top-32, then the
-        top-32 of their union with the global ids as labels. The top-32 of the union of the segments' top-32 is the
-        row's, so the values are the row's top-32 bit for bit (the fp32 top-k keeps the bits); only the order among
-        exactly equal fp32 values is the network's. One stage over the 32,320-wide shard cost 9.0 ms traced (stable),
-        ten segments 0.75. ``V41_SAMPLER_SEGMENTS=1`` is the single stage."""
+        top-32 of their union, its global ids gathered at its positions. The top-32 of the union of the segments' top-32 is the
+        row's, so the values are the row's top-32 bit for bit (the fp32 top-k keeps the bits), and both stages are
+        stable, so an exact tie keeps the lowest id. One stage over the 32,320-wide shard cost 9.0 ms traced (stable),
+        ten segments 0.75 to 1.1. ``V41_SAMPLER_SEGMENTS=1`` is the single stage."""
         if self.segments == 1:
             values, indices = ttnn.topk(logits, 32, dim=-1, largest=True, sorted=True, stable=self.topk_stable)
             ids = ttnn.add(ttnn.typecast(indices, ttnn.int32), self.vocab_offsets)
             ttnn.deallocate(indices)
         else:
             rows = ttnn.reshape(logits, (1, 1, ROWS * self.segments, self.seg_width))
-            v, i = ttnn.topk(rows, 32, dim=-1, largest=True, sorted=True, stable=False)
-            seg_ids = ttnn.add(ttnn.typecast(i, ttnn.int32), self.seg_offsets)
+            v, i = ttnn.topk(rows, 32, dim=-1, largest=True, sorted=True, stable=True)
+            seg_ids = ttnn.typecast(ttnn.add(ttnn.typecast(i, ttnn.int32), self.seg_offsets), ttnn.float32)
             ttnn.deallocate(i)
             v = ttnn.reshape(v, (1, 1, ROWS, 32 * self.segments))
             seg_ids = ttnn.reshape(seg_ids, (1, 1, ROWS, 32 * self.segments))
-            values, ids = ttnn.topk(v, 32, dim=-1, largest=True, sorted=True, indices_tensor=seg_ids)
-            for x in (v, seg_ids):
+            # the second stage stable and positional: the union is in id order on equal values (the segments in
+            # order, each sorted with its ties lowest first), so an exact tie keeps the lowest id, as served_probs;
+            # the ids gathered at the positions (a top-k labelled with custom ids cannot be stable)
+            values, pos = ttnn.topk(v, 32, dim=-1, largest=True, sorted=True, stable=True)
+            ids = ttnn.gather(seg_ids, -1, ttnn.typecast(pos, ttnn.uint32))
+            for x in (v, seg_ids, pos):
                 ttnn.deallocate(x)
+            return self.ccl.tp_all_gather(values, dim=3), self.ccl.tp_all_gather(ids, dim=3)
         ids = ttnn.typecast(ids, ttnn.float32)
         values = self.ccl.tp_all_gather(values, dim=3)
         ids = self.ccl.tp_all_gather(ids, dim=3)
