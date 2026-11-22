@@ -101,6 +101,26 @@ MATVEC_READERS = [r for r in os.environ.get("V41_TE_MATVEC_READERS", "matvec").s
 CASES = [c for c in os.environ.get("V41_TE_CASES", "check,whole,slice,plain,matvec,glue").split(",") if c]
 TRACE_REGION = 512 * 1024 * 1024
 WHOLE_MAX_TOKENS, WHOLE_ROWS = 128, 2272  # the decode MoE's (64-row tile, dispatch group of two, capacity 6)
+# the decode-vs-grouped and stationary-vs-grouped cases at a replicated layer's shape
+# (tt/v41/expert_replica.py install_replication): V41_TE_DECODE_LOCAL local experts (60: 48 own slots and 12 replicas),
+# a V41_TE_DECODE_BUF-row dispatch buffer (2656), and the module's table holding virtual ids V41_TE_DECODE_BASE + l of
+# V41_TE_DECODE_E experts (chip 7 of 480: 420 ..), so the counts and region pages are E long and the pad sentinel is E.
+# The defaults are the 48-expert cases as they were (E = 48, the identity table, 2272 rows).
+DECODE_LOCAL = int(os.environ.get("V41_TE_DECODE_LOCAL", "48"))
+DECODE_BUF = int(os.environ.get("V41_TE_DECODE_BUF", str(WHOLE_ROWS)))
+DECODE_E = int(os.environ.get("V41_TE_DECODE_E", str(DECODE_LOCAL)))
+DECODE_BASE = int(os.environ.get("V41_TE_DECODE_BASE", "0"))
+assert 0 <= DECODE_BASE and DECODE_BASE + DECODE_LOCAL <= DECODE_E, (DECODE_BASE, DECODE_LOCAL, DECODE_E)
+
+
+def virtual_pages(stage: Any, cnt: list[int], off: list[int]) -> tuple[Any, Any]:
+    """The counts and region pages of ``DECODE_E`` experts with the local experts' entries at ``DECODE_BASE + l``."""
+    c, o = [0] * DECODE_E, [0] * DECODE_E
+    for l, (n, r) in enumerate(zip(cnt, off, strict=True)):
+        c[DECODE_BASE + l], o[DECODE_BASE + l] = n, r
+    return u32(stage, c), u32(stage, o)
+
+
 SLICE_MAX_TOKENS = 32  # every user of the eight in one tile
 
 
@@ -132,13 +152,16 @@ def alloc_expert_weights(stage: Any, local: int, hidden: int, dt: str, nd_sharde
     return gates, ups, downs
 
 
-def routed_expert(stage: Any, weights: tuple, local: int, hidden: int, dt: str, max_tokens: int) -> TtRoutedExpert:
-    """The tree's module on given device weights, injected as ``tt/v41/decode.py`` injects the prefill block's."""
+def routed_expert(
+    stage: Any, weights: tuple, local: int, hidden: int, dt: str, max_tokens: int, base: int = 0
+) -> TtRoutedExpert:
+    """The tree's module on given device weights, injected as ``tt/v41/decode.py`` injects the prefill block's; its
+    table holds the ids ``base + l``."""
     with mock.patch.object(TtRoutedExpert, "_convert_and_cache_expert_weights", staticmethod(lambda *a, **k: weights)):
         return TtRoutedExpert(
             mesh_device=stage,
             experts_per_chip=local,
-            global_expert_idx_table=u32(stage, list(range(local))),
+            global_expert_idx_table=u32(stage, [base + l for l in range(local)]),
             emb_dim=EMB,
             hidden_dim=hidden,
             max_tokens=max_tokens,
@@ -697,7 +720,7 @@ def case_decode_vs_grouped(stage) -> list[dict]:
     from models.demos.deepseek_v3_d_p.reference.tt.moe.expert import TorchExpert  # noqa: PLC0415
     from models.demos.deepseek_v3_d_p.tt.v41 import moe_c1  # noqa: PLC0415
 
-    dt, local = "bfp4", 48
+    dt, local, rows_buf = "bfp4", DECODE_LOCAL, DECODE_BUF
     mapper = ttnn.ReplicateTensorToMesh(stage)
     gates, ups, downs = alloc_expert_weights(stage, local, HID, dt)
     ref_w = {}
@@ -718,26 +741,29 @@ def case_decode_vs_grouped(stage) -> list[dict]:
         for lst, key, n in ((gates, "gate_proj", HID), (ups, "up_proj", HID), (downs, "down_proj", EMB)):
             ttnn.deallocate(lst[e])
             lst[e] = dev(w[key], n)
-    module = routed_expert(stage, (gates, ups, downs), local, HID, dt, WHOLE_MAX_TOKENS)
-    pipe = moe_c1.EpFfnDecode(module, stage, EMB, local, local, WHOLE_ROWS)
+    module = routed_expert(stage, (gates, ups, downs), local, HID, dt, WHOLE_MAX_TOKENS, base=DECODE_BASE)
+    pipe = moe_c1.EpFfnDecode(module, stage, EMB, local, DECODE_E, rows_buf)
     counts = dict(zip(MATVEC_CHECK, DECODE_COUNTS, strict=True))
     cnt = [counts.get(e, 0) for e in range(local)]
     off, prefix = [], 0
     for e in range(local):
         off.append(prefix)
         prefix += -(-cnt[e] // 32) * 32
-    assert prefix <= WHOLE_ROWS, (prefix, WHOLE_ROWS)
+    assert prefix <= rows_buf, (prefix, rows_buf)
     rec: dict[str, Any] = {
         "case": "decode-vs-grouped",
         "dtype": dt,
         "local": local,
+        "E": DECODE_E,
+        "base": DECODE_BASE,
+        "buffer_rows": rows_buf,
         "counts": {str(e): counts[e] for e in MATVEC_CHECK},
         "regions": {str(e): off[e] for e in MATVEC_CHECK},
         "experts": {},
     }
     try:
         # the rows, bfp8-exact (through a bfp8 tile on the host and back), at the experts' regions
-        buf = torch.zeros(WHOLE_ROWS, EMB, dtype=torch.bfloat16)
+        buf = torch.zeros(rows_buf, EMB, dtype=torch.bfloat16)
         rows_of: dict[int, torch.Tensor] = {}
         for e in ref_w:
             n = counts[e]
@@ -754,7 +780,7 @@ def case_decode_vs_grouped(stage) -> list[dict]:
             mesh_mapper=mapper,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        c, o = u32(stage, cnt), u32(stage, off)
+        c, o = virtual_pages(stage, cnt, off)
         g_out = module(xb, c, o)
         ttnn.synchronize_device(stage)
         g_chips = [ttnn.to_torch(t).float().reshape(-1, EMB) for t in ttnn.get_device_tensors(g_out)]
@@ -794,9 +820,9 @@ def case_decode_vs_grouped(stage) -> list[dict]:
         probes = {}
         for name in DECODE_PROBES:
             with mock.patch.dict(os.environ, {"V41_DECODE_C1_FFN_PROBE": name}):
-                probes[name] = moe_c1.EpFfnDecode(module, stage, EMB, local, local, WHOLE_ROWS)
+                probes[name] = moe_c1.EpFfnDecode(module, stage, EMB, local, DECODE_E, rows_buf)
         for rows in sorted(set(MATVEC_ROWS) | {8}):
-            c8, o8 = u32(stage, [rows] * local), u32(stage, [32 * e for e in range(local)])
+            c8, o8 = virtual_pages(stage, [rows] * local, [32 * e for e in range(local)])
             rec["timing"][str(rows)] = {
                 "pipe": timed(stage, lambda: pipe(xb, c8, o8)),
                 "grouped": timed(stage, lambda: module(xb, c8, o8)),
@@ -827,7 +853,7 @@ def case_stationary_vs_grouped(stage) -> list[dict]:
     from models.demos.deepseek_v3_d_p.reference.tt.moe.expert import TorchExpert  # noqa: PLC0415
     from models.demos.deepseek_v3_d_p.tt.v41 import moe_c1  # noqa: PLC0415
 
-    dt, local, GH, GROWS, K = "bfp4", 48, 2, 64, 6
+    dt, local, GH, GROWS, K, rows_buf = "bfp4", DECODE_LOCAL, 2, 64, 6, DECODE_BUF
     mapper = ttnn.ReplicateTensorToMesh(stage)
     gates, ups, downs = alloc_expert_weights(stage, local, HID, dt)
     ref_w = {}
@@ -849,8 +875,8 @@ def case_stationary_vs_grouped(stage) -> list[dict]:
         for lst, key, n in ((gates, "gate_proj", HID), (ups, "up_proj", HID), (downs, "down_proj", EMB)):
             ttnn.deallocate(lst[e])
             lst[e] = dev(w[key], n)
-    module = routed_expert(stage, (gates, ups, downs), local, HID, dt, WHOLE_MAX_TOKENS)
-    pipe = moe_c1.EpFfnDecode(module, stage, EMB, local, local, WHOLE_ROWS, stationary=(GH, GROWS))
+    module = routed_expert(stage, (gates, ups, downs), local, HID, dt, WHOLE_MAX_TOKENS, base=DECODE_BASE)
+    pipe = moe_c1.EpFfnDecode(module, stage, EMB, local, DECODE_E, rows_buf, stationary=(GH, GROWS))
 
     def routing(users: int, seed: int, cyclic: bool) -> torch.Tensor:
         """``[GH, GROWS, K]`` int32 slot ids: rows < users and 32 .. 32 + users live (the same picks), else E."""
@@ -881,8 +907,8 @@ def case_stationary_vs_grouped(stage) -> list[dict]:
         for e in range(local):
             off.append(prefix)
             prefix += -(-cnt[e] // 32) * 32
-        assert prefix <= WHOLE_ROWS, (prefix, WHOLE_ROWS)
-        buf = torch.zeros(WHOLE_ROWS, EMB, dtype=torch.bfloat16)
+        assert prefix <= rows_buf, (prefix, rows_buf)
+        buf = torch.zeros(rows_buf, EMB, dtype=torch.bfloat16)
         for e in range(local):
             for r, (h, t) in enumerate(rows_of[e]):
                 buf[off[e] + r] = x[h, t % 32]
@@ -897,20 +923,25 @@ def case_stationary_vs_grouped(stage) -> list[dict]:
             mesh_mapper=mapper,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+        # the module's ids: local expert l is DECODE_BASE + l, the pad sentinel DECODE_E
+        vids = torch.where(ids < local, ids + DECODE_BASE, torch.full_like(ids, DECODE_E))
         gidx = ttnn.from_torch(
-            ids.reshape(1, 1, GH * GROWS, K),
+            vids.reshape(1, 1, GH * GROWS, K),
             dtype=ttnn.uint16,
             layout=ttnn.TILE_LAYOUT,
             device=stage,
             mesh_mapper=mapper,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        return xb, u32(stage, cnt), u32(stage, off), gidx
+        return (xb, *virtual_pages(stage, cnt, off), gidx)
 
     rec: dict[str, Any] = {
         "case": "stationary-vs-grouped",
         "dtype": dt,
         "local": local,
+        "E": DECODE_E,
+        "base": DECODE_BASE,
+        "buffer_rows": rows_buf,
         "users": STA_USERS,
         "experts": {},
     }
@@ -985,10 +1016,14 @@ def case_stationary_vs_grouped(stage) -> list[dict]:
         # the time: 16 live rows a chip, their duplicates, the experts cyclic: every expert 8 rows, one pass
         ids8 = routing(16, 0, cyclic=True)
         buf8, cnt8, off8, _ = dispatch(ids8, x)
-        assert set(cnt8) == {8}, cnt8
+        # at 48 local experts every expert has 8 rows; at 60 the cyclic picks give 6 or 8
+        assert local != 48 or set(cnt8) == {8}, cnt8
+        rec["timing_counts"] = sorted(set(cnt8))
         xb8, c8, o8, gidx8 = to_dev(buf8, cnt8, off8, ids8)
         rec["timing"] = {
-            "8": {
+            "8"
+            if local == 48
+            else "cyclic": {
                 "pipe": timed(stage, lambda: pipe(xb8, c8, o8, gidx8)),
                 "grouped": timed(stage, lambda: module(xb8, c8, o8)),
             }
