@@ -89,6 +89,10 @@ assert _SELECT in ("fresh", "persist"), _SELECT
 # pipelined reader (EpFfnDecode: the dispatch buffer's expert regions in, bfp8 tiles at the regions out)
 EP_FFN_READER = os.environ.get("V41_EP_FFN_READER", "0")
 assert EP_FFN_READER in ("0", "pipe"), EP_FFN_READER
+# the pipe's row on the decode-shaped MoE: ``stationary`` (one row a call) or ``regions`` (a row
+# a pass from the expert's region); the prefill-shaped MoE always reads the regions
+EP_FFN_ROW = os.environ.get("V41_EP_FFN_ROW", "stationary")
+assert EP_FFN_ROW in ("stationary", "regions"), EP_FFN_ROW
 _HIFI4 = ttnn.types.BlackholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=False, math_approx_mode=False
 )
@@ -716,7 +720,7 @@ def install_pipe_ffn(v41_moe) -> PipeRoutedExpert:
     mesh = moe.mesh_device
     seq, k = moe.seq_len_per_chip, moe.num_experts_per_tok
     sp = tuple(mesh.shape)[SP_AXIS]
-    stationary = (sp, seq) if seq <= 2 * _TILE else None
+    stationary = (sp, seq) if seq <= 2 * _TILE and EP_FFN_ROW == "stationary" else None
     pipe = PipeRoutedExpert(routed, mesh, hidden, moe.num_routed_experts, rows, stationary=stationary)
     moe.routed_expert = pipe
     gathered = None
