@@ -47,6 +47,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.exact_sampler import MODE as SAMPLER_MO
 from models.demos.deepseek_v3_d_p.tt.v41.exact_sampler import PACKED, ExactDraws
 from models.demos.deepseek_v3_d_p.tt.v41.flash_sdpa import FlashSdpa
 from models.demos.deepseek_v3_d_p.tt.v41.head_layout import o_heads, q_heads
+from models.demos.deepseek_v3_d_p.tt.v41.index_rows import INDEX_ROWS, fused_index_rows
 from models.demos.deepseek_v3_d_p.tt.v41.indexer import CANDIDATE_BATCH, CandidateBlocks, DecodePins, TtV41Indexer
 from models.demos.deepseek_v3_d_p.tt.v41.indexer_kernels import range_scores
 from models.demos.deepseek_v3_d_p.tt.v41.layout import TP_AXIS
@@ -87,6 +88,32 @@ def c1_place(topk, put_row):
 
 NEG_SIN = os.environ.get("V41_DECODE_NEG_SIN", "layer")
 assert NEG_SIN in ("layer", "once"), NEG_SIN
+
+
+def _dram_rows(t) -> bool:
+    """A uint32 row-major DRAM-interleaved tensor (what ``fused_index_rows`` reads)."""
+    m = t.memory_config()
+    return (
+        t.layout == ttnn.ROW_MAJOR_LAYOUT
+        and t.dtype == ttnn.uint32
+        and m.buffer_type == ttnn.BufferType.DRAM
+        and not m.is_sharded()
+    )
+
+
+_INDEX_ROWS_SEEN: set = set()
+
+
+def _fusable(layer: int, window, compressed) -> bool:
+    """``V41_DECODE_INDEX_ROWS=fused`` on this layer's tensors: whether the fused program takes them, said once a
+    layer (a layer whose tensors are not uint32 row-major DRAM keeps the composite path)."""
+    ok = _dram_rows(window) and _dram_rows(compressed)
+    if layer not in _INDEX_ROWS_SEEN:
+        _INDEX_ROWS_SEEN.add(layer)
+        print(
+            f"V41_DECODE_INDEX_ROWS=fused layer {layer}: {'fused' if ok else 'composite (tensors not uint32 row-major DRAM)'}"
+        )
+    return ok
 
 
 @dataclass
@@ -1514,6 +1541,9 @@ class TtV41BatchDecoder(TtV41Decoder):
         if compressed is None:
             return window
         src = self.config.kv_source(layer)
+        if INDEX_ROWS == "fused" and _fusable(layer, window, compressed):
+            # one data-movement program for the eight below (tt/v41/index_rows.py; bit-identical integer moves)
+            return fused_index_rows(window, compressed, pool.comp_row(src), pool.slots[src].rows, pool.users)
         comp = ttnn.typecast(ttnn.to_layout(compressed, ttnn.TILE_LAYOUT), ttnn.int32)
         comp = ttnn.where(ttnn.eq(comp, -1), -1, ttnn.add(comp, pool.user_offsets(src)))
         comp = ttnn.to_layout(ttnn.typecast(comp, ttnn.uint32), ttnn.ROW_MAJOR_LAYOUT)
