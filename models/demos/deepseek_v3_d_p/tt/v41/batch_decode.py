@@ -678,7 +678,7 @@ class TtV41BatchDecoder(TtV41Decoder):
         # V41_DECODE_NORM=sharded: the sublayer norms of the decode tile on a core grid
         # instead of the interleaved ops' one core (DecodeRmsNorm; the prefill keeps the block's norms)
         self.decode_norms: dict[int, tuple] = {}
-        if DECODE_NORM == "sharded":
+        if DECODE_NORM in ("sharded", "post"):  # "post": the normalisation alone on the grid
             ccl = model.blocks[0].attn.ccl
             width = self.config.EMB_SIZE // self.tp
             for layer, block in zip(model.layers, model.blocks, strict=False):

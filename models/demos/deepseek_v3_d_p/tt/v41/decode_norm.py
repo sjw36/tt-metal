@@ -13,6 +13,13 @@ the 80 sites. :class:`DecodeRmsNorm` runs the same three steps on the tile width
 tiles for a 1,280-wide shard), the statistics gathered with the model's TP all-gather into an L1 shard, the output
 returned interleaved in DRAM as before. The weight, epsilon, axis and links are the wrapped norm's; nothing is
 duplicated. The prefill keeps the wrapped norm (its rows are many).
+
+``V41_DECODE_NORM=post``: only the normalisation on the grid.
+The statistics are the wrapped norm's own (its interleaved
+``rms_norm_pre_all_gather`` on the one-core path and its ``high_bw_all_gather``, as ``TtDistributedRmsNorm.forward``
+runs them), then moved into the one-core L1 shard the sharded program reads, and ``rms_norm_post_all_gather`` runs on
+the width-sharded tile. ``sharded`` changes the sum of squares' order (it moved
+argmaxes); ``post`` keeps it and changes only which core normalises a column, which the harness's dump decides.
 """
 
 import os
@@ -21,7 +28,7 @@ import ttnn
 from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm
 
 DECODE_NORM = os.environ.get("V41_DECODE_NORM", "0")
-assert DECODE_NORM in ("0", "sharded"), DECODE_NORM
+assert DECODE_NORM in ("0", "sharded", "post"), DECODE_NORM
 DECODE_NORM_CORES = int(os.environ.get("V41_DECODE_NORM_CORES", 10))
 _TILE = 32
 # a core count -> the compute grid (x, y) it is laid on
@@ -60,10 +67,61 @@ class DecodeRmsNorm:
             strategy=ttnn.ShardStrategy.WIDTH,
         )
 
+    def _stock_stats(self, x):
+        """The wrapped norm's gathered statistics of ``x``, exactly as ``TtDistributedRmsNorm.forward`` makes them."""
+        from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import _supports_high_bw_all_gather
+
+        n = self._norm
+        stats = ttnn.rms_norm_pre_all_gather(x, dtype=ttnn.bfloat16, program_config=n.sharded_progcfg)
+        if _supports_high_bw_all_gather(stats, n.cluster_axis):
+            key = tuple(stats.shape)
+            if key not in n._gathered_stats:
+                shape = list(stats.shape)
+                shape[3] *= n.mesh_device.shape[n.cluster_axis]
+                n._gathered_stats[key] = ttnn.empty(
+                    shape,
+                    dtype=stats.dtype,
+                    layout=stats.layout,
+                    device=n.mesh_device,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+            gathered = ttnn.experimental.high_bw_all_gather(
+                stats, dim=3, output_tensor=n._gathered_stats[key], cluster_axis=n.cluster_axis, num_links=n.num_links
+            )
+            owned = False
+        else:
+            kwargs = {
+                "input_tensor": stats,
+                "dim": 3,
+                "cluster_axis": n.cluster_axis,
+                "num_links": n.num_links,
+                "topology": n.topology,
+            }
+            if n.stats_memcfg is not None:
+                kwargs["memory_config"] = n.stats_memcfg
+            gathered = ttnn.all_gather(**kwargs)
+            owned = True
+        ttnn.deallocate(stats)
+        return gathered, owned
+
     def __call__(self, x):
         """``x`` bf16 TILE ``[1, 1, 32, width]`` interleaved -> the normalised tile, bf16 TILE, DRAM interleaved."""
         assert tuple(x.shape)[-2:] == (_TILE, self.width), tuple(x.shape)
         n = self._norm
+        if DECODE_NORM == "post":
+            gathered, owned = self._stock_stats(x)
+            gs = ttnn.to_memory_config(gathered, self.stats_memcfg)
+            if owned:
+                ttnn.deallocate(gathered)
+            xs = ttnn.to_memory_config(x, self.in_memcfg)
+            out = ttnn.rms_norm_post_all_gather(
+                xs, gs, epsilon=n.epsilon, weight=n.weight, dtype=ttnn.bfloat16, program_config=self.progcfg
+            )
+            ttnn.deallocate(gs)
+            ttnn.deallocate(xs)
+            res = ttnn.to_memory_config(out, ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.deallocate(out)
+            return res
         xs = ttnn.to_memory_config(x, self.in_memcfg)
         stats = ttnn.rms_norm_pre_all_gather(xs, dtype=ttnn.bfloat16, program_config=self.progcfg)
         gathered = self._tp_all_gather(stats, dim=3, memory_config=self.stats_memcfg)
