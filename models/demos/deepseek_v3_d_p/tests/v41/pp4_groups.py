@@ -110,7 +110,7 @@ class DecodeGroups:
                 dec.prepare(busy[s].tokens, self._sampling(s, busy[s]))
             dec.launch()
             if s == STAGES - 1 and pp4_decode.READ_AT != "launch":
-                dec._issue_read(dec.captures["full"].logits)
+                dec._issue_read(dec.captures[dec.prepared_variant].logits)  # the prepared step's variant
         t2 = time.perf_counter()
         for b in reversed(range(STAGES - 1)):
             if b in busy:
