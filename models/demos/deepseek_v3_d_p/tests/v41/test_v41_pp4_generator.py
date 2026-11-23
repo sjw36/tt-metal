@@ -61,6 +61,22 @@ SPEC_ORDER = os.environ.get("V41_PP4_GEN_SPEC_ORDER", "0") == "1"
 # against the values they were built from, after the warm-up and after each request of the order test; and every new
 # split constant logged with the number of decode captures made before it. Reads only.
 DIAG_CONSTS = os.environ.get("V41_PP4_GEN_DIAG_CONSTS", "0") == "1"
+# V41_PP4_GEN_WAVE=1:
+# the generator built with TT_V41_PP4_PREFILL_WAVE=1 (and TT_V41_PP4_PREFILL_LENGTHS; the round under
+# TT_V41_PP4_SPEC_K) driven through the same requests twice, serially (``gen.wave_on = False``, the generator's
+# default path) and as a wave, in one process: (a) one call of V41_PP4_GEN_WAVE_LENS prompts (distinct texts; a length
+# not captured exercises the serial fallback inside a wave call), then V41_PP4_GEN_WAVE_STEPS uniform greedy steps of
+# all of them; (b) one prompt alone (V41_PP4_GEN_WAVE_LONE tokens), its round run until V41_PP4_GEN_WAVE_ROUND tokens are
+# committed (the drafter's rings loaded at the wave's stage-3 join). Every prompt's prefill logits must be
+# bit-identical between the two, and every stream token for token. With V41_PP4_CHECK_CROSSING=1 every replica of
+# both is checked as well.
+WAVE = os.environ.get("V41_PP4_GEN_WAVE", "0") == "1"
+WAVE_LENS = [int(v) for v in os.environ.get("V41_PP4_GEN_WAVE_LENS", "1031,1031,2055,8199,1500,1031").split(",")]
+WAVE_STEPS = int(os.environ.get("V41_PP4_GEN_WAVE_STEPS", 8))
+WAVE_LONE = int(os.environ.get("V41_PP4_GEN_WAVE_LONE", 8199))
+WAVE_ROUND = int(os.environ.get("V41_PP4_GEN_WAVE_ROUND", 32))
+# V41_PP4_GEN_TRACE_MB: the device's trace region a chip, MiB (512: the served catalog's)
+TRACE_MB = int(os.environ.get("V41_PP4_GEN_TRACE_MB", 512))
 _CAPTURES = {"n": 0}
 
 
@@ -171,7 +187,7 @@ def _diag_read(gen, when: str) -> None:
 
 @pytest.mark.timeout(3 * 3600)
 @pytest.mark.parametrize(
-    "mesh_device, device_params", galaxy_meshes(trace_region_size=512 * 1024 * 1024), indirect=True
+    "mesh_device, device_params", galaxy_meshes(trace_region_size=TRACE_MB * 1024 * 1024), indirect=True
 )
 def test_v41_pp4_generator(mesh_device, device_params):
     t0 = time.time()
@@ -184,6 +200,9 @@ def test_v41_pp4_generator(mesh_device, device_params):
         "slots": SLOTS,
         "max_seq": MAX_SEQ,
     }
+    if WAVE:
+        _wave(gen, orc.text_tokens(sum(WAVE_LENS) + WAVE_LONE + 64)[0], result, mesh_device)
+        return
     text = orc.text_tokens(4096)[0]
     if SPEC and SPEC_ORDER:
         _spec_order(gen, text, result, mesh_device)
@@ -399,6 +418,115 @@ def _spec(gen, text, result, mesh_device):
             save_json(OUT, result)
     except BaseException:
         logger.exception("test_v41_pp4_generator spec failed")
+        raise
+    finally:
+        release_stages(mesh_device, gen.meshes)
+
+
+def _wave_call(gen, prompts: list, keys: list, steps: int) -> tuple[torch.Tensor, dict, dict]:
+    """One prefill call of ``prompts`` (rows keyed ``keys``), then ``steps`` greedy decode steps of all of them
+    through the plugin's contract (under the round a uniform step: one row each, no drafts), then released ->
+    (the call's fp32 logits [rows, vocab], each key's stream: the prefill's token then one a step, a record)."""
+    from models.demos.deepseek_v3_d_p.tt.v41.generator_vllm_pp4 import SAMPLE_ON_DEVICE, SPEC_K
+
+    lens = [int(p.numel()) for p in prompts]
+    tk = torch.zeros(len(prompts), max(lens), dtype=torch.int64)
+    for b, p in enumerate(prompts):
+        tk[b, : lens[b]] = p
+    t0 = time.time()
+    out = gen.prefill_forward(
+        tk,
+        torch.tensor([[k, 0] for k in keys], dtype=torch.int32),
+        None,
+        False,
+        torch.tensor(lens),
+        torch.zeros(len(prompts), dtype=torch.int64),
+    )
+    rec = {"prefill_s": round(time.time() - t0, 3), "prefill": dict(gen.last)}
+    logits = out[:, 0].clone()
+    streams = {k: [int(logits[b].argmax())] for b, k in enumerate(keys)}
+    pos = dict(zip(keys, lens))
+    for _ in range(steps):
+        width = 1 + SPEC_K if SPEC_K else 1
+        toks = torch.full((len(keys), width), -1, dtype=torch.int64 if not SPEC_K else torch.int32)
+        for b, k in enumerate(keys):
+            toks[b, 0] = streams[k][-1]
+        kw = {"sampling_params": _Greedy(len(keys))} if SAMPLE_ON_DEVICE else {}
+        got = gen.decode_forward(
+            toks,
+            torch.tensor([[k, 0] for k in keys], dtype=torch.int32),
+            None,
+            torch.tensor([pos[k] for k in keys]),
+            **kw,
+        )
+        if SPEC_K:
+            gen.take_drafts()
+        for b, k in enumerate(keys):
+            if not SAMPLE_ON_DEVICE:
+                t = int(got[b, 0].argmax())
+            elif got.dim() == 2:
+                emitted = [int(t) for t in got[b].tolist() if int(t) >= 0]
+                assert len(emitted) == 1, emitted
+                t = emitted[0]
+            else:
+                t = int(got[b])
+            streams[k].append(t)
+            pos[k] += 1
+    for k in keys:
+        gen.release_request(k)
+    return logits, streams, rec
+
+
+def _wave(gen, text, result, mesh_device):
+    """V41_PP4_GEN_WAVE: the serial path and the wave on the same requests (the module's switch)."""
+    from models.demos.deepseek_v3_d_p.tt.v41.generator_vllm_pp4 import SPEC_K, WAVE_LENGTHS
+
+    assert gen.wave is not None, "V41_PP4_GEN_WAVE needs TT_V41_PP4_PREFILL_WAVE=1"
+    try:
+        starts, a = [], 0
+        for n in WAVE_LENS:
+            starts.append(a)
+            a += n
+        prompts = [text[st : st + n].clone() for st, n in zip(starts, WAVE_LENS)]
+        lone = text[a : a + WAVE_LONE].clone()
+        keys = [51 + b for b in range(len(prompts))]
+        covered = [gen.wave.covers(n) for n in WAVE_LENS]
+        result.update(
+            {
+                "label": "PP4_GENERATOR_wave",
+                "wave_lengths": WAVE_LENGTHS,
+                "lens": WAVE_LENS,
+                "covered": covered,
+                "spec_k": SPEC_K,
+                "geometries": sorted({g for (_, g) in gen.wave.controllers}),
+                "trace_bytes": gen.wave.trace_bytes(),
+            }
+        )
+        arms = {}
+        for arm, on in (("serial", False), ("wave", True)):
+            gen.wave_on = on
+            logits, streams, rec = _wave_call(gen, prompts, keys, WAVE_STEPS)
+            lone_stream, lone_rec = (None, None)
+            if SPEC_K:
+                lone_stream, lone_rec = _spec_lone(gen, 70, lone, WAVE_ROUND)
+            arms[arm] = (logits, streams, lone_stream)
+            result[arm] = {"call": rec, "lone": lone_rec}
+            logger.info(f"pp4 generator wave: {arm}: {rec} lone {lone_rec}")
+        (ls, ss, os_), (lw, sw, ow) = arms["serial"], arms["wave"]
+        result["logits_bit_identical"] = [bool(torch.equal(ls[b], lw[b])) for b in range(len(prompts))]
+        result["streams_identical"] = [ss[k] == sw[k] for k in keys]
+        result["lone_identical"] = os_ == ow
+        result["streams"] = {"serial": ss, "wave": sw, "lone_serial": os_, "lone_wave": ow}
+        logger.info(
+            "V41_PP4_GENERATOR_RESULT " + json.dumps({k: v for k, v in result.items() if k not in ("streams",)})
+        )
+        if OUT:
+            save_json(OUT, result)
+        assert all(result["logits_bit_identical"]), result["logits_bit_identical"]
+        assert all(result["streams_identical"]), result["streams_identical"]
+        assert result["lone_identical"], (os_, ow)
+    except BaseException:
+        logger.exception("test_v41_pp4_generator wave failed")
         raise
     finally:
         release_stages(mesh_device, gen.meshes)

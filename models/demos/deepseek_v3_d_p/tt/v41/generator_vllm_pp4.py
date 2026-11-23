@@ -46,6 +46,18 @@ prefill sets' drafter rings are made with the sets, before any capture (the hang
 ``TT_V41_PP4_SAMPLE_ON_DEVICE=1`` alone (K 0) samples the plain step on the device the same way (the round's sampling
 without the round, its control). The round needs ``V41_DECODE_SINGLE_QUERY=1`` and ``V41_DECODE_HOST_INPUTS=packed``
 (the verify decoder asserts them).
+
+**The prefill wave** (``TT_V41_PP4_PREFILL_WAVE=1``, default 0: the generator exactly as without it).
+A prefill call's prompts and their chunks are streamed through the four
+stages as waves (tests/v41/pp4_wave.PrefillWave): prompt ``r``'s chunk ``c`` on stage ``s`` at wave ``r x chunks + c
++ s``, every stage's chunk a replay of a capture of its geometry (chunk start, valid length), through one prefill
+state a stage (set 0), and each prompt is joined into its decode slot stage by stage as its last chunk leaves the
+stage, so nothing is left pending. ``TT_V41_PP4_PREFILL_LENGTHS`` (comma-separated prompt lengths, tokens): the
+lengths whose chunk geometries are captured. The warm-up pins every chunk length of them and makes the wave's fixed
+buffers before the decode capture, and captures the geometries after every other capture (the drafter's last). A
+prompt with a geometry not captured runs the serial eager prefill on set 1 after the call's wave has synchronized,
+and is joined at once. The decode is untouched. Several prompts reach one call only when the plugin's scheduler admits
+them (its ``TT_SCHED_PREFILL_WAVE``); one prompt a call (every c1 point) waves its own chunks.
 """
 
 import os
@@ -71,6 +83,11 @@ CALL_LOG = os.environ.get("V41_PP4_GEN_CALL_LOG", "0") == "1"
 SPEC_K = int(os.environ.get("TT_V41_PP4_SPEC_K", "0"))
 SAMPLE_ON_DEVICE = SPEC_K > 0 or os.environ.get("TT_V41_PP4_SAMPLE_ON_DEVICE", "0") == "1"
 SPEC_PAD = 0  # a pad draft and an idle slot's token: never committed
+# the prefill wave (the module docstring): on, and the prompt lengths whose chunk geometries are captured
+WAVE = os.environ.get("TT_V41_PP4_PREFILL_WAVE", "0") == "1"
+WAVE_LENGTHS = sorted(
+    {int(v) for v in os.environ.get("TT_V41_PP4_PREFILL_LENGTHS", "").replace(" ", "").split(",") if v}
+)
 
 
 def _call(what: str, **kw) -> None:
@@ -117,6 +134,14 @@ class DeepseekV41PP4ForCausalLM:
         # length dispatches from it and hangs in the MoE combine (elsewhere
         # the same aliasing dispatched pad rows)
         self.pinned_padding: list[set] = [set() for _ in pipe.stages]
+        # the prefill wave (TT_V41_PP4_PREFILL_WAVE): set 0 is its one state a stage, set 1 the serial fallback's;
+        # ``wave_on`` lets a test drive the serial path of the same generator
+        self.wave, self.wave_on = None, WAVE
+        if WAVE:
+            from models.demos.deepseek_v3_d_p.tests.v41.pp4_wave import PrefillWave
+
+            assert len(self.prefill_sets) >= 2, "TT_V41_PP4_PREFILL_WAVE needs TT_V41_PREFILL_SLOTS >= 2"
+            self.wave = PrefillWave(pipe, self.prefill_sets[0])
 
     def embed_input_ids(self, input_ids):
         raise NotImplementedError("the TT plugin runs prefill_forward / decode_forward")
@@ -281,23 +306,39 @@ class DeepseekV41PP4ForCausalLM:
     def _warmup(self, prompt: torch.Tensor, steps: int = 3) -> None:
         """A prefill and a few decode steps on slot 0, so the first served request compiles nothing."""
         t0 = time.time()
-        # before the capture: the full chunk's and the warm-up prompt's configs, kept for the run
-        self._padding_configs(sorted({self.pipe.stages[0].chunk, *self._chunk_lengths(int(prompt.numel()))}), pin=True)
+        # before the capture: the full chunk's and the warm-up prompt's configs, kept for the run (and, under the
+        # prefill wave, every chunk length of its captured prompt lengths)
+        lengths = {self.pipe.stages[0].chunk, *self._chunk_lengths(int(prompt.numel()))}
+        if self.wave is not None:
+            for n in WAVE_LENGTHS:
+                lengths.update(self._chunk_lengths(n))
+        self._padding_configs(sorted(lengths), pin=True)
+        if self.wave is not None:  # the wave's fixed buffers, before the decode capture (tests/v41/pp4_wave)
+            self.wave.prepare(WAVE_LENGTHS)
         states = self.prefill_sets[0]
         self.pipe.prefill(prompt, 1, states=states)
         if self.drafter is not None:
             self._warmup_spec(prompt, states)
             logger.info(f"DeepSeek-V4.1-Flash PP4: speculative warm-up (K {SPEC_K}) in {time.time() - t0:.0f} s")
-            return
-        for dec, state in zip(self.decoders, states, strict=True):
-            dec.join(0, prompt, state)
-        token = int(prompt[-1])
-        for _ in range(steps):
-            out = self._step({0: token}, {0: (1, 0.0, 0.0)} if SAMPLE_ON_DEVICE else None)[0]
-            token = int(out) if SAMPLE_ON_DEVICE else int(out.argmax())
-        for dec in self.decoders:
-            dec.leave(0)
-        logger.info(f"DeepSeek-V4.1-Flash PP4: warm-up in {time.time() - t0:.0f} s")
+        else:
+            for dec, state in zip(self.decoders, states, strict=True):
+                dec.join(0, prompt, state)
+            token = int(prompt[-1])
+            for _ in range(steps):
+                out = self._step({0: token}, {0: (1, 0.0, 0.0)} if SAMPLE_ON_DEVICE else None)[0]
+                token = int(out) if SAMPLE_ON_DEVICE else int(out.argmax())
+            for dec in self.decoders:
+                dec.leave(0)
+            logger.info(f"DeepSeek-V4.1-Flash PP4: warm-up in {time.time() - t0:.0f} s")
+        if self.wave is not None:  # the prefill captures, after every other capture
+            t1 = time.time()
+            self.wave.capture(WAVE_LENGTHS)
+            from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import dram_bytes
+
+            logger.info(
+                f"DeepSeek-V4.1-Flash PP4: prefill wave for lengths {WAVE_LENGTHS} captured in {time.time() - t1:.0f} s; "
+                f"DRAM a chip by stage {[dram_bytes(st.mesh_device) for st in self.pipe.stages]}"
+            )
 
     def _warmup_spec(self, prompt: torch.Tensor, states: list) -> None:
         """The round's warm-up (TT_V41_PP4_SPEC_K): every slot joined from the warm-up prompt (the idle slots of
@@ -392,6 +433,8 @@ class DeepseekV41PP4ForCausalLM:
     ):
         """Whole prompts only: every row starts at 0 and ends at its prompt length. -> fp32 [B, 1, vocab]."""
         assert kwargs.get("sampling_params") is None, "PP4: host sampling only"
+        if self.wave is not None and self.wave_on:
+            return self._prefill_forward_wave(tokens, page_table, prompt_lens, start_pos)
         rows = tokens.shape[0]
         _call(
             "prefill_forward",
@@ -433,15 +476,86 @@ class DeepseekV41PP4ForCausalLM:
             self.last = {"prefill_tokens": n, "prefill_s": round(time.time() - t0, 3)}
         return out
 
+    def _prefill_forward_wave(self, tokens, page_table, prompt_lens, start_pos):
+        """``prefill_forward`` under TT_V41_PP4_PREFILL_WAVE (the module docstring): the call's covered prompts as
+        one wave (every prompt joined stage by stage inside it), then any other prompt serially on set 1, joined at
+        once. -> fp32 [B, 1, vocab]."""
+        rows = tokens.shape[0]
+        out = torch.zeros(rows, 1, C.VOCAB_SIZE, dtype=torch.float32)
+        reqs = []
+        for b in range(rows):
+            key = self._key(page_table, b)
+            if key == 0:
+                continue
+            n = int(prompt_lens[b]) if prompt_lens is not None else int(tokens.shape[1])
+            s = int(start_pos[b]) if start_pos is not None else 0
+            assert s == 0, f"PP4 prefills a whole prompt in one call (start_pos {s}): raise max_num_batched_tokens"
+            assert n >= C.SLIDING_WINDOW, f"a prompt of {n}: decode needs a full window"
+            reqs.append((b, key, n, tokens[b, :n].to(torch.int64)))
+        t0 = time.time()
+        resident = len(self.slots)
+        for other in list(self.pending):  # neither set may hold a request still pending
+            self._join(other)
+        # every request's slot in row order, as the serial path's joins take them
+        slot_of = {q[1]: self._take_slot() for q in reqs}
+        waved = [q for q in reqs if self.wave.covers(q[2])]
+        rest = [q for q in reqs if not self.wave.covers(q[2])]
+        wave_rec = None
+        if waved:
+            states = self.prefill_sets[0]
+
+            def joined(r: int, s: int) -> None:  # prompt r's last chunk has left stage s: its join there
+                _, key, _, prompt = waved[r]
+                self._join_stage(s, slot_of[key], prompt, states[s])
+
+            logits = self.wave.run([q[3] for q in waved], joined)
+            for r, (b, key, _, _) in enumerate(waved):
+                out[b, 0] = logits[r][-1]
+                self.slots[key] = slot_of[key]
+            wave_rec = dict(self.wave.last)
+        for b, key, n, prompt in rest:  # the serial eager prefill of today, on set 1, joined at once
+            states = self.prefill_sets[1]
+            self._padding_configs(self._chunk_lengths(n))
+            try:
+                logits, _ = self.pipe.prefill(prompt, 1, states=states)
+            finally:  # the prefill synchronized its last stage: every MoE of the request has read its config
+                self._free_padding_configs()
+            for s, state in enumerate(states):
+                self._join_stage(s, slot_of[key], prompt, state)
+            self.slots[key] = slot_of[key]
+            out[b, 0] = logits[-1]
+        dt = time.time() - t0
+        self.last = {"prefill_tokens": sum(q[2] for q in reqs), "prefill_s": round(dt, 3), "wave": wave_rec}
+        logger.info(
+            f"PP4 prefill call: {len(reqs)} prompts {[q[2] for q in reqs]}, {len(waved)} waved, {len(rest)} serial "
+            f"(lengths {sorted({q[2] for q in rest})}), {resident} resident; {dt:.3f} s; wave {wave_rec}"
+        )
+        return out
+
+    def _join_stage(self, s: int, slot: int, prompt: torch.Tensor, state) -> None:
+        """Stage ``s``'s part of a join (``_join``): the state into the slot's pool, and on the last stage under the
+        round the drafter's rings."""
+        self.decoders[s].join(slot, prompt, state)
+        if s == STAGES - 1 and self.drafter is not None:
+            users = self.decoders[0].users
+            self.drafter.load_rings_from_device(
+                state.dspark_rings, start=int(prompt.numel()), user=slot % users, rank=slot // users
+            )
+
+    def _take_slot(self) -> int:
+        """The decode slot a joining request takes: under the round the lowest free one (slot 0 is the captured
+        round's), else the last freed, else the least recently used request's."""
+        if self.drafter is not None and self.free:
+            slot = min(self.free)
+            self.free.remove(slot)
+            return slot
+        return self.free.pop() if self.free else self.slots.popitem(last=False)[1]
+
     def _join(self, key: int) -> int:
         if key in self.slots:
             return self.slots[key]
         states, prompt = self.pending.pop(key)
-        if self.drafter is not None and self.free:  # the round: the lowest free slot (slot 0 is the captured round's)
-            slot = min(self.free)
-            self.free.remove(slot)
-        else:
-            slot = self.free.pop() if self.free else self.slots.popitem(last=False)[1]
+        slot = self._take_slot()
         for dec, state in zip(self.decoders, states, strict=True):
             dec.join(slot, prompt, state)
         if self.drafter is not None:
