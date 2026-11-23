@@ -53,7 +53,7 @@ import ttnn
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import TtRoutedExpert
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
-from models.demos.deepseek_v3_d_p.tt.v41 import expert_replica, moe_c1
+from models.demos.deepseek_v3_d_p.tt.v41 import expert_replica, moe_c1, moe_reduce
 from models.demos.deepseek_v3_d_p.tt.v41.attention import TOPK_ALIGN, TtV41Attention
 from models.demos.deepseek_v3_d_p.tt.v41.cache import WINDOW_SLOT, V41PrefillState
 from models.demos.deepseek_v3_d_p.tt.v41.head_layout import o_heads, q_heads
@@ -224,6 +224,10 @@ class TtV41Decoder:
         # pipe reads the virtual experts' weights)
         if moe_c1.EP_FFN_READER == "pipe":
             moe_c1.install_pipe_ffn(moe)
+        # the MoE's reduce, V41_DECODE_PCR_SPLIT and
+        # V41_DECODE_MOE_RS (tt/v41/moe_reduce.py; nothing installed at their defaults)
+        assert not DECODE_TAIL or (moe_reduce.PCR_SPLIT == 1 and moe_reduce.MOE_RS == "legacy"), "the tail has its own"
+        moe_reduce.install_decode_moe_reduce(moe, ccl=block.attn.ccl)
         return moe
 
     def moe_real_rows(self) -> int | None:
