@@ -158,17 +158,23 @@ void kernel_main() {
     const bool is_ngu = my_ngu != NONE;        // the cores that read x
     const uint32_t mc1_n = NGU_CORES - mc2_n;  // cores of the first rectangle (core 0 among them)
 
+    // the scratch page: counts [E], the chip's expert table [EPC], the region offsets [E], each at a 64-byte aligned
+    // offset (a Blackhole DRAM read lands at an L1 address aligned like its source modulo 64: back to back, the region
+    // page sat 48 bytes off at EPC = 60, a replicated layer, and the pipe ran on offsets that were not the routing's;
+    // hence the alignment). At E = 384, EPC = 48 the offsets are unchanged.
+    constexpr uint32_t SCR_TABLE = (E * 4 + 63) & ~63u;
+    constexpr uint32_t SCR_REGION = SCR_TABLE + ((EPC * 4 + 63) & ~63u);
     // the counts, the chip's expert table and the region offsets, for every RISC of this core (the scratch page)
     scr.reserve_back(1);
     const uint32_t scr_l1 = (scr.get_write_ptr() + 63) & ~63u;
     noc_async_read(counts.get_noc_addr(0, 0), scr_l1, E * 4);
-    noc_async_read(idx.get_noc_addr(0, 0), scr_l1 + E * 4, EPC * 4);
-    noc_async_read(region.get_noc_addr(0, 0), scr_l1 + E * 4 + EPC * 4, E * 4);
+    noc_async_read(idx.get_noc_addr(0, 0), scr_l1 + SCR_TABLE, EPC * 4);
+    noc_async_read(region.get_noc_addr(0, 0), scr_l1 + SCR_REGION, E * 4);
     noc_async_read_barrier();
     scr.push_back(1);
     volatile tt_l1_ptr uint32_t* cnt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1);
-    volatile tt_l1_ptr uint32_t* table = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1 + E * 4);
-    volatile tt_l1_ptr uint32_t* reg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1 + E * 4 + EPC * 4);
+    volatile tt_l1_ptr uint32_t* table = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1 + SCR_TABLE);
+    volatile tt_l1_ptr uint32_t* reg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1 + SCR_REGION);
     // the passes: (local expert, 32-row block of its count), in expert order
     uint8_t pl[NPASS_MAX];
     uint16_t pi[NPASS_MAX];  // a prefill-shaped MoE's expert may have more than 255 blocks

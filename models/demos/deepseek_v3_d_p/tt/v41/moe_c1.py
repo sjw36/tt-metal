@@ -509,11 +509,15 @@ class EpFfnDecode(EpFfnPipe):
             gh, grows = stationary
             assert gh * 16 <= _TILE and grows % _TILE == 0, stationary
             self.gtiles = gh * (grows // _TILE)
-        # the scratch page: counts [E], the chip's expert table [EPC], the region offsets [E]; the stationary mode
-        # adds the gathered index tiles and the reader's own tables (local_of [E] bytes, cnt_so_far [E] uint16, src_row)
-        self.scr_page = 64 + (2 * E * 4 + epc * 4 + 63) // 64 * 64
+        # the scratch page: counts [E], the chip's expert table [EPC], the region offsets [E], each 64-byte aligned (a
+        # Blackhole DRAM read lands at an L1 address aligned like its source modulo 64: back to back
+        # the region page sat 48 bytes off at EPC = 60); the stationary mode adds the gathered index tiles and the
+        # reader's own tables (local_of [E] bytes, cnt_so_far [E] uint16, src_row). At E = 384, EPC = 48 the page is
+        # the size and the layout it was.
+        al = lambda n: (n + 63) // 64 * 64  # noqa: E731
+        self.scr_page = 64 + al(E * 4) + al(epc * 4) + al(E * 4)
         if stationary is not None:
-            self.scr_page += self.gtiles * 2048 + (E + 63) // 64 * 64 + (2 * E + 63) // 64 * 64 + 256
+            self.scr_page += self.gtiles * 2048 + al(E) + al(2 * E) + 256
 
     def __call__(self, x_rm, counts, region, gathered=None):
         """``x_rm``: bf16 ROW_MAJOR ``[rows, hidden]`` (the squeezed dispatch buffer), ``counts`` and ``region``:

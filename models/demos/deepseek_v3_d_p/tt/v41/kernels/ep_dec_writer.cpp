@@ -59,11 +59,17 @@ void kernel_main() {
     const uint32_t nd_count = (nd[0] == NONE) ? 0 : ((nd[1] == NONE) ? 1 : 2);
     const uint32_t my_tiles = (my_ngu == NONE) ? 0 : ((my_ngu * TPC + TPC <= NT_GU) ? TPC : NT_GU - my_ngu * TPC);
 
+    // the scratch page: counts [E], the chip's expert table [EPC], the region offsets [E], each at a 64-byte aligned
+    // offset (a Blackhole DRAM read lands at an L1 address aligned like its source modulo 64: back to back, the region
+    // page sat 48 bytes off at EPC = 60, a replicated layer, and the pipe ran on offsets that were not the routing's;
+    // hence the alignment). At E = 384, EPC = 48 the offsets are unchanged.
+    constexpr uint32_t SCR_TABLE = (E * 4 + 63) & ~63u;
+    constexpr uint32_t SCR_REGION = SCR_TABLE + ((EPC * 4 + 63) & ~63u);
     scr.wait_front(1);
     const uint32_t scr_l1 = (scr.get_read_ptr() + 63) & ~63u;
     volatile tt_l1_ptr uint32_t* cnt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1);
-    volatile tt_l1_ptr uint32_t* table = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1 + E * 4);
-    volatile tt_l1_ptr uint32_t* reg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1 + E * 4 + EPC * 4);
+    volatile tt_l1_ptr uint32_t* table = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1 + SCR_TABLE);
+    volatile tt_l1_ptr uint32_t* reg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1 + SCR_REGION);
     uint8_t pl[NPASS_MAX];
     uint16_t pi[NPASS_MAX];  // a prefill-shaped MoE's expert may have more than 255 blocks
     uint32_t n_pass = 0;

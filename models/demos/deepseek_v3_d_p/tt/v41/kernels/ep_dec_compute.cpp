@@ -69,6 +69,12 @@ void kernel_main() {
     DataflowBuffer done(cb_done), out(cb_out);
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x, cb_gate, cb_act);
 
+    // the scratch page: counts [E], the chip's expert table [EPC], the region offsets [E], each at a 64-byte aligned
+    // offset (a Blackhole DRAM read lands at an L1 address aligned like its source modulo 64: back to back, the region
+    // page sat 48 bytes off at EPC = 60, a replicated layer, and the pipe ran on offsets that were not the routing's;
+    // hence the alignment). At E = 384, EPC = 48 the offsets are unchanged.
+    constexpr uint32_t SCR_TABLE = (E * 4 + 63) & ~63u;
+    (void)SCR_TABLE;  // UNPACK's only
     // the pass count, read by UNPACK (the only thread a CB wait synchronizes) from the scratch page (counts, then
     // the chip's expert table, then the region offsets) and handed to MATH and PACK through the mailbox: the three
     // threads' control flow must agree (c1_ffn_compute.cpp's rule)
@@ -78,7 +84,7 @@ void kernel_main() {
         // a TRISC's CB pointers are in 16-byte words, the reader's in bytes
         const uint32_t scr_l1 = ((scr.get_read_ptr() << 4) + 63) & ~63u;
         volatile tt_l1_ptr uint32_t* cnt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1);
-        volatile tt_l1_ptr uint32_t* table = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1 + E * 4);
+        volatile tt_l1_ptr uint32_t* table = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1 + SCR_TABLE);
         for (uint32_t l = 0; l < EPC; ++l) {
             n_pass += (cnt[table[l]] + 31) / 32;
         }

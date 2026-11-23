@@ -162,25 +162,32 @@ void kernel_main() {
     (void)core0_xfree;
     const uint32_t mc1_n = NGU_CORES - mc2_n;  // cores of the first rectangle (core 0 among them)
 
+    // the scratch page: counts [E], the chip's expert table [EPC], the region offsets [E], each at a 64-byte aligned
+    // offset (a Blackhole DRAM read lands at an L1 address aligned like its source modulo 64: back to back, the region
+    // page sat 48 bytes off at EPC = 60, a replicated layer, and the pipe ran on offsets that were not the routing's;
+    // hence the alignment). At E = 384, EPC = 48 the offsets are unchanged.
+    constexpr uint32_t SCR_TABLE = (E * 4 + 63) & ~63u;
+    constexpr uint32_t SCR_REGION = SCR_TABLE + ((EPC * 4 + 63) & ~63u);
+    constexpr uint32_t SCR_END = SCR_REGION + ((E * 4 + 63) & ~63u);
     // the counts, the chip's expert table, the region offsets and the gathered index tiles, for every RISC of this
     // core (the scratch page), then this RISC's own tables after them
     scr.reserve_back(1);
     const uint32_t scr_l1 = (scr.get_write_ptr() + 63) & ~63u;
-    const uint32_t gidx_l1 = scr_l1 + ((2 * E * 4 + EPC * 4 + 63) & ~63u);
+    const uint32_t gidx_l1 = scr_l1 + SCR_END;
     const uint32_t local_l1 = gidx_l1 + GH * GTPC * 2048;      // local_of[E]: the local index of an expert, 0xFF
     const uint32_t sofar_l1 = local_l1 + ((E + 63) & ~63u);    // cnt_so_far[E], uint16
     const uint32_t src_l1 = sofar_l1 + ((2 * E + 63) & ~63u);  // src_row[32], uint32; 0xFFFFFFFF absent
     noc_async_read(counts.get_noc_addr(0, 0), scr_l1, E * 4);
-    noc_async_read(idx.get_noc_addr(0, 0), scr_l1 + E * 4, EPC * 4);
-    noc_async_read(region.get_noc_addr(0, 0), scr_l1 + E * 4 + EPC * 4, E * 4);
+    noc_async_read(idx.get_noc_addr(0, 0), scr_l1 + SCR_TABLE, EPC * 4);
+    noc_async_read(region.get_noc_addr(0, 0), scr_l1 + SCR_REGION, E * 4);
     for (uint32_t p = 0; p < GH * GTPC; ++p) {
         noc_async_read(gidx.get_noc_addr(p, 0), gidx_l1 + p * 2048, 2048);
     }
     noc_async_read_barrier();
     scr.push_back(1);
     volatile tt_l1_ptr uint32_t* cnt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1);
-    volatile tt_l1_ptr uint32_t* table = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1 + E * 4);
-    volatile tt_l1_ptr uint32_t* reg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1 + E * 4 + EPC * 4);
+    volatile tt_l1_ptr uint32_t* table = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1 + SCR_TABLE);
+    volatile tt_l1_ptr uint32_t* reg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1 + SCR_REGION);
     volatile tt_l1_ptr uint16_t* gtiles = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(gidx_l1);
     volatile tt_l1_ptr uint8_t* local_of = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(local_l1);
     volatile tt_l1_ptr uint16_t* sofar = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(sofar_l1);
