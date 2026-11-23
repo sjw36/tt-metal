@@ -13,8 +13,8 @@ constexpr uint32_t num_experts = get_compile_time_arg_val(0);
 // Number of tile-sized CB pages needed to hold one row of emb_dim elements
 // (ceil(emb_dim / 1024) when emb_dim is a multiple of 32 but not 1024).
 constexpr uint32_t emb_dim_cb_tiles = get_compile_time_arg_val(1);
-// Raw byte count of one emb_dim row — used for the NoC read so we transfer
-// exactly emb_dim bytes and tolerate non-1024-aligned embedding dims.
+// Raw byte count of one emb_dim row (or of this core's part of it under emb_split) — used for the NoC read so we
+// transfer exactly those bytes and tolerate non-1024-aligned embedding dims.
 constexpr uint32_t emb_dim_bytes = get_compile_time_arg_val(2);
 constexpr auto combine_accessor_args = TensorAccessorArgs<3>();
 
@@ -24,6 +24,8 @@ void kernel_main() {
     uint32_t combine_addr = get_arg_val<uint32_t>(0);
     uint32_t token_start_idx = get_arg_val<uint32_t>(1);
     uint32_t num_chunks = get_arg_val<uint32_t>(2);
+    // byte offset of this core's part of each token row (post_combine_reduce's emb_split; 0 when unsplit)
+    const uint32_t part_byte_offset = get_arg_val<uint32_t>(3);
 
     Noc noc;
     CircularBuffer cb_combine_input(cb_combine_input_id);
@@ -38,9 +40,11 @@ void kernel_main() {
                 cb_combine_input.reserve_back(emb_dim_cb_tiles);
 
                 uint32_t expert_page_idx = global_token_idx * num_experts + expert_idx;
-                noc.async_read(
-                    combine_addrg, cb_combine_input, emb_dim_bytes, {.page_id = expert_page_idx}, {.offset_bytes = 0});
-                noc.async_read_barrier();
+                noc_async_read(
+                    combine_addrg.get_noc_addr(expert_page_idx, part_byte_offset),
+                    cb_combine_input.get_write_ptr(),
+                    emb_dim_bytes);
+                noc_async_read_barrier();
                 cb_combine_input.push_back(emb_dim_cb_tiles);
             }
         }

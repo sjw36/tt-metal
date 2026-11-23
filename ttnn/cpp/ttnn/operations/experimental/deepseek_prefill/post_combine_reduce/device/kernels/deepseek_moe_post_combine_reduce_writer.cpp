@@ -36,6 +36,9 @@ constexpr auto indices_accessor_args =
     TensorAccessorArgs<dispatch_table_accessor_args.next_compile_time_args_offset()>();
 constexpr bool use_dispatch_table_skip =
     get_compile_time_arg_val(indices_accessor_args.next_compile_time_args_offset()) != 0;
+// output tiles of a 32-token block this core writes (emb_dim_out_tiles unsplit; its part's under emb_split)
+constexpr uint32_t out_tiles_per_core =
+    get_compile_time_arg_val(indices_accessor_args.next_compile_time_args_offset() + 1);
 
 constexpr uint32_t TOKENS_PER_CHUNK = 32;
 
@@ -49,16 +52,19 @@ void kernel_main() {
     uint32_t indices_addr;
     uint32_t token_start_idx;
     uint32_t num_chunks;
+    uint32_t part_tile_col;  // first output tile column of this core's part (0 when unsplit)
     if constexpr (use_dispatch_table_skip) {
         dispatch_table_addr = get_arg_val<uint32_t>(2);
         indices_addr = get_arg_val<uint32_t>(3);
         token_start_idx = get_arg_val<uint32_t>(4);
         num_chunks = get_arg_val<uint32_t>(5);
+        part_tile_col = get_arg_val<uint32_t>(6);
     } else {
         dispatch_table_addr = 0;
         indices_addr = 0;
         token_start_idx = get_arg_val<uint32_t>(2);
         num_chunks = get_arg_val<uint32_t>(3);
+        part_tile_col = get_arg_val<uint32_t>(4);
     }
 
     Noc noc;
@@ -176,9 +182,9 @@ void kernel_main() {
         cb_output.wait_front(cb_output_tiles);
 
         uint32_t tile_row = token_start_idx / TOKENS_PER_CHUNK;
-        uint32_t start_tile_idx = tile_row * emb_dim_out_tiles;
+        uint32_t start_tile_idx = tile_row * emb_dim_out_tiles + part_tile_col;
 
-        for (uint32_t tile_idx = 0; tile_idx < emb_dim_out_tiles; ++tile_idx) {
+        for (uint32_t tile_idx = 0; tile_idx < out_tiles_per_core; ++tile_idx) {
             noc.async_write(
                 cb_output,
                 output_addrg,

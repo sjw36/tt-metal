@@ -14,6 +14,10 @@ namespace ttnn::operations::experimental::deepseek_prefill::post_combine_reduce 
 struct PostCombineReduceParams {
     uint32_t expert_dim;
     tt::tt_metal::MemoryConfig output_memory_config;
+    // Cores a 32-token chunk is split over along the embedding: 1 (one core a chunk, the original program) or a
+    // divisor of emb_dim / 1024, each core taking emb_dim / emb_split columns (whole 1,024-element groups) of every
+    // token of its chunk. The per-element arithmetic and its order are the same for every split.
+    uint32_t emb_split = 1;
 };
 
 struct PostCombineReduceInputs {

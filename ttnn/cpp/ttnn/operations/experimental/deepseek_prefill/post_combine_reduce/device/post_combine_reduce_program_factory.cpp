@@ -83,9 +83,33 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
     uint32_t num_cores_total = num_cores_x * num_cores_y;
 
     const uint32_t total_chunks = num_tokens / TOKENS_PER_CHUNK;
-    const uint32_t num_cores = std::min(total_chunks, num_cores_total);
-    const uint32_t base_chunks_per_core = total_chunks / num_cores;
-    const uint32_t extra_chunks = total_chunks % num_cores;
+
+    // emb_split > 1: each 32-token chunk on emb_split cores, each core whole 1,024-element groups of every token's
+    // row (the same multiply and L1 accumulation per element, in the same expert order: only the work's placement
+    // changes); one (chunk, part) a core.
+    const uint32_t emb_split = operation_attributes.emb_split;
+    TT_FATAL(emb_split >= 1, "post_combine_reduce: emb_split must be >= 1, got {}", emb_split);
+    if (emb_split > 1) {
+        TT_FATAL(
+            emb_dim % TILE_SIZE == 0 && emb_dim_cb_tiles % emb_split == 0,
+            "post_combine_reduce: emb_split {} must divide emb_dim / 1024 ({} / 1024)",
+            emb_split,
+            emb_dim);
+        TT_FATAL(
+            total_chunks * emb_split <= num_cores_total,
+            "post_combine_reduce: {} chunks x emb_split {} exceed the {} cores",
+            total_chunks,
+            emb_split,
+            num_cores_total);
+    }
+    const uint32_t groups_per_core = emb_dim_cb_tiles / emb_split;  // CB pages of one token row a core holds
+    const uint32_t out_tiles_per_core = emb_split == 1 ? emb_dim_out_tiles : groups_per_core * (TILE_SIZE / TILE_WIDTH);
+    const uint32_t bytes_per_core = emb_split == 1 ? emb_dim_bytes : groups_per_core * TILE_SIZE * BF16_BYTES;
+
+    const uint32_t num_units = total_chunks * emb_split;
+    const uint32_t num_cores = std::min(num_units, num_cores_total);
+    const uint32_t base_chunks_per_core = emb_split == 1 ? total_chunks / num_cores : 1;
+    const uint32_t extra_chunks = emb_split == 1 ? total_chunks % num_cores : 0;
 
     constexpr bool row_major = true;
 
@@ -100,7 +124,7 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
     uint32_t tile_size = tt::tile_size(input_cb_data_format);
 
     // c_0: Stream one expert at a time through c_0 to minimize L1 footprint.
-    uint32_t combine_cb_size = emb_dim_cb_tiles * tile_size;
+    uint32_t combine_cb_size = groups_per_core * tile_size;
     desc.cbs.push_back(tt::tt_metal::CBDescriptor{
         .total_size = combine_cb_size,
         .core_ranges = core_range_set,
@@ -172,7 +196,7 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
     }
 
     // c_16: Output — one chunk at a time (compute produces TOKENS_PER_CHUNK tiles per iteration)
-    uint32_t output_cb_size = TOKENS_PER_CHUNK * emb_dim_cb_tiles * tile_size;
+    uint32_t output_cb_size = TOKENS_PER_CHUNK * groups_per_core * tile_size;
     desc.cbs.push_back(tt::tt_metal::CBDescriptor{
         .total_size = output_cb_size,
         .core_ranges = core_range_set,
@@ -184,7 +208,7 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
     });
 
     // c_17: Row-major scratch for tilize — one chunk at a time
-    uint32_t rowmajor_cb_size = TOKENS_PER_CHUNK * emb_dim_cb_tiles * tile_size;
+    uint32_t rowmajor_cb_size = TOKENS_PER_CHUNK * groups_per_core * tile_size;
     desc.cbs.push_back(tt::tt_metal::CBDescriptor{
         .total_size = rowmajor_cb_size,
         .core_ranges = core_range_set,
@@ -205,8 +229,8 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
     // Reader does not need to know about expert-skip; that logic lives in compute + writer.
     std::vector<uint32_t> reader_compile_time_args = {
         num_experts,
-        emb_dim_cb_tiles,
-        emb_dim_bytes,
+        groups_per_core,
+        bytes_per_core,
     };
     tt::tt_metal::TensorAccessorArgs(combine_buffer).append_to(reader_compile_time_args);
 
@@ -215,7 +239,7 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
     // across both modes (it is zero in the GPT-OSS path).
     std::vector<uint32_t> compute_compile_time_args = {
         num_experts,
-        emb_dim_cb_tiles,
+        groups_per_core,
         dispatch_table_num_pages,
         static_cast<uint32_t>(use_dispatch_table_skip ? 1 : 0),
     };
@@ -227,7 +251,7 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
     // kernel guards every use of them with `if constexpr (use_dispatch_table_skip)`.
     std::vector<uint32_t> writer_compile_time_args = {
         num_experts,
-        emb_dim_cb_tiles,
+        groups_per_core,
         emb_dim_out_tiles,
         dispatch_table_num_pages,
         dispatch_table_page_size_val,
@@ -242,6 +266,7 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
     tt::tt_metal::TensorAccessorArgs(use_dispatch_table_skip ? indices_buffer : weight_buffer)
         .append_to(writer_compile_time_args);
     writer_compile_time_args.push_back(static_cast<uint32_t>(use_dispatch_table_skip ? 1 : 0));
+    writer_compile_time_args.push_back(out_tiles_per_core);
 
     // Build kernel descriptors and push them onto desc.kernels.  Stable indices
     // (0=reader, 1=compute, 2=writer) below let emplace_runtime_args identify
@@ -283,6 +308,13 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
     for (uint32_t i = 0; i < num_cores; ++i) {
         const CoreCoord& core = cores[i];
         const uint32_t chunks_this_core = base_chunks_per_core + (i < extra_chunks ? 1 : 0);
+        // emb_split > 1: core i takes part i % emb_split of chunk i / emb_split
+        const uint32_t part = emb_split == 1 ? 0 : i % emb_split;
+        if (emb_split > 1) {
+            token_start = (i / emb_split) * TOKENS_PER_CHUNK;
+        }
+        const uint32_t part_byte_offset = part * bytes_per_core;
+        const uint32_t part_tile_col = part * out_tiles_per_core;
 
         // Reader RT args: [combine_buffer*, token_start, chunks_this_core].
         // Push the buffer pointer first so the framework records a BufferBinding
@@ -291,6 +323,7 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
         reader_rt_args.push_back(combine_buffer);
         reader_rt_args.push_back(token_start);
         reader_rt_args.push_back(chunks_this_core);
+        reader_rt_args.push_back(part_byte_offset);
         reader_kernel_desc.emplace_runtime_args(core, reader_rt_args);
 
         // Compute RT args (no Buffer*).
@@ -312,6 +345,7 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
         }
         writer_rt_args.push_back(token_start);
         writer_rt_args.push_back(chunks_this_core);
+        writer_rt_args.push_back(part_tile_col);
         writer_kernel_desc.emplace_runtime_args(core, writer_rt_args);
 
         token_start += chunks_this_core * TOKENS_PER_CHUNK;

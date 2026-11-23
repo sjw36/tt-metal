@@ -60,6 +60,10 @@ void bind_post_combine_reduce(nb::module_& mod) {
                 output_memory_config (ttnn.MemoryConfig, optional): Output memory configuration.
                     Defaults to L1_MEMORY_CONFIG.
 
+                emb_split (int, keyword-only): cores a 32-token chunk is split over along the embedding
+                    (whole 1,024-element groups; a divisor of emb_dim / 1024). Defaults to 1, one core a chunk.
+                    The arithmetic of every element is the same for every split.
+
             Returns:
                 ttnn.Tensor: Reduced output in TILE_LAYOUT ready for reduce_scatter.
                     Shape: [batch, dispatch_group_size, seq_len, emb_dim]
@@ -72,7 +76,8 @@ void bind_post_combine_reduce(nb::module_& mod) {
         nb::arg("expert_dispatch_table") = nb::none(),
         nb::kw_only(),
         nb::arg("expert_dim") = 3,
-        nb::arg("output_memory_config") = nb::none());
+        nb::arg("output_memory_config") = nb::none(),
+        nb::arg("emb_split") = 1);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::post_combine_reduce::detail
