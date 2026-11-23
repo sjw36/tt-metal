@@ -14,6 +14,7 @@ max_seq_len handed to initialize_vllm_model, 10240: the served catalog's max_con
 import json
 import os
 import time
+from collections import deque
 
 import pytest
 import torch
@@ -78,6 +79,25 @@ WAVE_ROUND = int(os.environ.get("V41_PP4_GEN_WAVE_ROUND", 32))
 # V41_PP4_GEN_TRACE_MB: the device's trace region a chip, MiB (512: the served catalog's)
 TRACE_MB = int(os.environ.get("V41_PP4_GEN_TRACE_MB", 512))
 _CAPTURES = {"n": 0}
+# V41_PP4_GEN_GROUPS=1:
+# the contract driver of the served overlap. The same script in a
+# process with the generator's TT_V41_PP4_DECODE_GROUPS off (the serial ``_step`` of 32 slots) and in one with it on
+# (the plugin's batch queue emulated: a decode call a group in turn, ``read_from_device=False``, the readback popped
+# four deep, oldest first, and before a group is called again; a drain before each prefill call): V41_PP4_GEN_GROUPS_N
+# (16) distinct prompts of V41_PP4_GEN_GROUPS_LEN (1028) tokens from the book (V41_PP4_GEN_GROUPS_LONG=n: the first
+# one n tokens) in one prefill call, each decoded teacher-forced; the last four finish after V41_PP4_GEN_GROUPS_EARLY
+# (6) tokens and are released (in reverse, so the serial path's last-freed slots are the groups' own), four new prompts
+# arrive at that round's boundary in one prefill call, and everyone decodes to V41_PP4_GEN_GROUPS_STEPS (12) rounds.
+# A SHA-1 of every request's fp32 logits at every decode step, and its argmax, go to V41_PP4_OUT; compare two runs
+# with compare_groups.py. The groups arm's assignment is the plugin's: the least loaded at
+# admission (ties to the lowest), given to the prefill call as ``decode_groups``.
+GROUPS_RUN = os.environ.get("V41_PP4_GEN_GROUPS", "0") == "1"
+GROUPS_N = int(os.environ.get("V41_PP4_GEN_GROUPS_N", 16))
+GROUPS_LEN = int(os.environ.get("V41_PP4_GEN_GROUPS_LEN", 1028))
+GROUPS_LONG = int(os.environ.get("V41_PP4_GEN_GROUPS_LONG", 0))
+GROUPS_EARLY = int(os.environ.get("V41_PP4_GEN_GROUPS_EARLY", 6))
+GROUPS_STEPS = int(os.environ.get("V41_PP4_GEN_GROUPS_STEPS", 12))
+GROUPS_DEPTH = 4
 
 
 def _install_const_diag() -> None:
@@ -200,6 +220,10 @@ def test_v41_pp4_generator(mesh_device, device_params):
         "slots": SLOTS,
         "max_seq": MAX_SEQ,
     }
+    if GROUPS_RUN:
+        need = (GROUPS_N + 4) * (GROUPS_LEN + GROUPS_STEPS + 2) + GROUPS_LONG + 64
+        _groups_contract(gen, orc.text_tokens(need)[0], result, mesh_device)
+        return
     if WAVE:
         _wave(gen, orc.text_tokens(sum(WAVE_LENS) + WAVE_LONE + 64)[0], result, mesh_device)
         return
@@ -654,6 +678,155 @@ def _spec_order(gen, text, result, mesh_device):
         assert a == a2, f"A alone after a multi-live step differs from A alone first at committed token {first_diff}"
     except BaseException:
         logger.exception("test_v41_pp4_generator spec order failed")
+        raise
+    finally:
+        release_stages(mesh_device, gen.meshes)
+
+
+def _sha(t: torch.Tensor) -> str:
+    import hashlib
+
+    return hashlib.sha1(t.detach().to(torch.float32).contiguous().numpy().tobytes()).hexdigest()
+
+
+def _groups_contract(gen, text, result, mesh_device):
+    """V41_PP4_GEN_GROUPS: the served overlap's contract driver (the module's switch)."""
+    on = gen.dg is not None
+    try:
+        n0 = GROUPS_N
+        lens = [GROUPS_LONG if (GROUPS_LONG and i == 0) else GROUPS_LEN for i in range(n0)] + [GROUPS_LEN] * 4
+        starts, a = [], 0
+        for n in lens:
+            starts.append(a)
+            a += n + GROUPS_STEPS + 2
+        prompts = {101 + i: text[st : st + n].clone() for i, (st, n) in enumerate(zip(starts, lens))}
+        cont = {
+            101 + i: text[st + n : st + n + GROUPS_STEPS + 2].clone() for i, (st, n) in enumerate(zip(starts, lens))
+        }
+        first = [101 + i for i in range(n0)]
+        early = first[-4:]
+        late = [101 + n0 + j for j in range(4)]
+        steps_of = {k: GROUPS_STEPS for k in first}
+        steps_of.update({k: GROUPS_EARLY for k in early})
+        steps_of.update({k: GROUPS_STEPS - GROUPS_EARLY for k in late})
+        load = [0] * GROUPS_DEPTH
+        group = {}
+        sha: dict = {k: [] for k in prompts}
+        top: dict = {k: [] for k in prompts}
+        done: dict = {k: 0 for k in prompts}  # decode steps read back
+        sent: dict = {k: 0 for k in prompts}  # decode steps submitted
+        rec = {"arm": "groups" if on else "serial", "lens": lens, "calls": 0, "pops": 0, "flush_note": None}
+
+        def prefill(keys):
+            for k in keys:
+                g = min(range(GROUPS_DEPTH), key=lambda m: (load[m], m))
+                group[k], load[g] = g, load[g] + 1
+            ns = [int(prompts[k].numel()) for k in keys]
+            tk = torch.zeros(len(keys), max(ns), dtype=torch.int64)
+            for b, k in enumerate(keys):
+                tk[b, : ns[b]] = prompts[k]
+            kw = {"decode_groups": [group[k] for k in keys]} if on else {}
+            gen.prefill_forward(
+                tk,
+                torch.tensor([[k, 0] for k in keys], dtype=torch.int32),
+                None,
+                False,
+                torch.tensor(ns),
+                torch.zeros(len(keys), dtype=torch.int64),
+                **kw,
+            )
+
+        def feed(keys):
+            toks = torch.tensor([[int(cont[k][sent[k]])] for k in keys])
+            pos = torch.tensor([int(prompts[k].numel()) + sent[k] for k in keys])
+            return toks, torch.tensor([[k, 0] for k in keys], dtype=torch.int32), pos
+
+        def record(keys, logits):
+            for b, k in enumerate(keys):
+                sha[k].append(_sha(logits[b, 0]))
+                top[k].append(int(logits[b, 0].argmax()))
+                done[k] += 1
+
+        def release_finished(order):
+            for k in order:
+                if k in group and done[k] == steps_of[k]:
+                    gen.release_request(k)
+                    load[group.pop(k)] -= 1
+
+        queue: deque = deque()  # (ticket, keys) oldest first
+
+        def pop():
+            ticket, keys = queue.popleft()
+            record(keys, gen.process_decode_output_host(ticket))
+            rec["pops"] += 1
+
+        def call_group(m):
+            keys = [k for k in group if group[k] == m and sent[k] < steps_of[k]]
+            if not keys:
+                return
+            while any(k in kk for _, kk in queue for k in keys):  # the group's last call not read back: the engine pops
+                pop()
+            toks, pt, pos = feed(keys)
+            ticket = gen.decode_forward(toks, pt, None, pos, read_from_device=False)
+            out, events = gen.read_decode_output(ticket, async_read=True)
+            assert events is None
+            for k in keys:
+                sent[k] += 1
+            queue.append((out, keys))
+            rec["calls"] += 1
+            while len(queue) >= GROUPS_DEPTH:
+                pop()
+
+        def drain():
+            while queue:
+                pop()
+
+        def round_():
+            if on:
+                for m in range(GROUPS_DEPTH):
+                    call_group(m)
+            else:
+                keys = [k for k in group if sent[k] < steps_of[k]]
+                toks, pt, pos = feed(keys)
+                record(keys, gen.decode_forward(toks, pt, None, pos))
+                for k in keys:
+                    sent[k] += 1
+                rec["calls"] += 1
+
+        t0 = time.time()
+        prefill(first)
+        for r in range(GROUPS_STEPS):
+            if r == GROUPS_EARLY:  # the early four finished: released in reverse, then the four arrivals, one call
+                drain()
+                release_finished(list(reversed(early)))
+                prefill(late)
+            round_()
+        drain()
+        release_finished(list(prompts))
+        rec["s"] = round(time.time() - t0, 2)
+        hits = sum(top[k][t] == int(cont[k][t + 1]) for k in prompts for t in range(len(top[k])))
+        total = sum(len(top[k]) for k in prompts)
+        assert all(len(sha[k]) == steps_of[k] for k in prompts), {k: len(v) for k, v in sha.items()}
+        result.update(
+            {
+                "groups": rec,
+                "group_of": None,
+                "sha": {str(k): v for k, v in sha.items()},
+                "argmax": {str(k): v for k, v in top.items()},
+                "book_top1": round(hits / total, 4),
+                "decode_groups_counts": dict(gen.dg.counts) if on else None,
+            }
+        )
+        if on:
+            gen.dg.summary()
+        logger.info(
+            "V41_PP4_GENERATOR_RESULT " + json.dumps({k: v for k, v in result.items() if k not in ("sha", "argmax")})
+        )
+        if OUT:
+            save_json(OUT, result)
+        assert result["book_top1"] >= 0.8, result["book_top1"]
+    except BaseException:
+        logger.exception("test_v41_pp4_generator groups failed")
         raise
     finally:
         release_stages(mesh_device, gen.meshes)

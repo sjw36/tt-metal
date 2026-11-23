@@ -1,0 +1,188 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""The served four-microbatch overlap: decode groups ticked one a call (the PP4 generator's TT_V41_PP4_DECODE_GROUPS).
+
+``groups[m][s]`` is group ``m``'s ``StageDecoder`` on stage ``s`` (an
+8-slot pool each, the stage's decode MoEs shared), as test_v41_pp4_decode.run_microbatches builds them. Where that
+harness runs a whole filled pipeline in one loop, the served engine hands the generator one group's tokens a call,
+known only at the call (vLLM samples the previous step's logits on the host), and collects a call's logits later
+(vLLM's batch queue, four deep). So:
+
+* ``tick(m, tokens)``: one tick of the harness's queued tick with the read at launch (``V41_PP4_TICK=queued``,
+  ``V41_PP4_READ_AT=launch``): stage 0's inputs for group ``m`` staged from ``tokens``, every
+  busy stage launched (stage 0 the call's group, stage ``s`` the group that left stage ``s - 1`` the tick before),
+  stage 3's logits read enqueued behind its replay, the carries 2->3, 1->2, 0->1 enqueued with no host drain and
+  landed in the next stage's decoder of the same group, the next tick's inputs of stages 1 to 3 staged, then every
+  busy stage finished: stages 0 to 2 are host bookkeeping, stage 3 waits for its read's event. The group that left
+  stage 3 has its logits stored under its ticket. ``tick(None)`` is a flush tick: stage 0 idle.
+* ``resolve(ticket)``: the ticket's logits (slot -> fp32 ``[vocab]``), after flush ticks if its group has not left
+  stage 3 yet.
+* ``drain()``: flush ticks until no group is in flight, then every stage synchronized (before a prefill).
+* ``serial_step(m, tokens)``: group ``m``'s step through the four stages serially, each stage synchronized (the
+  warm-up's eager steps and capture, as the generator's ``_step``).
+
+The same ops on the same data as the harness's tick (bit-identical to the serial driver there);
+only when the host issues them changes. ``records`` holds each tick's host times (``log_every`` ticks are
+summarized in one log line).
+"""
+
+import threading
+import time
+from dataclasses import dataclass, field
+
+from loguru import logger
+
+import ttnn
+from models.demos.deepseek_v3_d_p.tests.v41 import pp4_decode
+from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import STAGES
+
+
+@dataclass
+class Ticket:
+    """One decode call of one group: what the generator hands back for vLLM's deferred readback."""
+
+    seq: int
+    group: int
+    tokens: dict  # slot -> token
+    rows: dict = field(default_factory=dict)  # the call's batch row -> slot
+    num_rows: int = 0
+
+
+def _med(v: list) -> float | None:
+    v = sorted(x for x in v if x is not None)
+    return round(v[len(v) // 2], 4) if v else None
+
+
+class DecodeGroups:
+    def __init__(self, pipe, groups: list, log_every: int = 256):
+        assert pp4_decode.READ == "logits", "the served overlap reads the logits (vLLM samples on the host)"
+        self.pipe, self.groups = pipe, groups
+        self.meshes = [st.mesh_device for st in pipe.stages]
+        self.at: list = [None] * STAGES  # at[s] (s >= 1): the ticket whose inputs sit in stage s's in-buffers
+        self.inflight: dict[int, Ticket] = {}  # group -> its ticket in the pipeline
+        self.out: dict[int, dict] = {}  # ticket seq -> slot -> logits, once its group left stage 3
+        self.seq = 0
+        self.lock = threading.RLock()
+        self.records: list = []
+        self.log_every = log_every
+        self.last_end = None
+        self.counts = {"ticks": 0, "flush": 0, "full": 0}
+
+    def busy(self) -> bool:
+        return any(t is not None for t in self.at[1:])
+
+    # --- the tick ---------------------------------------------------------------------------------------------
+    def tick(self, m: int | None, tokens: dict | None = None) -> Ticket | None:
+        with self.lock:
+            return self._tick(m, tokens)
+
+    def _tick(self, m, tokens):
+        t0 = time.perf_counter()
+        gap = None if self.last_end is None else t0 - self.last_end
+        busy: dict[int, Ticket] = {}
+        ticket = None
+        if m is not None:
+            assert m not in self.inflight, f"group {m} is already in flight"
+            self.seq += 1
+            ticket = Ticket(self.seq, m, dict(tokens))
+            self.groups[m][0].prepare(ticket.tokens)
+            busy[0] = ticket
+            self.inflight[m] = ticket
+        for s in range(1, STAGES):
+            if self.at[s] is not None:
+                busy[s] = self.at[s]
+        t1 = time.perf_counter()
+        for s in sorted(busy):
+            dec = self.groups[busy[s].group][s]
+            if dec.prepared is None:  # every stage past 0 is staged a tick ahead; this is the fallback
+                dec.prepare(busy[s].tokens)
+            dec.launch()
+            if s == STAGES - 1 and pp4_decode.READ_AT != "launch":
+                dec._issue_read(dec.captures["full"].logits)
+        t2 = time.perf_counter()
+        for b in reversed(range(STAGES - 1)):
+            if b in busy:
+                g = busy[b].group
+                recv = self.pipe.carry_decode(b, self.groups[g][b].outb, drain=False)
+                nxt = self.groups[g][b + 1]
+                for name, buf in nxt.inb.items():
+                    ttnn.copy(recv[name], buf)
+                nxt.candidates_in = self.groups[g][b].candidates_out
+        t3 = time.perf_counter()
+        self.at = [None] + [busy.get(s - 1) for s in range(1, STAGES)]
+        for s in range(1, STAGES):
+            if self.at[s] is not None:
+                self.groups[self.at[s].group][s].prepare(self.at[s].tokens)
+        t4 = time.perf_counter()
+        for s in sorted(busy):
+            got = self.groups[busy[s].group][s].finish()
+            if s == STAGES - 1:
+                left = busy[s]
+                self.out[left.seq] = got
+                self.inflight.pop(left.group, None)
+        t5 = time.perf_counter()
+        self.last_end = t5
+        kind = "full" if len(busy) == STAGES else ("flush" if m is None else "part")
+        self.counts["ticks"] += 1
+        if kind in self.counts:
+            self.counts[kind] += 1
+        self.records.append(
+            {
+                "kind": kind,
+                "busy": len(busy),
+                "gap_s": None if gap is None else round(gap, 4),  # the host's time between ticks (vLLM's own work)
+                "prep0_s": round(t1 - t0, 4),
+                "launch_s": round(t2 - t1, 4),
+                "carries_s": round(t3 - t2, 4),
+                "prep_next_s": round(t4 - t3, 4),
+                "read_wait_s": round(t5 - t4, 4),  # stage 3's read awaited (the device), and the copy to the host
+                "tick_s": round(t5 - t0, 4),
+            }
+        )
+        if self.log_every and len(self.records) >= self.log_every:
+            self.summary()
+        return ticket
+
+    def summary(self) -> None:
+        rs, self.records = self.records, []
+        full = [r for r in rs if r["kind"] == "full"]
+        if not rs:
+            return
+        keys = ("gap_s", "prep0_s", "launch_s", "carries_s", "prep_next_s", "read_wait_s", "tick_s")
+        med = {k: _med([r[k] for r in full]) for k in keys}
+        logger.info(
+            f"PP4 decode groups: {len(rs)} ticks ({len(full)} full, {sum(r['kind'] == 'flush' for r in rs)} flush, "
+            f"{sum(r['kind'] == 'part' for r in rs)} part); full ticks' medians {med}; totals {self.counts}"
+        )
+
+    # --- readback, flush, drain -------------------------------------------------------------------------------
+    def resolve(self, ticket: Ticket) -> dict:
+        with self.lock:
+            while ticket.seq not in self.out:
+                assert self.busy() or ticket.group in self.inflight, f"ticket {ticket.seq} is nowhere"
+                self._tick(None, None)
+            return self.out.pop(ticket.seq)
+
+    def drain(self) -> None:
+        with self.lock:
+            while self.busy():
+                self._tick(None, None)
+            for mesh in self.meshes:
+                ttnn.synchronize_device(mesh)
+            self.last_end = None
+
+    # --- a group's serial step (the warm-up) ------------------------------------------------------------------
+    def serial_step(self, m: int, tokens: dict) -> dict:
+        with self.lock:
+            assert not self.busy(), "serial_step: the pipeline is not drained"
+            recv, out = None, None
+            g = self.groups[m]
+            for s, dec in enumerate(g):
+                if s:
+                    for name, buf in dec.inb.items():
+                        ttnn.copy(recv[name], buf)
+                    dec.candidates_in = g[s - 1].candidates_out
+                out = dec.decode(tokens)
+                if s < STAGES - 1:
+                    recv = self.pipe.carry_decode(s, dec.outb)
+            return out

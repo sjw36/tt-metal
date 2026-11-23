@@ -58,6 +58,20 @@ buffers before the decode capture, and captures the geometries after every other
 prompt with a geometry not captured runs the serial eager prefill on set 1 after the call's wave has synchronized,
 and is joined at once. The decode is untouched. Several prompts reach one call only when the plugin's scheduler admits
 them (its ``TT_SCHED_PREFILL_WAVE``); one prompt a call (every c1 point) waves its own chunks.
+
+**The served four-microbatch overlap** (``TT_V41_PP4_DECODE_GROUPS=1``, default 0: the generator exactly as without
+it;
+needs the plugin's ``TT_SCHED_DECODE_GROUPS=4`` and refuses the round
+and device sampling). Four decode groups of ``max_batch_size / 4`` slots, each one ``StageDecoder`` a stage (the
+stage's decode MoEs shared), stepped through tests/v41/pp4_groups.DecodeGroups: a ``decode_forward`` call carries one
+group's rows (the plugin's scheduler never mixes groups and never schedules a group in flight), runs one tick of the
+filled pipeline and, with ``read_from_device=False``, returns a ticket; ``process_decode_output_host`` returns the
+ticket's logits once its group has left stage 3 (flush ticks if it has not). The group of a request is the plugin's
+(``decode_groups``, per row of the prefill call: the least-loaded at admission); its slot in the group the last freed
+(7 down to 0), so a cohort's ranks are the serial path's. A prefill call drains the pipeline first and joins every
+prompt into its group's slot in the call (the wave's stage-by-stage joins included), so a decode call is one tick and
+nothing else; a group empty at a join first takes the largest step count of the groups' pools (the window ring is
+indexed by the pool's step: a user's ring rotation is then the serial path's).
 """
 
 import os
@@ -88,6 +102,16 @@ WAVE = os.environ.get("TT_V41_PP4_PREFILL_WAVE", "0") == "1"
 WAVE_LENGTHS = sorted(
     {int(v) for v in os.environ.get("TT_V41_PP4_PREFILL_LENGTHS", "").replace(" ", "").split(",") if v}
 )
+# the served four-microbatch overlap (the module docstring): on, and the groups (the plugin's TT_SCHED_DECODE_GROUPS)
+GROUPS = os.environ.get("TT_V41_PP4_DECODE_GROUPS", "0") == "1"
+N_GROUPS = 4
+if GROUPS:
+    assert (
+        not SAMPLE_ON_DEVICE
+    ), "TT_V41_PP4_DECODE_GROUPS: the plain decode, host sampling (no round, no device sampling)"
+    assert os.environ.get("TT_SCHED_DECODE_GROUPS") == str(
+        N_GROUPS
+    ), f"TT_V41_PP4_DECODE_GROUPS=1 needs the plugin's TT_SCHED_DECODE_GROUPS={N_GROUPS}"
 
 
 def _call(what: str, **kw) -> None:
@@ -103,7 +127,7 @@ class DeepseekV41PP4ForCausalLM:
     model_capabilities = {
         "supports_prefix_caching": False,
         "supports_sample_on_device": SAMPLE_ON_DEVICE,
-        "supports_async_decode": False,
+        "supports_async_decode": GROUPS,  # the overlap's deferred readback (TT_V41_PP4_DECODE_GROUPS)
     }
 
     def __init__(self, meshes, pipe, decoders, max_batch_size: int, vllm_config=None, drafter=None):
@@ -142,6 +166,10 @@ class DeepseekV41PP4ForCausalLM:
 
             assert len(self.prefill_sets) >= 2, "TT_V41_PP4_PREFILL_WAVE needs TT_V41_PREFILL_SLOTS >= 2"
             self.wave = PrefillWave(pipe, self.prefill_sets[0])
+        # the served overlap (TT_V41_PP4_DECODE_GROUPS): set by initialize_vllm_model
+        self.dg = None
+        self.gk: dict[int, tuple[int, int]] = {}  # request key -> (group, slot in the group)
+        self.gfree: list[list[int]] = []
 
     def embed_input_ids(self, input_ids):
         raise NotImplementedError("the TT plugin runs prefill_forward / decode_forward")
@@ -205,6 +233,28 @@ class DeepseekV41PP4ForCausalLM:
                 for s, st in enumerate(pipe.stages)
             ]
             drafter = cls._build_drafter(meshes[-1], ckpt, top, pipe.stages[-1], decoders, users, trace)
+        elif GROUPS:
+            from models.demos.deepseek_v3_d_p.tests.v41.pp4_groups import DecodeGroups
+
+            assert users % N_GROUPS == 0, (users, N_GROUPS)
+            shared = [{} for _ in range(STAGES)]  # a stage's decode MoEs, shared by its groups' decoders
+            groups = [
+                [
+                    StageDecoder(
+                        st,
+                        root,
+                        users // N_GROUPS,
+                        plan_in=pipe.plan[s - 1] if s else None,
+                        plan_out=pipe.plan[s] if s < STAGES - 1 else None,
+                        trace=trace,
+                        moes=shared[s],
+                    )
+                    for s, st in enumerate(pipe.stages)
+                ]
+                for _ in range(N_GROUPS)
+            ]
+            decoders = groups[0]
+            drafter = None
         else:
             decoders = [
                 StageDecoder(
@@ -220,6 +270,13 @@ class DeepseekV41PP4ForCausalLM:
             ]
             drafter = None
         gen = cls(meshes, pipe, decoders, max_batch_size, drafter=drafter)
+        if GROUPS:
+            gen.dg = DecodeGroups(pipe, groups)
+            gen.gfree = [list(range(groups[m][0].num_slots)) for m in range(N_GROUPS)]
+            logger.info(
+                f"DeepSeek-V4.1-Flash PP4: decode groups on: {N_GROUPS} groups of {groups[0][0].num_slots} slots a "
+                f"stage, decode MoEs shared ({[len(d) for d in shared]} a stage)"
+            )
         logger.info(
             f"DeepSeek-V4.1-Flash PP4: four (2,4) stages built in {time.time() - t0:.0f} s; max_seq_len {max_seq}, "
             f"chunk {chunk}, {decoders[0].num_slots} decode slots a stage"
@@ -320,6 +377,23 @@ class DeepseekV41PP4ForCausalLM:
         if self.drafter is not None:
             self._warmup_spec(prompt, states)
             logger.info(f"DeepSeek-V4.1-Flash PP4: speculative warm-up (K {SPEC_K}) in {time.time() - t0:.0f} s")
+        elif self.dg is not None:
+            # every group's decoders joined on slot 0 from the warm-up prompt and stepped serially: two eager steps
+            # and the capture, one group after another (test_v41_pp4_decode.run_microbatches' warm-up)
+            for g in self.dg.groups:
+                for dec, state in zip(g, states, strict=True):
+                    dec.join(0, prompt, state)
+            for m in range(N_GROUPS):
+                token = int(prompt[-1])
+                for _ in range(steps):
+                    token = int(self.dg.serial_step(m, {0: token})[0].argmax())
+            for g in self.dg.groups:
+                for dec in g:
+                    dec.leave(0)
+            logger.info(
+                f"DeepSeek-V4.1-Flash PP4: decode groups' warm-up in {time.time() - t0:.0f} s; pool steps "
+                f"{[[dec.pool.step for dec in g] for g in self.dg.groups]}"
+            )
         else:
             for dec, state in zip(self.decoders, states, strict=True):
                 dec.join(0, prompt, state)
@@ -423,6 +497,13 @@ class DeepseekV41PP4ForCausalLM:
             slots=dict(self.slots),
             free=len(self.free),
         )
+        if self.dg is not None:
+            # the slot is free in the books at once; a group in flight still steps its row, whose token the plugin
+            # drops, and no join happens before the next drain
+            got = self.gk.pop(key, None)
+            if got is not None:
+                self.gfree[got[0]].append(got[1])
+            return
         slot = self.slots.pop(key, None)
         if slot is not None:
             self.free.append(slot)
@@ -433,6 +514,8 @@ class DeepseekV41PP4ForCausalLM:
     ):
         """Whole prompts only: every row starts at 0 and ends at its prompt length. -> fp32 [B, 1, vocab]."""
         assert kwargs.get("sampling_params") is None, "PP4: host sampling only"
+        if self.dg is not None:
+            return self._prefill_forward_groups(tokens, page_table, prompt_lens, start_pos, kwargs.get("decode_groups"))
         if self.wave is not None and self.wave_on:
             return self._prefill_forward_wave(tokens, page_table, prompt_lens, start_pos)
         rows = tokens.shape[0]
@@ -532,6 +615,124 @@ class DeepseekV41PP4ForCausalLM:
         )
         return out
 
+    # --- the served overlap (TT_V41_PP4_DECODE_GROUPS) ----------------------------------------------------------
+    def _group_of(self, given, b: int) -> int:
+        """Row ``b``'s group: the plugin's (``decode_groups``), else the least-loaded (ties to the lowest index)."""
+        if given is not None:
+            m = int(given[b])
+            assert 0 <= m < N_GROUPS, m
+            return m
+        load = [sum(1 for g, _ in self.gk.values() if g == m) for m in range(N_GROUPS)]
+        return min(range(N_GROUPS), key=lambda m: (load[m], m))
+
+    def _take_group_slot(self, key: int, m: int) -> int:
+        """Group ``m``'s slot for ``key``: the last freed (7 down to 0 at first, as the serial path's ``_take_slot``
+        takes 31 down to 0); an empty group first takes the largest step count of the groups' pools, every stage."""
+        assert self.gfree[m], f"group {m} has no free slot"
+        if not any(g == m for g, _ in self.gk.values()):
+            for s in range(STAGES):
+                step = max(self.dg.groups[g][s].pool.step for g in range(N_GROUPS))
+                self.dg.groups[m][s].pool.step = step
+        slot = self.gfree[m].pop()
+        self.gk[key] = (m, slot)
+        return slot
+
+    def _prefill_forward_groups(self, tokens, page_table, prompt_lens, start_pos, given):
+        """``prefill_forward`` under TT_V41_PP4_DECODE_GROUPS: the pipeline drained, then the call's prompts as a wave
+        (TT_V41_PP4_PREFILL_WAVE; any prompt it does not cover serially on set 1) or one after another serially, each
+        joined into its group's slot in this call. -> fp32 [B, 1, vocab]."""
+        t0 = time.time()
+        self.dg.drain()
+        drained = time.time() - t0
+        rows = tokens.shape[0]
+        out = torch.zeros(rows, 1, C.VOCAB_SIZE, dtype=torch.float32)
+        reqs = []
+        for b in range(rows):
+            key = self._key(page_table, b)
+            if key == 0:
+                continue
+            n = int(prompt_lens[b]) if prompt_lens is not None else int(tokens.shape[1])
+            s = int(start_pos[b]) if start_pos is not None else 0
+            assert s == 0, f"PP4 prefills a whole prompt in one call (start_pos {s}): raise max_num_batched_tokens"
+            assert n >= C.SLIDING_WINDOW, f"a prompt of {n}: decode needs a full window"
+            assert key not in self.gk, f"request {key} prefilled twice"
+            m = self._group_of(given, b)
+            reqs.append((b, key, n, tokens[b, :n].to(torch.int64), m, self._take_group_slot(key, m)))
+        waved = [q for q in reqs if self.wave is not None and self.wave_on and self.wave.covers(q[2])]
+        rest = [q for q in reqs if q not in waved]
+        wave_rec = None
+        if waved:
+            states = self.prefill_sets[0]
+
+            def joined(r: int, s: int) -> None:  # prompt r's last chunk has left stage s: its join there
+                _, _, _, prompt, m, slot = waved[r]
+                self.dg.groups[m][s].join(slot, prompt, states[s])
+
+            logits = self.wave.run([q[3] for q in waved], joined)
+            for r, q in enumerate(waved):
+                out[q[0], 0] = logits[r][-1]
+            wave_rec = dict(self.wave.last)
+        for b, key, n, prompt, m, slot in rest:  # the serial eager prefill, joined at once
+            states = self.prefill_sets[1 if self.wave is not None else 0]
+            self._padding_configs(self._chunk_lengths(n))
+            try:
+                logits, _ = self.pipe.prefill(prompt, 1, states=states)
+            finally:  # the prefill synchronized its last stage: every MoE of the request has read its config
+                self._free_padding_configs()
+            for s, state in enumerate(states):
+                self.dg.groups[m][s].join(slot, prompt, state)
+            out[b, 0] = logits[-1]
+        dt = time.time() - t0
+        self.last = {"prefill_tokens": sum(q[2] for q in reqs), "prefill_s": round(dt, 3), "wave": wave_rec}
+        logger.info(
+            f"PP4 prefill call: {len(reqs)} prompts {[q[2] for q in reqs]}, {len(waved)} waved, {len(rest)} serial "
+            f"(lengths {sorted({q[2] for q in rest})}); groups {[q[4] for q in reqs]} slots {[q[5] for q in reqs]}; "
+            f"drain {drained:.3f} s; {dt:.3f} s; resident {len(self.gk)}; wave {wave_rec}"
+        )
+        return out
+
+    def _decode_forward_groups(self, tokens, page_table, start_pos, read_from_device: bool):
+        """``decode_forward`` under TT_V41_PP4_DECODE_GROUPS: one group's rows, one tick -> a ticket
+        (``read_from_device=False``) or, read now, fp32 [B, 1, vocab]."""
+        rows = tokens.shape[0]
+        step, where, m = {}, {}, None
+        for b in range(rows):
+            key = self._key(page_table, b)
+            if key == 0:
+                continue
+            g, slot = self.gk[key]
+            assert m is None or g == m, f"a decode call of two groups ({m}, {g})"
+            m = g
+            step[slot] = int(tokens[b, 0])
+            where[b] = slot
+        if m is None:
+            ticket = None
+        else:
+            if m in self.dg.inflight:  # the plugin never does this; resolved here (the output is kept) to stay exact
+                logger.warning(f"PP4 decode groups: group {m} called while in flight; flushing it first")
+                self.dg.resolve(self.dg.inflight[m])
+            for b, slot in where.items():
+                user = self.dg.groups[m][0].slots[slot]
+                assert start_pos is None or int(start_pos[b]) == user.position, (int(start_pos[b]), user.position)
+            ticket = self.dg.tick(m, step)
+            ticket.rows, ticket.num_rows = where, rows
+        if read_from_device:
+            return self.process_decode_output_host(ticket if ticket is not None else rows)
+        return ticket if ticket is not None else rows
+
+    def process_decode_output_host(self, tt_out, is_tokens=False):
+        """The deferred readback of a ``decode_forward(read_from_device=False)`` under TT_V41_PP4_DECODE_GROUPS: the
+        ticket's logits once its group has left stage 3 -> fp32 [B, 1, vocab] in the call's row order (idle rows
+        zero); an int (a call with no live row) -> that many zero rows."""
+        assert not is_tokens, "PP4 decode groups: host sampling"
+        if isinstance(tt_out, int):
+            return torch.zeros(tt_out, 1, C.VOCAB_SIZE, dtype=torch.float32)
+        got = self.dg.resolve(tt_out)
+        out = torch.zeros(tt_out.num_rows, 1, C.VOCAB_SIZE, dtype=torch.float32)
+        for b, slot in tt_out.rows.items():
+            out[b, 0] = got[slot]
+        return out
+
     def _join_stage(self, s: int, slot: int, prompt: torch.Tensor, state) -> None:
         """Stage ``s``'s part of a join (``_join``): the state into the slot's pool, and on the last stage under the
         round the drafter's rings."""
@@ -593,6 +794,8 @@ class DeepseekV41PP4ForCausalLM:
         )
         if self.drafter is not None:
             return self._decode_forward_spec(tokens, page_table, start_pos, params)
+        if self.dg is not None:
+            return self._decode_forward_groups(tokens, page_table, start_pos, read_from_device)
         rows = tokens.shape[0]
         keys = [self._key(page_table, b) for b in range(rows)]
         _call(
@@ -719,4 +922,6 @@ class DeepseekV41PP4ForCausalLM:
         return drafts
 
     def read_decode_output(self, tt_out, async_read=False):
+        if self.dg is not None:  # a ticket: its readback is process_decode_output_host's, no events to wait on
+            return tt_out, None
         return tt_out, []
