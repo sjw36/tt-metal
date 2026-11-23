@@ -406,11 +406,18 @@ class DeepseekV41PP4ForCausalLM:
                 token = int(prompt[-1])
                 if SAMPLE_ON_DEVICE:
                     # stage 3's two variants: both variants' eager steps before either capture (the logits variant's
-                    # capture then the sampled one's; stages 0 to 2 capture with the first and replay after)
+                    # capture then the sampled one's; stages 0 to 2 capture with the first and replay after). Six
+                    # steps, where the plain warm-up takes ``steps``: the pools' step count is then set back to what
+                    # the plain warm-up leaves, because the window ring is indexed by it (a user's ring rotation is the
+                    # pool's step at its join, and the attention sums in that order), so the served
+                    # history is the host path's
+                    base = [dec.pool.step for dec in self.dg.groups[m]]
                     greedy = {0: (1, 0.0, 0.0)}
                     for sampled in (False, False, True, True, False, True):
                         out = self.dg.serial_step(m, {0: token}, greedy if sampled else None)[0]
                         token = int(out) if sampled else int(out.argmax())
+                    for dec, b in zip(self.dg.groups[m], base, strict=True):
+                        dec.pool.step = b + steps
                     continue
                 for _ in range(steps):
                     token = int(self.dg.serial_step(m, {0: token})[0].argmax())
