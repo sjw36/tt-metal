@@ -15,6 +15,12 @@ of ``V41_EP_TEST_ARMS`` (``any``, ``partner12``) runs the same tiles. Recorded p
   slot, value for value;
 * the DRAM in use a chip before and after the install (``dram_bytes``).
 
+With ``V41_EP_TEST_PIPE=1`` the routed expert FFN is
+the pipelined reader (``moe_c1.install_pipe_ffn`` under the job's ``V41_EP_FFN_*`` switches) on a copy of the plain
+MoE and on every arm's replicated MoE, installed after the replication as ``tt/v41/decode.py`` does and before any
+call (the pipe's programs are built on an empty L1): each arm's output is then compared with the plain MoE's on the
+pipe, bit for bit, and the plain pipe's with the plain grouped op's (equal or not, and the PCC).
+
 One ``V41_EP_REPLICAS {json}`` line an arm; ``V41_EP_TEST_OUT`` the JSON. The test fails on a choice mismatch or a
 replica weight mismatch; output differences are recorded, not failed (the ``any`` arm regroups sums by design).
 """
@@ -42,6 +48,7 @@ from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import (
 )
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
 from models.demos.deepseek_v3_d_p.tt.v41 import expert_replica as R
+from models.demos.deepseek_v3_d_p.tt.v41 import moe_c1
 from models.demos.deepseek_v3_d_p.tt.v41.moe import TtV41Moe
 
 LAYER = int(os.environ.get("V41_EP_TEST_LAYER", "1"))
@@ -50,7 +57,14 @@ TRIALS = int(os.environ.get("V41_EP_TEST_TRIALS", "16"))
 USERS = int(os.environ.get("V41_EP_TEST_USERS", "4"))
 ARMS = [a for a in os.environ.get("V41_EP_TEST_ARMS", "partner12,any").split(",") if a]
 OUT = os.environ.get("V41_EP_TEST_OUT", "")
+PIPE = os.environ.get("V41_EP_TEST_PIPE", "0") == "1"
 ROWS, MOE_ROWS = 32, 64
+
+
+def pcc(a: torch.Tensor, b: torch.Tensor) -> float:
+    a, b = a.flatten().double(), b.flatten().double()
+    a, b = a - a.mean(), b - b.mean()
+    return float((a @ b) / (a.norm() * b.norm()))
 
 
 def build(stage: Any) -> TtV41Moe:
@@ -113,6 +127,7 @@ def test_v41_ep_replicas(mesh_device: Any, device_params: Any) -> None:
         "trials": TRIALS,
         "users_per_rank": USERS,
         "cache": str(CACHE),
+        "pipe": PIPE,
         "arms": {},
     }
     failures: list[str] = []
@@ -126,15 +141,41 @@ def test_v41_ep_replicas(mesh_device: Any, device_params: Any) -> None:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=ttnn.ShardTensor2dMesh(stage, dims=(0, None), mesh_shape=stage.shape),
         )
-        plain = [run(moe, stage, pc, s) for s in range(TRIALS)]
-        repeat = run(moe, stage, pc, 0)
-        result["plain_repeat_bit_identical"] = all(torch.equal(a, b) for a, b in zip(plain[0], repeat))
-        for arm in ARMS:
+
+        def install(arm: str):
             rep = copy.copy(moe)
             before = dram_bytes(stage)
             plan = R.install_replication(rep, LAYER, CACHE, arm)
+            if PIPE:
+                moe_c1.install_pipe_ffn(rep)
             ttnn.synchronize_device(stage)
-            after = dram_bytes(stage)
+            return rep, plan, before, dram_bytes(stage)
+
+        if PIPE:
+            piped = copy.copy(moe)
+            piped.moe = copy.copy(moe.moe)
+            moe_c1.install_pipe_ffn(piped)
+            installed = {arm: install(arm) for arm in ARMS}
+        plain = [run(moe, stage, pc, s) for s in range(TRIALS)]
+        repeat = run(moe, stage, pc, 0)
+        result["plain_repeat_bit_identical"] = all(torch.equal(a, b) for a, b in zip(plain[0], repeat))
+        ref = plain
+        if PIPE:
+            ref = [run(piped, stage, pc, s) for s in range(TRIALS)]
+            again = run(piped, stage, pc, 0)
+            result["pipe_repeat_bit_identical"] = all(torch.equal(a, b) for a, b in zip(ref[0], again))
+            result["pipe_vs_grouped_bit_identical"] = sum(
+                all(torch.equal(a, b) for a, b in zip(p, q)) for p, q in zip(plain, ref)
+            )
+            result["pipe_vs_grouped_pcc_min"] = round(
+                min(pcc(a, b) for p, q in zip(plain, ref) for a, b in zip(p, q)), 6
+            )
+            logger.info(
+                "V41_EP_REPLICAS pipe: "
+                + json.dumps({k: v for k, v in result.items() if k.startswith("pipe") or k.startswith("plain")})
+            )
+        for arm in ARMS:
+            rep, plan, before, after = installed[arm] if PIPE else install(arm)
             gate = rep.moe.gate
             gate.keep = True
             rec: dict[str, Any] = {
@@ -163,7 +204,7 @@ def test_v41_ep_replicas(mesh_device: Any, device_params: Any) -> None:
             same_out, choice_bad = 0, 0
             for s in range(TRIALS):
                 out = run(rep, stage, pc, s)
-                ident = all(torch.equal(a, b) for a, b in zip(plain[s], out))
+                ident = all(torch.equal(a, b) for a, b in zip(ref[s], out))
                 same_out += int(ident)
                 gi, vi = gate.last
                 g_chips, v_chips = chips_of(gi), chips_of(vi)
@@ -184,7 +225,7 @@ def test_v41_ep_replicas(mesh_device: Any, device_params: Any) -> None:
                 after_n = [0] * plan.chips
                 for e in selected:
                     after_n[choice[e] // plan.epcv] += 1
-                diff = max(float((a.float() - b.float()).abs().max()) for a, b in zip(plain[s], out))
+                diff = max(float((a.float() - b.float()).abs().max()) for a, b in zip(ref[s], out))
                 rec["calls"].append(
                     {
                         "seed": s,
