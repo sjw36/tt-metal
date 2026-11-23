@@ -21,6 +21,13 @@ known only at the call (vLLM samples the previous step's logits on the host), an
 * ``serial_step(m, tokens)``: group ``m``'s step through the four stages serially, each stage synchronized (the
   warm-up's eager steps and capture, as the generator's ``_step``).
 
+**Sampled tickets**:
+``tick(m, tokens, sampling)`` with ``sampling`` (slot -> (k, p,
+temperature[, generator]), the plugin's device sampling of the call) carries it on the ticket to stage 3's
+``prepare``, a tick ahead as every input past stage 0; stage 3's decoder (built with ``sample_on_device``) then
+replays its sampled variant and ``resolve`` returns slot -> token id. A ticket without ``sampling`` replays the
+logits variant and returns slot -> logits, so host-sampled and device-sampled calls can be in flight together.
+
 The same ops on the same data as the harness's tick (bit-identical to the serial driver there);
 only when the host issues them changes. ``records`` holds each tick's host times (``log_every`` ticks are
 summarized in one log line).
@@ -44,6 +51,7 @@ class Ticket:
     seq: int
     group: int
     tokens: dict  # slot -> token
+    sampling: dict | None = None  # slot -> (k, p, temperature[, generator]): stage 3 samples; None: its logits
     rows: dict = field(default_factory=dict)  # the call's batch row -> slot
     num_rows: int = 0
 
@@ -72,11 +80,15 @@ class DecodeGroups:
         return any(t is not None for t in self.at[1:])
 
     # --- the tick ---------------------------------------------------------------------------------------------
-    def tick(self, m: int | None, tokens: dict | None = None) -> Ticket | None:
+    def tick(self, m: int | None, tokens: dict | None = None, sampling: dict | None = None) -> Ticket | None:
         with self.lock:
-            return self._tick(m, tokens)
+            return self._tick(m, tokens, sampling)
 
-    def _tick(self, m, tokens):
+    @staticmethod
+    def _sampling(s: int, ticket: Ticket):
+        return ticket.sampling if s == STAGES - 1 else None
+
+    def _tick(self, m, tokens, sampling=None):
         t0 = time.perf_counter()
         gap = None if self.last_end is None else t0 - self.last_end
         busy: dict[int, Ticket] = {}
@@ -84,8 +96,8 @@ class DecodeGroups:
         if m is not None:
             assert m not in self.inflight, f"group {m} is already in flight"
             self.seq += 1
-            ticket = Ticket(self.seq, m, dict(tokens))
-            self.groups[m][0].prepare(ticket.tokens)
+            ticket = Ticket(self.seq, m, dict(tokens), None if sampling is None else dict(sampling))
+            self.groups[m][0].prepare(ticket.tokens, self._sampling(0, ticket))
             busy[0] = ticket
             self.inflight[m] = ticket
         for s in range(1, STAGES):
@@ -95,7 +107,7 @@ class DecodeGroups:
         for s in sorted(busy):
             dec = self.groups[busy[s].group][s]
             if dec.prepared is None:  # every stage past 0 is staged a tick ahead; this is the fallback
-                dec.prepare(busy[s].tokens)
+                dec.prepare(busy[s].tokens, self._sampling(s, busy[s]))
             dec.launch()
             if s == STAGES - 1 and pp4_decode.READ_AT != "launch":
                 dec._issue_read(dec.captures["full"].logits)
@@ -112,11 +124,13 @@ class DecodeGroups:
         self.at = [None] + [busy.get(s - 1) for s in range(1, STAGES)]
         for s in range(1, STAGES):
             if self.at[s] is not None:
-                self.groups[self.at[s].group][s].prepare(self.at[s].tokens)
+                self.groups[self.at[s].group][s].prepare(self.at[s].tokens, self._sampling(s, self.at[s]))
         t4 = time.perf_counter()
+        draw = None
         for s in sorted(busy):
             got = self.groups[busy[s].group][s].finish()
             if s == STAGES - 1:
+                draw = self.groups[busy[s].group][s].last.get("draw_s")
                 left = busy[s]
                 self.out[left.seq] = got
                 self.inflight.pop(left.group, None)
@@ -136,6 +150,7 @@ class DecodeGroups:
                 "carries_s": round(t3 - t2, 4),
                 "prep_next_s": round(t4 - t3, 4),
                 "read_wait_s": round(t5 - t4, 4),  # stage 3's read awaited (the device), and the copy to the host
+                "draw_s": draw,  # a sampled ticket's host draw, inside read_wait_s
                 "tick_s": round(t5 - t0, 4),
             }
         )
@@ -148,7 +163,7 @@ class DecodeGroups:
         full = [r for r in rs if r["kind"] == "full"]
         if not rs:
             return
-        keys = ("gap_s", "prep0_s", "launch_s", "carries_s", "prep_next_s", "read_wait_s", "tick_s")
+        keys = ("gap_s", "prep0_s", "launch_s", "carries_s", "prep_next_s", "read_wait_s", "draw_s", "tick_s")
         med = {k: _med([r[k] for r in full]) for k in keys}
         logger.info(
             f"PP4 decode groups: {len(rs)} ticks ({len(full)} full, {sum(r['kind'] == 'flush' for r in rs)} flush, "
@@ -172,7 +187,8 @@ class DecodeGroups:
             self.last_end = None
 
     # --- a group's serial step (the warm-up) ------------------------------------------------------------------
-    def serial_step(self, m: int, tokens: dict) -> dict:
+    def serial_step(self, m: int, tokens: dict, sampling: dict | None = None) -> dict:
+        """``sampling``: stage 3's (the sampled variant's eager steps and capture)."""
         with self.lock:
             assert not self.busy(), "serial_step: the pipeline is not drained"
             recv, out = None, None
@@ -182,7 +198,7 @@ class DecodeGroups:
                     for name, buf in dec.inb.items():
                         ttnn.copy(recv[name], buf)
                     dec.candidates_in = g[s - 1].candidates_out
-                out = dec.decode(tokens)
+                out = dec.decode(tokens, sampling if s == STAGES - 1 else None)
                 if s < STAGES - 1:
                     recv = self.pipe.carry_decode(s, dec.outb)
             return out

@@ -113,7 +113,15 @@ class StageDecoder(TtV41BatchDecoder):
     """The batch decoder of one pipeline stage. ``plan_in`` / ``plan_out``: the boundary plans (stage_plan entries)
     of the boundary into and out of this stage, or None at the ends. ``sample_on_device`` (keyword, default False):
     the last stage's step ends in the device sampler (``DeviceSampler``: every slot's argmax with no sampling
-    parameters) and ``decode`` returns token ids, as the verify decoder's rows do."""
+    parameters) and ``decode`` returns token ids, as the verify decoder's rows do.
+
+    The device sampler:
+    a last stage with ``sample_on_device`` holds two variants of its step, chosen by the step's mode: ``sampled``
+    (a step given ``sampling``: it ends in the sampler, ``decode`` / ``finish`` return ids) and ``full`` (a step
+    without: it ends in the logits gather, as a stage without the sampler, for the plugin's host fallback). Each is
+    captured after its own eager steps; ``prepare`` / ``launch`` / ``finish`` replay the prepared step's variant,
+    and with ``V41_PP4_READ_AT=launch`` the sampler's gathered tile is read with the launch exactly as the logits
+    are, the host draw (``DeviceSampler.read_host``) made in ``finish``."""
 
     def __init__(
         self,
@@ -130,6 +138,8 @@ class StageDecoder(TtV41BatchDecoder):
         self._shared_moes = moes
         self.prepared = None  # the tokens of a step ``prepare`` staged and ``finish`` has not yet closed
         self._pending = None  # V41_PP4_READ_AT=launch: (device ids or None, the read's host tensor, its event)
+        self.step_sampled = False  # sample_on_device: the step's mode (given sampling: the sampler's variant)
+        self.prepared_variant = None
         kw.setdefault("sample_on_device", False)
         super().__init__(model, root, users_per_rank=users_per_rank, **kw)
         mesh, tp = self.mesh_device, tuple(self.mesh_device.shape)[1]
@@ -202,33 +212,38 @@ class StageDecoder(TtV41BatchDecoder):
         return shared[key]
 
     # --- a replayed step, split (the microbatch schedule) ----------------------------------------------------------
-    def prepare(self, tokens: dict) -> None:
+    def prepare(self, tokens: dict, sampling: dict | None = None) -> None:
         """``decode()``'s host half for a replayed step: the step's host inputs, staged into the fixed buffers (copies
-        enqueued on this stage's command queue, behind what it runs). No synchronization."""
+        enqueued on this stage's command queue, behind what it runs). No synchronization. ``sampling`` (a last stage
+        with ``sample_on_device``): slot -> (k, p, temperature[, generator]); given, the step is the sampled
+        variant's."""
         assert self.prepared is None, "prepare: the last prepared step has not been finished"
-        assert self.trace and self.captures.get("full") is not None, "prepare: only a captured step is split"
-        assert self.variant(tokens) == "full"
+        self.step_sampled = bool(self.sample_on_device and sampling is not None)
+        variant = self.variant(tokens)
+        assert (
+            self.trace and self.captures.get(variant) is not None
+        ), f"prepare: only a captured step is split ({variant})"
+        self.prepared_variant = variant
         for slot in tokens:
             assert self.slots[slot].position < self.pool.max_seq_len, f"slot {slot}: the pool is full"
         self.items = {}
         t0 = time.perf_counter()
-        inputs = self._host_inputs(tokens, None)
+        inputs = self._host_inputs(tokens, sampling if self.step_sampled else None)
         t1 = time.perf_counter()
         self._stage(inputs)
         t2 = time.perf_counter()
         self.prepared = dict(tokens)
-        self.last = {"mode": "replay", "variant": "full", "inputs_s": round(t1 - t0, 4), "stage_s": round(t2 - t1, 4)}
+        self.last = {"mode": "replay", "variant": variant, "inputs_s": round(t1 - t0, 4), "stage_s": round(t2 - t1, 4)}
 
     def launch(self) -> None:
         """The captured step on the staged buffers, not awaited."""
         assert self.prepared is not None, "launch: nothing prepared"
         t0 = time.perf_counter()
-        self.captures["full"].controller.replay(blocking=False)
+        self.captures[self.prepared_variant].controller.replay(blocking=False)
         self.last["issue_s"] = round(time.perf_counter() - t0, 4)
         if READ_AT == "launch" and self.is_last:
-            assert not self.sample_on_device, "V41_PP4_READ_AT=launch reads logits or their argmax, not sampler ids"
             t0 = time.perf_counter()
-            self._issue_read(self.captures["full"].logits)
+            self._issue_read(self.captures[self.prepared_variant].logits)
             self.last["read_issue_s"] = round(time.perf_counter() - t0, 4)
 
     def _issue_read(self, logits) -> None:
@@ -236,7 +251,8 @@ class StageDecoder(TtV41BatchDecoder):
         (V41_PP4_READ=argmax) or the gathered logits (the same on every chip), chip 0's copy read to the host
         non-blocking, and an event recorded after it."""
         assert self._pending is None, "a read is already pending"
-        ids = ttnn.argmax(logits, dim=-1, keepdim=False) if READ == "argmax" else None
+        # the sampled variant's output is the sampler's gathered tile: read as it is
+        ids = ttnn.argmax(logits, dim=-1, keepdim=False) if READ == "argmax" and not self.step_sampled else None
         chip0 = ttnn.get_device_tensors(ids if ids is not None else logits)[0]
         host = ttnn.from_device(chip0, blocking=False)
         self._pending = (ids, chip0, host, ttnn.record_event(self.mesh_device))
@@ -246,6 +262,11 @@ class StageDecoder(TtV41BatchDecoder):
         ids, chip0, host, event = self._pending
         self._pending = None
         ttnn.event_synchronize(event)
+        if self.step_sampled:  # the sampler's tile: the host draw, slot -> id
+            t0 = time.perf_counter()
+            row = self.sampler.read_host(ttnn.to_torch(host))
+            self.last["draw_s"] = round(time.perf_counter() - t0, 5)
+            return {slot: int(row[slot // self.users, slot % self.users]) for slot in tokens}
         if ids is not None:
             row = ttnn.to_torch(host).reshape(-1).to(torch.int64)
             ttnn.deallocate(ids)
@@ -263,10 +284,11 @@ class StageDecoder(TtV41BatchDecoder):
         if self._pending is not None:
             out = self._pending_to_host(tokens)
         elif self.sample_on_device:
-            # the device sampler's ids
-            out = self._tokens_to_host(self.captures["full"].logits, tokens) if self.is_last else {}
+            # the device sampler's ids, or the
+            # logits of a step without sampling
+            out = self._tokens_to_host(self.captures[self.prepared_variant].logits, tokens) if self.is_last else {}
         else:
-            out = self._logits_to_host(self.captures["full"].logits, tokens)
+            out = self._logits_to_host(self.captures[self.prepared_variant].logits, tokens)
         self.last["read_s"] = round(time.perf_counter() - t0, 4)
         if self.model.engram and tokens:
             assert set(self.next_histories) == set(tokens), (set(self.next_histories), set(tokens))
@@ -280,7 +302,19 @@ class StageDecoder(TtV41BatchDecoder):
 
     # --- the two ends of the step ---------------------------------------------------------------------------------
     def variant(self, tokens: dict) -> str:
-        return "full"  # the one-live-row MoE variant is not split per stage
+        # the one-live-row MoE variant is not split per stage; a last stage with the sampler has a sampled variant
+        return "sampled" if self.step_sampled else "full"
+
+    def decode(self, tokens: dict, sampling: dict | None = None) -> dict:
+        """The base class's step with the step's mode set first (``variant``): sampled when ``sampling`` is given to
+        a stage with ``sample_on_device``."""
+        self.step_sampled = bool(self.sample_on_device and sampling is not None)
+        return super().decode(tokens, sampling if self.step_sampled else None)
+
+    def _tokens_to_host(self, ids, tokens: dict) -> dict:
+        if not self.step_sampled:  # a sample_on_device stage's step without sampling: its logits (or none)
+            return self._logits_to_host(ids, tokens)
+        return super()._tokens_to_host(ids, tokens)
 
     def _forward(self, on_block, c1: bool = False):
         assert not c1
@@ -363,7 +397,7 @@ class StageDecoder(TtV41BatchDecoder):
             return ttnn.clone(self.dummy)
         final = ttnn.typecast(model.blocks[-1].residual.final_collapse(x, pre), ttnn.bfloat16)
         logits, _ = model.head(final, 0)
-        if self.sample_on_device:
+        if self.sample_on_device and self.step_sampled:
             return self.sampler(logits, self.inputs)  # every slot's sampled id (argmax without sampling parameters)
         ccl = model.blocks[0].attn.ccl
         rows = ttnn.to_layout(logits, ttnn.ROW_MAJOR_LAYOUT)

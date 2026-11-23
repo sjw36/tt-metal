@@ -72,6 +72,17 @@ ticket's logits once its group has left stage 3 (flush ticks if it has not). The
 prompt into its group's slot in the call (the wave's stage-by-stage joins included), so a decode call is one tick and
 nothing else; a group empty at a join first takes the largest step count of the groups' pools (the window ring is
 indexed by the pool's step: a user's ring rotation is then the serial path's).
+
+**The device sampler on the groups** (``TT_V41_PP4_SAMPLE_ON_DEVICE=1`` with ``TT_V41_PP4_DECODE_GROUPS=1``):
+each group's stage-3 decoder ends in ``DeviceSampler`` (``V41_SAMPLER``:
+``exact``, the fp32 candidates read with the step and drawn on the host by ``spec_sample.served_probs``' law, a
+greedy row their fp32 top-1; ``kernel``, ttnn.sampling's ids) and keeps a logits variant beside it. A decode call
+with the plugin's ``sampling_params`` (``sample_on_device_mode``) is a sampled ticket and its readback
+(``process_decode_output_host(is_tokens=True)``) is ``[B]`` ids; a call without (the plugin's host fallback: logprobs,
+structured outputs, penalties) is a logits ticket, as without the sampler. A sampled row draws its uniform from its
+request's generator: the request's vLLM ``seed`` when given, else (``V41_SAMPLE_SEED`` set) a seed hashed from it and
+the SHA-1 of the request's prompt ids, else a random one; made at the request's first sampled step, dropped at its
+release. The serial path (groups off) with ``TT_V41_PP4_SAMPLE_ON_DEVICE=1`` uses the same generators.
 """
 
 import os
@@ -106,9 +117,7 @@ WAVE_LENGTHS = sorted(
 GROUPS = os.environ.get("TT_V41_PP4_DECODE_GROUPS", "0") == "1"
 N_GROUPS = 4
 if GROUPS:
-    assert (
-        not SAMPLE_ON_DEVICE
-    ), "TT_V41_PP4_DECODE_GROUPS: the plain decode, host sampling (no round, no device sampling)"
+    assert SPEC_K == 0, "TT_V41_PP4_DECODE_GROUPS: the plain decode (no round)"
     assert os.environ.get("TT_SCHED_DECODE_GROUPS") == str(
         N_GROUPS
     ), f"TT_V41_PP4_DECODE_GROUPS=1 needs the plugin's TT_SCHED_DECODE_GROUPS={N_GROUPS}"
@@ -117,6 +126,12 @@ if GROUPS:
 def _call(what: str, **kw) -> None:
     if CALL_LOG:
         logger.info(f"PP4 generator call: {what} " + " ".join(f"{k}={v}" for k, v in kw.items()))
+
+
+def _sha1_ids(ids: torch.Tensor) -> str:
+    import hashlib
+
+    return hashlib.sha1(ids.detach().to(torch.int64).contiguous().numpy().tobytes()).hexdigest()
 
 
 def _round_up(x: int, m: int) -> int:
@@ -170,6 +185,9 @@ class DeepseekV41PP4ForCausalLM:
         self.dg = None
         self.gk: dict[int, tuple[int, int]] = {}  # request key -> (group, slot in the group)
         self.gfree: list[list[int]] = []
+        # the device sampler (the module docstring): request key -> its generator; key -> the SHA-1 of its prompt ids
+        self.req_gens: dict[int, torch.Generator] = {}
+        self.prompt_sha: dict[int, str] = {}
 
     def embed_input_ids(self, input_ids):
         raise NotImplementedError("the TT plugin runs prefill_forward / decode_forward")
@@ -248,6 +266,7 @@ class DeepseekV41PP4ForCausalLM:
                         plan_out=pipe.plan[s] if s < STAGES - 1 else None,
                         trace=trace,
                         moes=shared[s],
+                        sample_on_device=SAMPLE_ON_DEVICE and s == STAGES - 1,
                     )
                     for s, st in enumerate(pipe.stages)
                 ]
@@ -385,6 +404,14 @@ class DeepseekV41PP4ForCausalLM:
                     dec.join(0, prompt, state)
             for m in range(N_GROUPS):
                 token = int(prompt[-1])
+                if SAMPLE_ON_DEVICE:
+                    # stage 3's two variants: both variants' eager steps before either capture (the logits variant's
+                    # capture then the sampled one's; stages 0 to 2 capture with the first and replay after)
+                    greedy = {0: (1, 0.0, 0.0)}
+                    for sampled in (False, False, True, True, False, True):
+                        out = self.dg.serial_step(m, {0: token}, greedy if sampled else None)[0]
+                        token = int(out) if sampled else int(out.argmax())
+                    continue
                 for _ in range(steps):
                     token = int(self.dg.serial_step(m, {0: token})[0].argmax())
             for g in self.dg.groups:
@@ -497,6 +524,8 @@ class DeepseekV41PP4ForCausalLM:
             slots=dict(self.slots),
             free=len(self.free),
         )
+        self.req_gens.pop(key, None)
+        self.prompt_sha.pop(key, None)
         if self.dg is not None:
             # the slot is free in the books at once; a group in flight still steps its row, whose token the plugin
             # drops, and no join happens before the next drain
@@ -514,6 +543,13 @@ class DeepseekV41PP4ForCausalLM:
     ):
         """Whole prompts only: every row starts at 0 and ends at its prompt length. -> fp32 [B, 1, vocab]."""
         assert kwargs.get("sampling_params") is None, "PP4: host sampling only"
+        if SAMPLE_ON_DEVICE:  # the seed rule's prompt hash (the module docstring)
+            for b in range(tokens.shape[0]):
+                key = self._key(page_table, b)
+                if key:
+                    n = int(prompt_lens[b]) if prompt_lens is not None else int(tokens.shape[1])
+                    self.prompt_sha[key] = _sha1_ids(tokens[b, :n])
+                    self.req_gens.pop(key, None)
         if self.dg is not None:
             return self._prefill_forward_groups(tokens, page_table, prompt_lens, start_pos, kwargs.get("decode_groups"))
         if self.wave is not None and self.wave_on:
@@ -691,11 +727,13 @@ class DeepseekV41PP4ForCausalLM:
         )
         return out
 
-    def _decode_forward_groups(self, tokens, page_table, start_pos, read_from_device: bool):
+    def _decode_forward_groups(self, tokens, page_table, start_pos, read_from_device: bool, params=None):
         """``decode_forward`` under TT_V41_PP4_DECODE_GROUPS: one group's rows, one tick -> a ticket
-        (``read_from_device=False``) or, read now, fp32 [B, 1, vocab]."""
+        (``read_from_device=False``) or, read now, fp32 [B, 1, vocab] (``params``, the plugin's device sampling
+        parameters: a sampled ticket, ``[B]`` int32 ids)."""
         rows = tokens.shape[0]
         step, where, m = {}, {}, None
+        keys = {}
         for b in range(rows):
             key = self._key(page_table, b)
             if key == 0:
@@ -705,6 +743,12 @@ class DeepseekV41PP4ForCausalLM:
             m = g
             step[slot] = int(tokens[b, 0])
             where[b] = slot
+            keys[b] = key
+        sampling = None
+        if params is not None:
+            sampling = {
+                slot: (*self._sampling(params, b), self._gen_for(keys[b], params, b)) for b, slot in where.items()
+            }
         if m is None:
             ticket = None
         else:
@@ -714,20 +758,31 @@ class DeepseekV41PP4ForCausalLM:
             for b, slot in where.items():
                 user = self.dg.groups[m][0].slots[slot]
                 assert start_pos is None or int(start_pos[b]) == user.position, (int(start_pos[b]), user.position)
-            ticket = self.dg.tick(m, step)
+            ticket = self.dg.tick(m, step, sampling)
             ticket.rows, ticket.num_rows = where, rows
         if read_from_device:
-            return self.process_decode_output_host(ticket if ticket is not None else rows)
+            return self.process_decode_output_host(ticket if ticket is not None else rows, is_tokens=params is not None)
         return ticket if ticket is not None else rows
 
     def process_decode_output_host(self, tt_out, is_tokens=False):
         """The deferred readback of a ``decode_forward(read_from_device=False)`` under TT_V41_PP4_DECODE_GROUPS: the
         ticket's logits once its group has left stage 3 -> fp32 [B, 1, vocab] in the call's row order (idle rows
-        zero); an int (a call with no live row) -> that many zero rows."""
-        assert not is_tokens, "PP4 decode groups: host sampling"
+        zero); a sampled ticket (``is_tokens``, the plugin's ``perform_device_sampling``) -> its ids ``[B]`` int32;
+        an int (a call with no live row) -> that many zero rows."""
         if isinstance(tt_out, int):
+            if is_tokens:
+                return torch.zeros(tt_out, dtype=torch.int32)
             return torch.zeros(tt_out, 1, C.VOCAB_SIZE, dtype=torch.float32)
+        assert is_tokens == (tt_out.sampling is not None), (
+            f"PP4 decode groups: a {'sampled' if tt_out.sampling is not None else 'logits'} ticket read with "
+            f"is_tokens={is_tokens}"
+        )
         got = self.dg.resolve(tt_out)
+        if is_tokens:
+            ids = torch.zeros(tt_out.num_rows, dtype=torch.int32)
+            for b, slot in tt_out.rows.items():
+                ids[b] = int(got[slot])
+            return ids
         out = torch.zeros(tt_out.num_rows, 1, C.VOCAB_SIZE, dtype=torch.float32)
         for b, slot in tt_out.rows.items():
             out[b, 0] = got[slot]
@@ -788,14 +843,15 @@ class DeepseekV41PP4ForCausalLM:
         given): the sampled ids [B] int32, or under the round ``[B, 1 + K]`` int32, each row's emitted tokens and -1
         past them."""
         params = kwargs.get("sampling_params")
+        if self.dg is not None:  # the groups take either: a sampled call or the plugin's host fallback
+            assert params is None or SAMPLE_ON_DEVICE, "PP4 decode groups: sampling_params without the device sampler"
+            return self._decode_forward_groups(tokens, page_table, start_pos, read_from_device, params)
         assert (params is not None) == SAMPLE_ON_DEVICE, (
             f"PP4: the decode step samples {'on the device' if SAMPLE_ON_DEVICE else 'on the host'}; sampling_params "
             f"{'given' if params is not None else 'missing'}"
         )
         if self.drafter is not None:
             return self._decode_forward_spec(tokens, page_table, start_pos, params)
-        if self.dg is not None:
-            return self._decode_forward_groups(tokens, page_table, start_pos, read_from_device)
         rows = tokens.shape[0]
         keys = [self._key(page_table, b) for b in range(rows)]
         _call(
@@ -822,7 +878,12 @@ class DeepseekV41PP4ForCausalLM:
             assert start_pos is None or int(start_pos[b]) == user.position, (int(start_pos[b]), user.position)
             step[slot] = int(tokens[b, 0])
             where[b] = slot
-        sampling = {slot: self._sampling(params, b) for b, slot in where.items()} if SAMPLE_ON_DEVICE else None
+        sampling = None
+        if SAMPLE_ON_DEVICE:
+            sampling = {
+                slot: (*self._sampling(params, b), self._gen_for(self._key(page_table, b), params, b))
+                for b, slot in where.items()
+            }
         if SAMPLE_ON_DEVICE:
             out = torch.zeros(rows, dtype=torch.int32)
         else:
@@ -850,6 +911,25 @@ class DeepseekV41PP4ForCausalLM:
         penalty = getattr(params, "repetition_penalty", 1.0)
         assert float(at(penalty) if penalty is not None else 1.0) == 1.0, "PP4 device sampling: no repetition penalty"
         return int(at(params.top_k)), float(at(params.top_p)), float(at(params.temperature))
+
+    def _gen_for(self, key: int, params, b: int):
+        """Row ``b``'s request generator (the module docstring's seed rule), made at its first sampled step; None
+        for a greedy row (it draws nothing)."""
+        if float(self._sampling(params, b)[2]) <= 0:
+            return None
+        g = self.req_gens.get(key)
+        if g is None:
+            seeds = getattr(params, "seed", None)
+            seed = seeds[b] if isinstance(seeds, (list, tuple)) else None
+            if seed is None and os.environ.get("V41_SAMPLE_SEED"):
+                import hashlib
+
+                text = f"{os.environ['V41_SAMPLE_SEED']}:{self.prompt_sha.get(key, key)}"
+                seed = int(hashlib.sha1(text.encode()).hexdigest()[:15], 16)
+            g = torch.Generator()
+            g.manual_seed(int(seed) if seed is not None else int(torch.randint(1, 2**62, (1,)).item()))
+            self.req_gens[key] = g
+        return g
 
     def _decode_forward_spec(self, tokens, page_table, start_pos, params) -> torch.Tensor:
         """``decode_forward`` under TT_V41_PP4_SPEC_K (the module docstring): one live request on a slot whose block

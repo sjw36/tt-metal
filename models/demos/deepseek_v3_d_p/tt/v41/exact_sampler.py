@@ -23,7 +23,19 @@ row with sampling parameters (temperature > 0) takes the draw below instead of t
 These are ``served_probs`` and ``draw`` of ``tests/v41/spec_sample.py`` step
 for step, so the round's match rule commits this law. ``V41_SAMPLER=audit`` (tests)
 runs the same graph and read but returns the kernel's ids on every row, and records the exact law beside the kernel's
-draw: the control's law on the model's own logits."""
+draw: the control's law on the model's own logits.
+
+A later design adds two
+rules for the served decode groups, both under ``exact`` only (``audit`` keeps the kernel's ids everywhere):
+
+* a row without sampling parameters (greedy, temperature 0) takes the **fp32 top-1 of its 128 candidates, the lowest
+  id among equal values**: each chip's candidates are its shard's fp32 top-32 with ties lowest index first, so this
+  is ``torch.argmax`` of the row's fp32 logits, the host sampler's greedy token (the kernel's id is its bf16 argmax,
+  which differs where two logits share a bf16 value). ``V41_SAMPLER_GREEDY=kernel`` keeps the kernel's id instead;
+* a sampled row may carry its own ``torch.Generator`` (``set_rows(rows, gens)``: the generator's per-request
+  generator), from which its uniform is drawn, one a step; rows without one draw from the sampler's generator in
+  (rank, row) order as before. A per-request generator makes the draws independent of the slot, the group and the
+  pool layout, so the serial path and the decode groups draw the same stream."""
 
 from __future__ import annotations
 
@@ -38,6 +50,16 @@ CANDIDATES = 32  # the served law's top-32 of the gathered top-128
 TOPK_MAX = 32  # the generator clamps the request's top_k to it; 0 / none -> 32
 GATHERED = 128  # four TP chips' top-32
 PACKED = 2 * GATHERED + 32  # the read's tile row: 128 values, 128 ids, the kernel's 32 ids (fp32, exact under 2^24)
+GREEDY = os.environ.get("V41_SAMPLER_GREEDY", "fp32")  # a greedy row's id under exact: fp32 (the top-1) or kernel
+assert GREEDY in ("fp32", "kernel"), f"V41_SAMPLER_GREEDY={GREEDY}: fp32 or kernel"
+
+
+def fp32_top1(values: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+    """``values`` / ``ids`` ``[..., W]`` (a row's candidates, any order) -> ``[...]`` int64: the id of the largest
+    value, the lowest id among equal values (``torch.argmax`` of the full row when the candidates hold its top-1)."""
+    top = values.max(dim=-1, keepdim=True).values
+    big = torch.full_like(ids, torch.iinfo(torch.int64).max)
+    return torch.where(values == top, ids, big).min(dim=-1).values
 
 
 def exact_probs(values: torch.Tensor, ids: torch.Tensor, k: torch.Tensor, p: torch.Tensor, temperature: torch.Tensor):
@@ -106,6 +128,29 @@ def exact_draw(probs: torch.Tensor, nucleus: torch.Tensor, u: torch.Tensor) -> t
     return torch.where(over.any(dim=-1), first, nucleus - 1)
 
 
+# V41_SAMPLER_TALLY=<path> (the served law audit): every sampled row a process draws (the plain
+# decode commits every one) is tallied against its exact law, over all the process's samplers, and the tally with its
+# chi-square written to <path> every TALLY_EVERY draws and at exit (it implies V41_SAMPLER_RECORD=1)
+TALLY_PATH = os.environ.get("V41_SAMPLER_TALLY")
+TALLY_EVERY = 256
+_TALLY: dict = {"tally": None, "calls": 0}
+
+
+def _tally_dump() -> None:
+    import json
+
+    t = _TALLY["tally"]
+    if TALLY_PATH and t is not None and t["n"]:
+        with open(TALLY_PATH, "w") as f:
+            json.dump({"mode": MODE, **t, **tally_chi2(t)}, f)
+
+
+if TALLY_PATH:
+    import atexit
+
+    atexit.register(_tally_dump)
+
+
 class ExactDraws:
     """The host half of a ``DeviceSampler`` under ``V41_SAMPLER=exact`` (or ``audit``): the step's sampled rows
     (``set_rows`` before the read), one uniform a row from its own generator, the draw on the read candidates."""
@@ -115,14 +160,23 @@ class ExactDraws:
         self.gen.manual_seed(int(seed) if seed else int(torch.randint(1, 2**62, (1,)).item()))
         self.audit = audit
         self.rows: dict[tuple[int, int], tuple[int, float, float]] = {}
-        self.record = os.environ.get("V41_SAMPLER_RECORD", "0") == "1"  # keep every draw's law (tests)
+        self.gens: dict = (
+            {}
+        )  # (rank, tile row) -> a torch.Generator of the row's request (set_rows), else the sampler's
+        self.greedy_rows: set = set()  # (rank, tile row) of the step's greedy rows (set_rows' ``greedy``)
+        self.greedy_stats = {"rows": 0, "kernel_differs": 0}  # greedy rows read, and how often the kernel's id differs
+        self.record = os.environ.get("V41_SAMPLER_RECORD", "0") == "1" or bool(TALLY_PATH)  # keep every draw's law
         self.last: list[dict] = []
         self.last_s = 0.0
 
-    def set_rows(self, rows: dict) -> None:
-        """``rows``: (rank, tile row) -> (k, p, temperature) of the step's sampled rows (temperature > 0); every other
-        row keeps the kernel's id (its argmax)."""
+    def set_rows(self, rows: dict, gens: dict | None = None, greedy=None) -> None:
+        """``rows``: (rank, tile row) -> (k, p, temperature) of the step's sampled rows (temperature > 0); ``gens``:
+        (rank, tile row) -> the torch.Generator a sampled row draws its uniform from (others: the sampler's);
+        ``greedy``: the (rank, tile row) of the step's greedy rows (counted in ``greedy_stats``). Every row not
+        sampled takes the fp32 top-1 of its candidates (``V41_SAMPLER_GREEDY=kernel``: the kernel's id)."""
         self.rows = dict(rows)
+        self.gens = dict(gens or {})
+        self.greedy_rows = set(greedy or ())
 
     def draw(self, values: torch.Tensor, ids: torch.Tensor, kernel: torch.Tensor) -> torch.Tensor:
         """``values`` / ``ids`` ``[sp, ROWS, 128]`` (the read candidates), ``kernel`` ``[sp, ROWS]`` (the kernel's ids)
@@ -130,6 +184,16 @@ class ExactDraws:
         kernel's ids everywhere, the law recorded beside them)."""
         t0 = time.perf_counter()
         out = kernel.clone()
+        if not self.audit and GREEDY == "fp32":
+            top1 = fp32_top1(values, ids)
+            out = torch.where(
+                top1 == torch.iinfo(torch.int64).max, kernel, top1
+            )  # a row with no finite value: the kernel's
+        if self.greedy_rows:
+            r_, u_ = zip(*sorted(self.greedy_rows), strict=True)
+            r_, u_ = torch.tensor(r_), torch.tensor(u_)
+            self.greedy_stats["rows"] += len(r_)
+            self.greedy_stats["kernel_differs"] += int((fp32_top1(values[r_, u_], ids[r_, u_]) != kernel[r_, u_]).sum())
         self.last = []
         if self.rows:
             keys = sorted(self.rows)
@@ -138,7 +202,17 @@ class ExactDraws:
             k = torch.tensor([self.rows[key][0] for key in keys], dtype=torch.int64)
             p = torch.tensor([self.rows[key][1] for key in keys], dtype=torch.float64)
             t = torch.tensor([self.rows[key][2] for key in keys], dtype=torch.float64)
-            u = torch.rand(len(keys), generator=self.gen, dtype=torch.float64)
+            own = [key for key in keys if key in self.gens]
+            shared = iter(torch.rand(len(keys) - len(own), generator=self.gen, dtype=torch.float64).tolist())
+            u = torch.tensor(
+                [
+                    float(torch.rand(1, generator=self.gens[key], dtype=torch.float64))
+                    if key in self.gens
+                    else next(shared)
+                    for key in keys
+                ],
+                dtype=torch.float64,
+            )
             tok, probs, cand, nucleus = exact_draw_np(
                 values[r, u_].numpy(), ids[r, u_].numpy(), k.numpy(), p.numpy(), t.numpy(), u.numpy()
             )
@@ -163,6 +237,13 @@ class ExactDraws:
                             "rank": where[0] if where else -1,
                         }
                     )
+        if TALLY_PATH and self.last:
+            if _TALLY["tally"] is None:
+                _TALLY["tally"] = new_tally()
+            tally_committed(_TALLY["tally"], self.last, [x["row"] for x in self.last])
+            _TALLY["calls"] += 1
+            if _TALLY["calls"] % TALLY_EVERY == 0:
+                _tally_dump()
         self.last_s = time.perf_counter() - t0
         return out
 

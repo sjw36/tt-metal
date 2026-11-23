@@ -106,6 +106,20 @@ GROUPS_LONG = int(os.environ.get("V41_PP4_GEN_GROUPS_LONG", 0))
 GROUPS_EARLY = int(os.environ.get("V41_PP4_GEN_GROUPS_EARLY", 6))
 GROUPS_STEPS = int(os.environ.get("V41_PP4_GEN_GROUPS_STEPS", 12))
 GROUPS_DEPTH = 4
+# With
+# the generator's TT_V41_PP4_SAMPLE_ON_DEVICE=1 the driver's decode calls carry the plugin's device sampling_params
+# (greedy, or V41_PP4_GEN_GROUPS_SAMPLE="k,p,T" for every request), the groups' readback is is_tokens=True, and the
+# record keeps every request's token at every step (no logits SHA). With V41_SAMPLER_RECORD=1 each sampled row's exact
+# law (ids, probabilities, support, uniform, token) is kept a step. On the host-logits arm (the sampler off)
+# V41_PP4_GEN_GROUPS_TOP=n keeps every row's top-n fp32 logits (values, ids) for the deterministic bar, and
+# V41_PP4_GEN_GROUPS_TAIL=1 every row's softmax mass outside its top-32 at temperature 1.
+GROUPS_SAMPLE = (
+    tuple(float(x) for x in os.environ["V41_PP4_GEN_GROUPS_SAMPLE"].split(","))
+    if os.environ.get("V41_PP4_GEN_GROUPS_SAMPLE")
+    else None
+)
+GROUPS_TOP = int(os.environ.get("V41_PP4_GEN_GROUPS_TOP", 0))
+GROUPS_TAIL = os.environ.get("V41_PP4_GEN_GROUPS_TAIL", "0") == "1"
 
 
 def _install_const_diag() -> None:
@@ -734,7 +748,11 @@ def _sha(t: torch.Tensor) -> str:
 
 def _groups_contract(gen, text, result, mesh_device):
     """V41_PP4_GEN_GROUPS: the served overlap's contract driver (the module's switch)."""
+    from models.demos.deepseek_v3_d_p.tt.v41.generator_vllm_pp4 import SAMPLE_ON_DEVICE as SOD
+
     on = gen.dg is not None
+    assert GROUPS_SAMPLE is None or SOD, "V41_PP4_GEN_GROUPS_SAMPLE needs TT_V41_PP4_SAMPLE_ON_DEVICE=1"
+    assert not (SOD and (GROUPS_TOP or GROUPS_TAIL)), "TOP / TAIL read the logits: the host-logits arm only"
     try:
         n0 = GROUPS_N
         lens = [GROUPS_LONG if (GROUPS_LONG and i == 0) else GROUPS_LEN for i in range(n0)] + [GROUPS_LEN] * 4
@@ -759,6 +777,41 @@ def _groups_contract(gen, text, result, mesh_device):
         done: dict = {k: 0 for k in prompts}  # decode steps read back
         sent: dict = {k: 0 for k in prompts}  # decode steps submitted
         rec = {"arm": "groups" if on else "serial", "lens": lens, "calls": 0, "pops": 0, "flush_note": None}
+        rec["sampler"] = {
+            "sample_on_device": SOD,
+            "mode": os.environ.get("V41_SAMPLER", "kernel") if SOD else "host logits",
+            "sample": GROUPS_SAMPLE,
+            "seed": os.environ.get("V41_SAMPLE_SEED"),
+        }
+        draws: dict = {k: [] for k in prompts}  # V41_SAMPLER_RECORD: key -> each step's exact law of its row
+        tops: dict = {k: [] for k in prompts}  # V41_PP4_GEN_GROUPS_TOP: key -> each step's top-n (values, ids)
+        tails: list = []  # V41_PP4_GEN_GROUPS_TAIL: every row's mass outside its top-32 at temperature 1
+
+        def params_for(n):
+            if not SOD:
+                return {}
+            if GROUPS_SAMPLE is None:
+                return {"sampling_params": _Greedy(n)}
+            k_, p_, t_ = GROUPS_SAMPLE
+            return {"sampling_params": _Sampled(n, int(k_), p_, t_)}
+
+        def stage3_of(k):
+            if on:
+                m, slot = gen.gk[k]
+                return gen.dg.groups[m][-1], slot
+            return gen.decoders[-1], gen.slots[k]
+
+        def keep_draws(keys):
+            for k in keys:
+                d3, slot = stage3_of(k)
+                ex = getattr(getattr(d3, "sampler", None), "draws", None)
+                if ex is None or not ex.record:
+                    continue
+                row = tuple(divmod(slot, d3.users))
+                got = [x for x in ex.last if tuple(x["row"]) == row]
+                draws[k].append(
+                    {kk: got[0][kk] for kk in ("ids", "probs", "support", "u", "token", "exact_token")} if got else None
+                )
 
         def prefill(keys):
             for k in keys:
@@ -785,9 +838,24 @@ def _groups_contract(gen, text, result, mesh_device):
             return toks, torch.tensor([[k, 0] for k in keys], dtype=torch.int32), pos
 
         def record(keys, logits):
+            if SOD:  # ids [B]: the device sampler's tokens
+                keep_draws(keys)
+                for b, k in enumerate(keys):
+                    sha[k].append(None)
+                    top[k].append(int(logits[b]))
+                    done[k] += 1
+                return
             for b, k in enumerate(keys):
-                sha[k].append(_sha(logits[b, 0]))
-                top[k].append(int(logits[b, 0].argmax()))
+                row = logits[b, 0]
+                sha[k].append(_sha(row))
+                top[k].append(int(row.argmax()))
+                if GROUPS_TOP:
+                    v64 = row.to(torch.float64)
+                    order = torch.argsort(-v64, stable=True)[:GROUPS_TOP]  # (-value, id): ties to the lowest id
+                    tops[k].append([[float(row[i]) for i in order.tolist()], order.tolist()])
+                if GROUPS_TAIL:
+                    q = torch.softmax(row.to(torch.float64), dim=-1)
+                    tails.append(float(1.0 - torch.topk(q, 32).values.sum()))
                 done[k] += 1
 
         def release_finished(order):
@@ -800,7 +868,7 @@ def _groups_contract(gen, text, result, mesh_device):
 
         def pop():
             ticket, keys = queue.popleft()
-            record(keys, gen.process_decode_output_host(ticket))
+            record(keys, gen.process_decode_output_host(ticket, is_tokens=SOD))
             rec["pops"] += 1
 
         def call_group(m):
@@ -810,7 +878,7 @@ def _groups_contract(gen, text, result, mesh_device):
             while any(k in kk for _, kk in queue for k in keys):  # the group's last call not read back: the engine pops
                 pop()
             toks, pt, pos = feed(keys)
-            ticket = gen.decode_forward(toks, pt, None, pos, read_from_device=False)
+            ticket = gen.decode_forward(toks, pt, None, pos, read_from_device=False, **params_for(len(keys)))
             out, events = gen.read_decode_output(ticket, async_read=True)
             assert events is None
             for k in keys:
@@ -831,7 +899,7 @@ def _groups_contract(gen, text, result, mesh_device):
             else:
                 keys = [k for k in group if sent[k] < steps_of[k]]
                 toks, pt, pos = feed(keys)
-                record(keys, gen.decode_forward(toks, pt, None, pos))
+                record(keys, gen.decode_forward(toks, pt, None, pos, **params_for(len(keys))))
                 for k in keys:
                     sent[k] += 1
                 rec["calls"] += 1
@@ -860,14 +928,44 @@ def _groups_contract(gen, text, result, mesh_device):
                 "decode_groups_counts": dict(gen.dg.counts) if on else None,
             }
         )
+        if any(draws.values()):
+            result["draws"] = {str(k): v for k, v in draws.items()}
+        if GROUPS_TOP:
+            result["top"] = {str(k): v for k, v in tops.items()}
+        if tails:
+            st = sorted(tails)
+            result["tail"] = {
+                "rows": len(st),
+                "median": st[len(st) // 2],
+                "p99": st[min(len(st) - 1, int(0.99 * len(st)))],
+                "max": st[-1],
+                "frac_over_1e-3": sum(t > 1e-3 for t in st) / len(st),
+                "frac_over_1e-2": sum(t > 1e-2 for t in st) / len(st),
+                "all": st,
+            }
+        if SOD:
+            sd = gen.dg.groups[0][-1].sampler if on else gen.decoders[-1].sampler
+            ex = [g[-1].sampler.draws for g in gen.dg.groups] if on else [sd.draws]
+            if all(e is not None for e in ex):
+                result["greedy_stats"] = {
+                    "rows": sum(e.greedy_stats["rows"] for e in ex),
+                    "kernel_differs": sum(e.greedy_stats["kernel_differs"] for e in ex),
+                }
         if on:
             gen.dg.summary()
         logger.info(
-            "V41_PP4_GENERATOR_RESULT " + json.dumps({k: v for k, v in result.items() if k not in ("sha", "argmax")})
+            "V41_PP4_GENERATOR_RESULT "
+            + json.dumps(
+                {
+                    k: ({kk: vv for kk, vv in v.items() if kk != "all"} if k == "tail" else v)
+                    for k, v in result.items()
+                    if k not in ("sha", "argmax", "draws", "top")
+                }
+            )
         )
         if OUT:
             save_json(OUT, result)
-        assert result["book_top1"] >= 0.8, result["book_top1"]
+        assert GROUPS_SAMPLE is not None or result["book_top1"] >= 0.8, result["book_top1"]  # a sampled run: no bar
     except BaseException:
         logger.exception("test_v41_pp4_generator groups failed")
         raise

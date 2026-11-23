@@ -452,16 +452,25 @@ class DeviceSampler:
         ``rows_to_host``."""
         if not self.exact or int(gathered.shape[-1]) != PACKED:
             return DeviceSampler.rows_to_host(gathered)
-        t = ttnn.to_torch(ttnn.get_device_tensors(gathered)[0])[0, 0].to(torch.float64)  # [sp * ROWS, PACKED]
-        t = t.view(-1, ROWS, PACKED)
+        return self.read_host(ttnn.to_torch(ttnn.get_device_tensors(gathered)[0]))
+
+    def read_host(self, host: torch.Tensor) -> torch.Tensor:
+        """``read_rows`` on chip 0's copy already read to the host (``[1, 1, sp * 32, W]``;
+        the decode groups' read issued with the launch) -> ``[sp, 32]`` int64: the kernel's ids, or under exact /
+        audit the packed tile's ids with the host draw."""
+        if not self.exact or int(host.shape[-1]) != PACKED:
+            t = host[0, 0].to(torch.int64)
+            return t.view(-1, ROWS, t.shape[1])[:, 0, :]
+        t = host[0, 0].to(torch.float64).view(-1, ROWS, PACKED)  # [sp, ROWS, PACKED]
         values, ids = t[:, :, :GATHERED], t[:, :, GATHERED : 2 * GATHERED].round().to(torch.int64)
         kernel = t[:, 0, 2 * GATHERED :].round().to(torch.int64)  # [sp, ROWS]
         return self.draws.draw(values, ids, kernel)
 
-    def set_rows(self, rows: dict) -> None:
-        """The step's sampled rows (rank, tile row) -> (k, p, temperature) for ``read_rows`` (exact / audit)."""
+    def set_rows(self, rows: dict, gens: dict | None = None, greedy=None) -> None:
+        """The step's sampled rows (rank, tile row) -> (k, p, temperature) for ``read_rows`` (exact / audit), their
+        generators and the greedy rows (``ExactDraws.set_rows``)."""
         if self.exact:
-            self.draws.set_rows(rows)
+            self.draws.set_rows(rows, gens, greedy)
 
     @staticmethod
     def to_host(gathered) -> torch.Tensor:
@@ -841,14 +850,19 @@ class TtV41BatchDecoder(TtV41Decoder):
             p = torch.zeros(sp * ROWS, dtype=torch.float32)
             temp = torch.ones(sp * ROWS, dtype=torch.float32)
             exact_rows = {}  # V41_SAMPLER=exact: the sampled rows drawn on the host (DeviceSampler.read_rows)
-            for slot, (sk, sp_, st) in (sampling or {}).items():
+            gens, greedy = {}, []  # a sampled row's own generator (a 4th item), the greedy rows
+            for slot, spec in (sampling or {}).items():
+                sk, sp_, st = spec[:3]
                 r, u = divmod(slot, users)
                 i = r * ROWS + u
                 if st <= 0:
+                    greedy.append((r, u))
                     continue  # argmax
                 k[i], p[i], temp[i] = max(1, min(int(sk), 32)) if sk > 0 else 32, float(sp_), 1.0 / float(st)
                 exact_rows[(r, u)] = (int(k[i]), float(sp_), float(st))
-            self.sampler.set_rows(exact_rows)
+                if len(spec) > 3 and spec[3] is not None:
+                    gens[(r, u)] = spec[3]
+            self.sampler.set_rows(exact_rows, gens, greedy)
             if packed:
                 ints["k"], floats["p"], floats["temp"] = k.view(sp, ROWS), p.view(sp, ROWS), temp.view(sp, ROWS)
             else:
