@@ -31,8 +31,19 @@ logits variant and returns slot -> logits, so host-sampled and device-sampled ca
 The same ops on the same data as the harness's tick (bit-identical to the serial driver there);
 only when the host issues them changes. ``records`` holds each tick's host times (``log_every`` ticks are
 summarized in one log line).
+
+**The device profiler in a window of ticks**:
+``V41_PP4_PROFILE_TICKS=<first>:<count>`` (unset by default: nothing here changes) needs
+``TT_METAL_DEVICE_PROFILER=1``. The profiler is on from the device's open, and its per-core DRAM buffers drop markers
+once full, so the warm-up, the wave and the ticks before the window fill them and are dropped unread. Before tick
+``<first>`` every stage's mesh is synchronized and read once (the discard read: it empties the buffers), then after
+each of ticks ``<first>`` to ``<first> + <count> - 1`` again, so each stage's captured step of those ticks is read
+whole; nothing else reads. A read drains the pipeline, so the window's ticks are not the served interval: the kernel
+times are what it is for. The device log's size after each read is logged, so an extraction can take the window's
+bytes alone.
 """
 
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -42,6 +53,8 @@ from loguru import logger
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.v41 import pp4_decode
 from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import STAGES
+
+PROFILE_TICKS = os.environ.get("V41_PP4_PROFILE_TICKS")  # "<first>:<count>": the profiler's window; unset: off
 
 
 @dataclass
@@ -75,6 +88,26 @@ class DecodeGroups:
         self.log_every = log_every
         self.last_end = None
         self.counts = {"ticks": 0, "flush": 0, "full": 0}
+        self.profile_window = None
+        if PROFILE_TICKS:
+            assert os.environ.get("TT_METAL_DEVICE_PROFILER") == "1", "V41_PP4_PROFILE_TICKS needs the device profiler"
+            first, count = (int(x) for x in PROFILE_TICKS.split(":"))
+            assert first >= 1 and count >= 1, PROFILE_TICKS
+            self.profile_window = (first, count)
+            logger.info(
+                f"PP4 profile window: the device profiler is read before tick {first} and after ticks {first} "
+                f"to {first + count - 1}, nothing else"
+            )
+
+    def _profile_read(self, what: str) -> None:
+        t0 = time.perf_counter()
+        for mesh in self.meshes:
+            ttnn.synchronize_device(mesh)
+        for mesh in self.meshes:
+            ttnn.ReadDeviceProfiler(mesh)
+        log = os.path.join(os.environ.get("TT_METAL_PROFILER_DIR", ""), ".logs", "profile_log_device.csv")
+        size = os.path.getsize(log) if os.path.exists(log) else None
+        logger.info(f"PP4 profile window: read {what} in {time.perf_counter() - t0:.2f} s; device log bytes {size}")
 
     def busy(self) -> bool:
         return any(t is not None for t in self.at[1:])
@@ -89,6 +122,8 @@ class DecodeGroups:
         return ticket.sampling if s == STAGES - 1 else None
 
     def _tick(self, m, tokens, sampling=None):
+        if self.profile_window and self.counts["ticks"] + 1 == self.profile_window[0]:
+            self._profile_read(f"before tick {self.counts['ticks'] + 1} (discard)")
         t0 = time.perf_counter()
         gap = None if self.last_end is None else t0 - self.last_end
         busy: dict[int, Ticket] = {}
@@ -154,6 +189,13 @@ class DecodeGroups:
                 "tick_s": round(t5 - t0, 4),
             }
         )
+        if self.profile_window:
+            first, count = self.profile_window
+            if first <= self.counts["ticks"] < first + count:
+                self._profile_read(
+                    f"after tick {self.counts['ticks']} ({kind}, busy {sorted(busy)}, groups "
+                    f"{[busy[s].group for s in sorted(busy)]})"
+                )
         if self.log_every and len(self.records) >= self.log_every:
             self.summary()
         return ticket
