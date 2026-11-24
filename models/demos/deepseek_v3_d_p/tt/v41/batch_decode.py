@@ -95,6 +95,21 @@ class _User:
     engram_history: torch.Tensor | None = None
 
 
+class _LazyMasks:
+    """``V41_DECODE_STAGE_MASKS=read``: a step's per-ratio masks built the first time an index source reads one
+    (``build(ratio)``, ``DecodeStep._mask``), so a ratio no dense source of the stage reads costs nothing; the
+    same tensors as the eager dict, in the order of first use."""
+
+    def __init__(self, build, ratios):
+        self.build, self.ratios, self.made = build, tuple(ratios), {}
+
+    def __getitem__(self, ratio: int):
+        assert ratio in self.ratios, (ratio, self.ratios)
+        if ratio not in self.made:
+            self.made[ratio] = self.build(ratio)
+        return self.made[ratio]
+
+
 class StepPacker:
     """The step's small per-rank inputs packed into few host tensors (``V41_DECODE_HOST_INPUTS=packed``,
     the remedy): every ``from_torch`` with a mesh mapper and every ``copy_host_to_device_tensor`` cost
@@ -560,6 +575,19 @@ class TtV41BatchDecoder(TtV41Decoder):
         # as rows of a split layout) and selects by merging the rows' top-k (select_split); no 32-row dense score,
         # no mask round-trip, no per-step mask build
         self.single_query = os.environ.get("V41_DECODE_SINGLE_QUERY", "0") == "1"
+        # V41_DECODE_INDEX_BOUND:
+        # ``topk`` bounds each densely scored user's top-k to its own
+        # visible prefix, the length read on device from the step's newest page (``valid_length_tensor``, offset 1),
+        # so one capture serves every length; the mask stays, so the scanned prefix and its -inf tail are the full
+        # width's and the unscanned lanes come back as the sentinel the -inf ones already do. ``off`` (the default):
+        # the full width, as before. An idle row's sentinel fails the kernel's bound check and scans the full width.
+        self.index_bound = os.environ.get("V41_DECODE_INDEX_BOUND", "off")
+        assert self.index_bound in ("off", "topk"), self.index_bound
+        # V41_DECODE_STAGE_MASKS (the same plan, C1): ``read`` builds a ratio's mask the first time a dense index
+        # source of the step reads it, not for every ratio of the stage's pool; a stage whose sources of a ratio all
+        # select in published candidate blocks builds none of that ratio. ``all`` (the default): as before.
+        self.stage_masks = os.environ.get("V41_DECODE_STAGE_MASKS", "all")
+        assert self.stage_masks in ("all", "read"), self.stage_masks
         # V41_DECODE_SDPA=local: the SDPA of both captures on the chip's own heads;
         # ``flash``: those heads through the flash-decode program (its constants allocated
         # here, before any capture; one merge slot a core: the c1 capture's live rows are 1 + K <= 8)
@@ -1092,7 +1120,12 @@ class TtV41BatchDecoder(TtV41Decoder):
         else:
             self.inputs = self.buffers
         self._neg_sin = {}  # rope key -> -sin, computed once a step (V41_DECODE_NEG_SIN=once)
-        masks = {ratio: None if self.single_query else self._mask(ratio) for ratio in self.iota}
+        if self.single_query:
+            masks = {ratio: None for ratio in self.iota}
+        elif self.stage_masks == "read":
+            masks = _LazyMasks(self._mask, self.iota)
+        else:
+            masks = {ratio: self._mask(ratio) for ratio in self.iota}
         selection = {}
         h = model.embedding(self.inputs["token"])
         x = mhc_expand(ttnn.typecast(h, ttnn.float32), self.config.HC_MULT)
@@ -1208,9 +1241,7 @@ class TtV41BatchDecoder(TtV41Decoder):
                 if candidates is not None:
                     selection["candidates"] = candidates
             elif attn.is_index_source:
-                compressed, candidates = self._index(
-                    attn.indexer, x, qr, src, masks[ratio], selection.get("candidates")
-                )
+                compressed, candidates = self._index(attn.indexer, x, qr, src, masks, selection.get("candidates"))
                 selection["topk"] = compressed
                 if candidates is not None:
                     selection["candidates"] = candidates
@@ -1314,7 +1345,7 @@ class TtV41BatchDecoder(TtV41Decoder):
         ttnn.copy(score, s0)
         return ttnn.rms_norm(ttnn.typecast(pooled, ttnn.bfloat16), weight=compressor.norm, epsilon=compressor.eps)
 
-    def _index(self, indexer: TtV41Indexer, x, qr, source: int, mask, candidates: dict | None):
+    def _index(self, indexer: TtV41Indexer, x, qr, source: int, masks, candidates: dict | None):
         """The indexer of every slot's user over its index keys -> (top-k rows ``[1, 1, ROWS, INDEX_TOPK]`` uint32
         row-major, row u slot u's selection (the pad rows all sentinels); the candidate source's published
         ``CandidateBlocks`` per user, else None). The selection is the prefill's (``TtV41Indexer.select``) with the
@@ -1372,8 +1403,11 @@ class TtV41BatchDecoder(TtV41Decoder):
             score = ttnn.experimental.indexer_score_dsa(
                 q, k, w, chunk_start_idx=cap, seq_shard_axes=[], program_config=config, cache_batch_idx=u
             )
+            mask = masks[cfg.compress_ratio(source)]
             score = ttnn.to_layout(ttnn.add(ttnn.to_layout(score, ttnn.TILE_LAYOUT), mask), ttnn.ROW_MAJOR_LAYOUT)
-            topk, blocks = indexer.select(score, pins, 0, cfg.INDEX_TOPK, mine)
+            # V41_DECODE_INDEX_BOUND=topk: the user's top-k scans its visible prefix (newest + 1 columns) alone
+            length = ttnn.slice(pins.newest, [0, 0, 0, u], [1, 1, 1, u + 1]) if self.index_bound == "topk" else None
+            topk, blocks = indexer.select(score, pins, 0, cfg.INDEX_TOPK, mine, length=length)
             if published is not None:
                 published[u] = blocks
             parts.append(ttnn.slice(topk, [0, 0, u, 0], [1, 1, u + 1, topk.shape[3]]))

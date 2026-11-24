@@ -172,10 +172,16 @@ def _gather_cols(t, index):
     return ttnn.concat(parts, dim=-1)
 
 
-def _topk(score, k: int):
-    """Row-major bf16 ``score`` [1, 1, R, W] -> [1, 1, R, k] uint32 row-major indices (``topk_large_indices``)."""
+def _topk(score, k: int, length=None):
+    """Row-major bf16 ``score`` [1, 1, R, W] -> [1, 1, R, k] uint32 row-major indices (``topk_large_indices``).
+    ``length``: a 1-element uint32 row-major DRAM page holding a newest column; every row then scans its first
+    ``length[0] + 1`` columns alone, read on device (``valid_length_tensor``: one capture serves every length), the
+    unscanned lanes returned as the sentinel (V41_DECODE_INDEX_BOUND)."""
     k_pad = _round_up(max(k, TOPK_MIN), TOPK_ALIGN)
-    idx = ttnn.experimental.topk_large_indices(score, k=k_pad)
+    if length is None:
+        idx = ttnn.experimental.topk_large_indices(score, k=k_pad)
+    else:
+        idx = ttnn.experimental.topk_large_indices(score, k=k_pad, valid_length_tensor=length, valid_length_offset=1)
     return idx if k_pad == k else ttnn.slice(idx, [0, 0, 0, 0], [1, 1, score.shape[2], k])
 
 
@@ -653,12 +659,20 @@ class TtV41Indexer(LightweightModule):
         return self._merge_split(rows, k, chunk_cols), published
 
     def select(
-        self, score, tables, start: int, visible: int, candidates: CandidateBlocks | None = None, bounded: bool = False
+        self,
+        score,
+        tables,
+        start: int,
+        visible: int,
+        candidates: CandidateBlocks | None = None,
+        bounded: bool = False,
+        length=None,
     ):
         """B11-B12 on this index source's score (``scores``) -> (top-k rows [1, 1, R, k] uint32 row-major with a
         sentinel tail, the published ``CandidateBlocks`` of the candidate source or None). ``bounded``: the score is
         the candidate source's unmasked one (``_bounded``), selected through its candidate blocks with the kernels
-        writing -inf past each row's pin."""
+        writing -inf past each row's pin. ``length``: the dense top-k's on-device bound (``_topk``), the decode's
+        V41_DECODE_INDEX_BOUND=topk; the selections in candidate blocks do not take it."""
         k = min(self.config.INDEX_TOPK, visible)
         published = None
         if self.is_candidate_source:
@@ -673,7 +687,7 @@ class TtV41Indexer(LightweightModule):
             assert isinstance(candidates, CandidateBlocks), "a candidate index source needs the published candidates"
             if candidates.ids is not None:
                 return self._topk_in_blocks(score, candidates.ids, k), None
-        return _topk(score, k), published
+        return _topk(score, k, length), published
 
     def forward(
         self,
