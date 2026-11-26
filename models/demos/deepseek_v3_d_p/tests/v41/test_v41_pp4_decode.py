@@ -461,6 +461,11 @@ def test_v41_pp4_decode(mesh_device, device_params):
                     "argmax": [[_top(outs[(t, u)]) for u in users] for t in range(STEPS)],
                     "targets": [int(text[PROMPT + t + 1]) for t in range(STEPS)],
                     "sha": [[_sha(outs[(t, u)]) for u in users] for t in range(STEPS)],
+                    # every slot's two largest logits at every step (so a flipped argmax's margin can be read without
+                    # every slot's full logits)
+                    "top2": [
+                        [outs[(t, u)].float().reshape(-1).topk(2).values.tolist() for u in users] for t in range(STEPS)
+                    ],
                     "prefill_logits": plogits,
                     "crossing": pipe.crossing,
                     "schedule": SCHEDULE,
