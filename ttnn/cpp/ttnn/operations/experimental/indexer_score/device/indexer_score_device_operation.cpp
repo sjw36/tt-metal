@@ -325,9 +325,35 @@ void validate_valid_end_metadata(const operation_attributes_t& attrs, const tens
     validate_scalar_metadata_tensor(*t.valid_end_tensor, t.q, "valid_end_tensor");
 }
 
+// The classic path's trace-safe kv_len (tensor_args_t::kv_len_tensor).
+void validate_kv_len_metadata(const operation_attributes_t& attrs, const tensor_args_t& t) {
+    if (!t.has_kv_len_metadata()) {
+        TT_FATAL(attrs.kv_len_offset == 0, "indexer_score: kv_len_offset requires kv_len_tensor");
+        return;
+    }
+    TT_FATAL(
+        !attrs.has_fused_ring(),
+        "indexer_score: kv_len_tensor is the classic path's; the fused ring derives kv_len from "
+        "chunk_start_idx_tensor");
+    TT_FATAL(
+        !attrs.kv_len.has_value(),
+        "indexer_score: kv_len and kv_len_tensor are mutually exclusive (the tensor form is read on device)");
+    TT_FATAL(
+        !t.has_chunk_start_metadata() && !t.has_valid_end_metadata() && !t.has_cache_slot_metadata(),
+        "indexer_score: kv_len_tensor cannot be combined with the fused ring's metadata tensors");
+    TT_FATAL(
+        attrs.block_size == 0,
+        "indexer_score: kv_len_tensor with block-max-pooling is not supported (the derived tile count is not "
+        "rounded to a block)");
+    const uint32_t T = t.k.logical_shape()[2];
+    TT_FATAL(attrs.kv_len_offset <= T, "indexer_score: kv_len_offset {} must be <= T={}", attrs.kv_len_offset, T);
+    validate_scalar_metadata_tensor(*t.kv_len_tensor, t.q, "kv_len_tensor");
+}
+
 void validate_metadata_mode(const operation_attributes_t& attrs, const tensor_args_t& t) {
     validate_chunk_start_metadata(attrs, t);
     validate_valid_end_metadata(attrs, t);
+    validate_kv_len_metadata(attrs, t);
 }
 
 // Structural checks for the trace-safe cache-slot tensor. Mirrors validate_chunk_start_metadata: the
@@ -433,6 +459,8 @@ ttsl::hash::hash_t IndexerScoreDeviceOperation::compute_program_hash(
         // ring_indexer_score_dsa_program_factory.cpp), since a cached program otherwise keeps the value
         // written at the cache-miss layer.
         tensor_args.has_cache_slot_metadata(),
+        // The classic path reading kv_len on device is a different reader binary: presence hashed, value not.
+        tensor_args.has_kv_len_metadata(),
         // The block-cyclic layout bakes invP divisors into the reader as compile-time arguments, so sp/chunk_local
         // must be hashed (a contiguous vs block-cyclic read, or a different layout shape, is a different binary).
         attrs.has_block_cyclic(),
@@ -901,7 +929,10 @@ ttnn::Tensor launch_indexer_score(
     // layer terms below (see tensor_args_t::cache_batch_idx_tensor). nullopt = the scalar path.
     std::optional<ttnn::Tensor> cache_batch_idx_tensor = std::nullopt,
     uint32_t index_cache_num_layers = 1,
-    uint32_t index_cache_layer_idx = 0) {
+    uint32_t index_cache_layer_idx = 0,
+    // Classic path: the valid KV prefix read on device (tensor_args_t::kv_len_tensor). nullopt = as before.
+    std::optional<ttnn::Tensor> kv_len_tensor = std::nullopt,
+    uint32_t kv_len_offset = 0) {
     // Decompose the seq-shard axes into the SP/TP roles the validation + causal geometry below reason about.
     const auto [cluster_axis, seq_subshard_axis] = split_seq_shard_axes(seq_shard_axes, allow_subshard);
     using OperationType = ttnn::operations::experimental::indexer_score::IndexerScoreDeviceOperation;
@@ -1111,6 +1142,8 @@ ttnn::Tensor launch_indexer_score(
     tensor_args.chunk_start_idx_tensor = std::move(chunk_start_idx_tensor);
     tensor_args.valid_end_tensor = std::move(valid_end_tensor);
     tensor_args.cache_batch_idx_tensor = std::move(cache_batch_idx_tensor);
+    tensor_args.kv_len_tensor = std::move(kv_len_tensor);
+    operation_attributes.kv_len_offset = kv_len_offset;
     operation_attributes.index_cache_num_layers = index_cache_num_layers;
     operation_attributes.index_cache_layer_idx = index_cache_layer_idx;
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
@@ -1130,7 +1163,9 @@ ttnn::Tensor indexer_score_dsa(
     const std::optional<std::vector<uint32_t>>& seq_shard_axes,
     std::optional<uint32_t> block_cyclic_sp_axis,
     std::optional<uint32_t> block_cyclic_chunk_local,
-    bool block_cyclic_cache_tp_sharded) {
+    bool block_cyclic_cache_tp_sharded,
+    const std::optional<ttnn::Tensor>& kv_len_tensor,
+    uint32_t kv_len_offset) {
     // DSA/GLM: relu, learned per-head gates, one head-summed plane, no pooling. Reads its real weights tensor.
     return launch_indexer_score(
         q,
@@ -1150,7 +1185,16 @@ ttnn::Tensor indexer_score_dsa(
         /*allow_subshard=*/true,
         block_cyclic_sp_axis,
         block_cyclic_chunk_local,
-        block_cyclic_cache_tp_sharded);
+        block_cyclic_cache_tp_sharded,
+        /*k_local=*/std::nullopt,
+        /*fused_ring=*/std::nullopt,
+        /*chunk_start_idx_tensor=*/std::nullopt,
+        /*valid_end_tensor=*/std::nullopt,
+        /*cache_batch_idx_tensor=*/std::nullopt,
+        /*index_cache_num_layers=*/1,
+        /*index_cache_layer_idx=*/0,
+        kv_len_tensor,
+        kv_len_offset);
 }
 
 ttnn::Tensor indexer_score_msa(

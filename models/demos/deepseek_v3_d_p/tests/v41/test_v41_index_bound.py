@@ -81,3 +81,51 @@ def test_v41_index_bound_sentinel_newest_scans_full_width(device):
     )
     bounded = ttnn.to_torch(_topk(tt_score, K, page)).to(torch.int64) & 0xFFFFFFFF
     assert torch.equal(bounded, full)
+
+
+def _bf16_bits(t: torch.Tensor) -> torch.Tensor:
+    return t.to(torch.bfloat16).contiguous().view(torch.int16)
+
+
+@pytest.mark.parametrize("cap", [2560, 133120])
+@pytest.mark.parametrize("seed", [0, 1])
+def test_v41_index_bound_score_matches_full_width(device, cap, seed):
+    """V41_DECODE_INDEX_BOUND=score (A2): ``indexer_score_dsa`` with ``kv_len_tensor`` (the newest page, offset 1)
+    writes the same bits as the full-width score in every column below the derived bound (ceil32 of the visible
+    count), for each user slot of the decode's dense call (``cache_batch_idx=u``, ``chunk_start_idx=cap``); a sentinel
+    newest scores the full width. The columns past the bound are not written and are not compared."""
+    users, heads, dim = 4, 16, 128
+    g = torch.Generator().manual_seed(seed)
+    q = torch.randn(1, heads, ROWS, dim, generator=g)
+    k = torch.randn(users, 1, cap + 32, dim, generator=g)
+    w = torch.randn(1, 1, ROWS, heads, generator=g)
+    tq, tk, tw = (ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device) for t in (q, k, w))
+    config = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=min(256, cap + 32), head_group_size=0)
+    common = dict(chunk_start_idx=cap, seq_shard_axes=[], program_config=config)
+
+    def page(newest: int):
+        return ttnn.from_torch(
+            torch.tensor([[[[newest]]]], dtype=torch.int32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    visible = [v for v in (1, 31, 32, 33, 511, 513, 2049, 4097, cap - 1, cap) if v <= cap]
+    for u in range(users):
+        full = ttnn.to_torch(ttnn.experimental.indexer_score_dsa(tq, tk, tw, cache_batch_idx=u, **common))
+        for v in visible:
+            bounded = ttnn.to_torch(
+                ttnn.experimental.indexer_score_dsa(
+                    tq, tk, tw, cache_batch_idx=u, kv_len_tensor=page(v - 1), kv_len_offset=1, **common
+                )
+            )
+            n = -(-v // 32) * 32
+            assert torch.equal(_bf16_bits(bounded[..., :n]), _bf16_bits(full[..., :n])), (cap, seed, u, v)
+        sentinel = ttnn.to_torch(
+            ttnn.experimental.indexer_score_dsa(
+                tq, tk, tw, cache_batch_idx=u, kv_len_tensor=page(-1), kv_len_offset=1, **common
+            )
+        )
+        assert torch.equal(_bf16_bits(sentinel), _bf16_bits(full)), (cap, seed, u, "sentinel")

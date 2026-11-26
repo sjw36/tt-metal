@@ -893,6 +893,46 @@ void kernel_main() {
         const FusedRingGate gate(fused_recv, local_slot_offset, slot_active);
         run(&gate);
     } else {
+        if constexpr (metadata_mode) {
+            // The classic path's trace-safe kv_len (tensor_args_t::kv_len_tensor): value + offset is the valid
+            // key prefix in elements, rounded up to tiles and capped at the host's kv_len (T when unset). A value
+            // past T (the sentinel) or a zero prefix keeps the host's. Published with the host's causal words
+            // (common args meta_rt_base + 2..4) to compute and the writer, as the fused branch publishes its own.
+            CircularBuffer cb_derived(cb_meta_derived);
+            cb_derived.reserve_back(1);
+            const uint32_t derived_l1 = cb_derived.get_write_ptr();
+            const uint32_t value = trace_metadata::read_metadata_scalar_u32(
+                noc, meta_args, get_common_arg_val<uint32_t>(meta_rt_base + 0), derived_l1);
+            const uint32_t offset = get_common_arg_val<uint32_t>(meta_rt_base + 1);
+            constexpr uint32_t k_len_elems = k_len_tiles * iscore::kCausalTileWidth;
+            const bool valid = offset <= k_len_elems && value <= k_len_elems - offset && (value != 0 || offset != 0);
+            if (valid) {
+                const uint32_t tiles = (value + offset + iscore::kCausalTileWidth - 1) / iscore::kCausalTileWidth;
+                kv_len_tiles = tiles < kv_len_tiles ? tiles : kv_len_tiles;
+            }
+            const IndexerScoreMetadataBounds bounds{
+                .kv_len_tiles = kv_len_tiles,
+                .chunk_start_tiles = get_common_arg_val<uint32_t>(meta_rt_base + 2),
+                .straddle_q_tile = get_common_arg_val<uint32_t>(meta_rt_base + 3),
+                .straddle_jump_tiles = get_common_arg_val<uint32_t>(meta_rt_base + 4),
+            };
+            CoreLocalMem<IndexerScoreMetadataBounds> mailbox(derived_l1);
+            mailbox->kv_len_tiles = bounds.kv_len_tiles;
+            mailbox->chunk_start_tiles = bounds.chunk_start_tiles;
+            mailbox->straddle_q_tile = bounds.straddle_q_tile;
+            mailbox->straddle_jump_tiles = bounds.straddle_jump_tiles;
+            clobber_all_memory();
+            cb_derived.push_back(1);
+            CircularBuffer cb_wmeta(cb_meta_writer);
+            cb_wmeta.reserve_back(1);
+            CoreLocalMem<IndexerScoreMetadataBounds> wmailbox(cb_wmeta.get_write_ptr());
+            wmailbox->kv_len_tiles = bounds.kv_len_tiles;
+            wmailbox->chunk_start_tiles = bounds.chunk_start_tiles;
+            wmailbox->straddle_q_tile = bounds.straddle_q_tile;
+            wmailbox->straddle_jump_tiles = bounds.straddle_jump_tiles;
+            clobber_all_memory();
+            cb_wmeta.push_back(1);
+        }
         run(nullptr);
     }
 }

@@ -64,6 +64,14 @@ void bind_indexer_score(nb::module_& mod) {
                 Re-applied each dispatch, so a
                 serving loop growing kv_len (<= T) reuses one program -- no
                 recompile. Only output columns [0, kv_len) are written.
+            kv_len_tensor: optional 1-element UINT32 row-major DRAM tensor, the
+                classic path's trace-safe kv_len: value + kv_len_offset is the valid
+                key prefix in elements, read on device every dispatch (rounded up to
+                whole tiles, capped at T; a value past T, the sentinel, or a zero
+                prefix scores the full width). Mutually exclusive with kv_len and
+                the fused ring. Only output columns below the derived kv_len are
+                written.
+            kv_len_offset: constant added to kv_len_tensor[0] (default 0).
             seq_shard_axes: the mesh axes the query seq is sharded over, outermost
                 (SP ring) first: [] = linear device order (single device / whole-mesh
                 ring, chunk_start_idx used as-is), [sp] = 1D SP ring, [sp, tp] = 2D SP
@@ -112,7 +120,9 @@ void bind_indexer_score(nb::module_& mod) {
         nb::arg("seq_shard_axes") = std::nullopt,
         nb::arg("block_cyclic_sp_axis") = std::nullopt,
         nb::arg("block_cyclic_chunk_local") = std::nullopt,
-        nb::arg("block_cyclic_cache_tp_sharded") = false);
+        nb::arg("block_cyclic_cache_tp_sharded") = false,
+        nb::arg("kv_len_tensor") = nb::none(),
+        nb::arg("kv_len_offset") = 0);
 
     ttnn::bind_function<"indexer_score_msa", "ttnn.experimental.">(
         mod,

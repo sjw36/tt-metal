@@ -581,8 +581,10 @@ class TtV41BatchDecoder(TtV41Decoder):
         # so one capture serves every length; the mask stays, so the scanned prefix and its -inf tail are the full
         # width's and the unscanned lanes come back as the sentinel the -inf ones already do. ``off`` (the default):
         # the full width, as before. An idle row's sentinel fails the kernel's bound check and scans the full width.
+        # ``score`` (A2): the dense score bounded the same way (``indexer_score_dsa``'s ``kv_len_tensor``) beside the
+        # top-k, the sources that select densely only.
         self.index_bound = os.environ.get("V41_DECODE_INDEX_BOUND", "off")
-        assert self.index_bound in ("off", "topk"), self.index_bound
+        assert self.index_bound in ("off", "topk", "score"), self.index_bound
         # V41_DECODE_STAGE_MASKS (the same plan, C1): ``read`` builds a ratio's mask the first time a dense index
         # source of the step reads it, not for every ratio of the stage's pool; a stage whose sources of a ratio all
         # select in published candidate blocks builds none of that ratio. ``all`` (the default): as before.
@@ -1398,15 +1400,31 @@ class TtV41BatchDecoder(TtV41Decoder):
                     published[u] = blocks
                 parts.append(topk)
                 continue
+            # V41_DECODE_INDEX_BOUND: the user's visible prefix (newest + 1 columns), read on device: ``topk`` bounds
+            # the top-k to it, ``score`` also the score (``kv_len_tensor``: the bands past it are not scored and their
+            # columns not written, which only the bounded top-k may then follow; so not the candidate source, whose
+            # block selection reads the whole row)
+            bound = self.index_bound in ("topk", "score")
+            length = ttnn.slice(pins.newest, [0, 0, 0, u], [1, 1, 1, u + 1]) if bound else None
+            bounded_score = (
+                {"kv_len_tensor": length, "kv_len_offset": 1}
+                if self.index_bound == "score" and not indexer.is_candidate_source
+                else {}
+            )
             # every row sees every key (the causal window starts past the slot's rows); the mask then hides the
             # rows past each user's visible count, and the pad tile
             score = ttnn.experimental.indexer_score_dsa(
-                q, k, w, chunk_start_idx=cap, seq_shard_axes=[], program_config=config, cache_batch_idx=u
+                q,
+                k,
+                w,
+                chunk_start_idx=cap,
+                seq_shard_axes=[],
+                program_config=config,
+                cache_batch_idx=u,
+                **bounded_score,
             )
             mask = masks[cfg.compress_ratio(source)]
             score = ttnn.to_layout(ttnn.add(ttnn.to_layout(score, ttnn.TILE_LAYOUT), mask), ttnn.ROW_MAJOR_LAYOUT)
-            # V41_DECODE_INDEX_BOUND=topk: the user's top-k scans its visible prefix (newest + 1 columns) alone
-            length = ttnn.slice(pins.newest, [0, 0, 0, u], [1, 1, 1, u + 1]) if self.index_bound == "topk" else None
             topk, blocks = indexer.select(score, pins, 0, cfg.INDEX_TOPK, mine, length=length)
             if published is not None:
                 published[u] = blocks

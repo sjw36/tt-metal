@@ -115,6 +115,9 @@ struct operation_attributes_t {
     // reuses ONE program. grid/work-split/output width stay keyed on the hashed T. nullopt == T.
     std::optional<uint32_t> kv_len{std::nullopt};
     bool has_runtime_kv_len() const { return kv_len.has_value(); }
+    // Constant added on device to tensor_args_t::kv_len_tensor's value (elements). NOT hashed: a common
+    // runtime arg, re-applied each dispatch.
+    uint32_t kv_len_offset{0};
     // Resolved block-cyclic (per-SP-shard) K layout. When set, the reader remaps each logical k-tile to its
     // physical (permuted) tile, presenting K in natural token order. HASHED (sp/chunk_local shape the reader
     // binary via compile-time arguments). nullopt == contiguous K
@@ -157,6 +160,14 @@ struct tensor_args_t {
     // mirroring TtIndexer's own host formula. Mutually exclusive with the scalar cache_batch_idx.
     std::optional<Tensor> cache_batch_idx_tensor{std::nullopt};
     bool has_cache_slot_metadata() const { return cache_batch_idx_tensor.has_value(); }
+    // TRACE-SAFE valid KV length on the CLASSIC (unfused) path: a 1-element UINT32 row-major DRAM tensor whose
+    // value plus attrs.kv_len_offset is the valid key prefix in elements, read on device every dispatch, so one
+    // captured program serves every length (the host-scalar kv_len is frozen at capture). The reader rounds it
+    // up to whole tiles and caps it at T; a value that would pass T (a sentinel) or a zero prefix falls back to
+    // T, the full width. Only output columns below the derived kv_len are written (as with kv_len): a caller
+    // must not read past it. Mutually exclusive with kv_len and with the fused ring's metadata.
+    std::optional<Tensor> kv_len_tensor{std::nullopt};
+    bool has_kv_len_metadata() const { return kv_len_tensor.has_value(); }
 };
 
 using tensor_return_value_t = Tensor;

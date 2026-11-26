@@ -240,6 +240,24 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     // max(2*KC, .) keeps the QC<=2 double buffer and a whole multiple of QC*KC so a push never wraps mid-unit.
     make_cb(cb_acc_strip_arg, std::max(2u * KC, QC * KC), acc_fmt, acc_tile);
 
+    // Trace-safe kv_len (tensor_args_t::kv_len_tensor): the reader reads the scalar, derives kv_len_tiles and
+    // publishes it with the host's causal words to compute and the writer through two one-page mailboxes, the
+    // fused ring's metadata layout (IndexerScoreMetadataBounds), so all three kernels use one value.
+    const bool has_kv_meta = tensors.has_kv_len_metadata();
+    uint32_t cb_meta_derived = 0, cb_meta_writer = 0;
+    if (has_kv_meta) {
+        for (uint32_t* slot : {&cb_meta_derived, &cb_meta_writer}) {
+            *slot = next_cb_index++;
+            tt::tt_metal::CreateCircularBuffer(
+                program,
+                core_ranges,
+                tt::tt_metal::CircularBufferConfig(64, {{*slot, tt::DataFormat::UInt32}}).set_page_size(*slot, 64));
+        }
+    }
+    // The reader's common args: the uniform block, the multicast axes, then (kv_len_tensor) its address, the
+    // offset and the three causal words the mailboxes carry beside kv_len.
+    const uint32_t kv_meta_rt_base = indexer_common::reader::Count + cols_used + rows_used;
+
     // Common args: 9 dims then the CB indices in CbArg order. chunk_t is NOT here (per-device runtime arg).
     std::vector<uint32_t> common_ct = {Hi, Sqt, Tt, Dt, QC, KC, HB, G, block_tiles};
     common_ct.insert(common_ct.end(), cb_id.begin(), cb_id.end());
@@ -299,11 +317,14 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     // build error in the kernel, not a default. Fixed width: flag, rt base, two CBs, Sq, rotation-exact
     // flag, then a placeholder accessor. Pushed AFTER partial readiness AND after #55617's physical SP
     // size, matching the reader's meta_ct_base.
-    reader_ct.push_back(0u);
-    // 6 zeros: rt base, two CBs, Sq, rotation-exact flag, key-stripe split. The split is only read on the
-    // metadata path (rejected here), so 0 is inert -- but the WIDTH must match the reader.
-    reader_ct.insert(reader_ct.end(), 6, 0u);
-    tt::tt_metal::TensorAccessorArgs(*q.buffer()).append_to(reader_ct);
+    // With kv_len_tensor the flag is set and the reader's classic branch (not the fused one) reads it.
+    reader_ct.push_back(has_kv_meta ? 1u : 0u);
+    reader_ct.push_back(has_kv_meta ? kv_meta_rt_base : 0u);
+    reader_ct.push_back(cb_meta_derived);
+    reader_ct.push_back(cb_meta_writer);
+    // 3 zeros: Sq, rotation-exact flag, key-stripe split, read only by the fused branch. The WIDTH must match.
+    reader_ct.insert(reader_ct.end(), 3, 0u);
+    tt::tt_metal::TensorAccessorArgs(has_kv_meta ? *tensors.kv_len_tensor->buffer() : *q.buffer()).append_to(reader_ct);
     // Cache-slot metadata, same discipline minus the presence flag: rt base, pages-per-slot, mailbox CB,
     // cache extent, then a placeholder accessor.
     reader_ct.insert(reader_ct.end(), 4, 0u);
@@ -324,8 +345,8 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     writer_ct.push_back(1u);  // unused logical key stripe count
     writer_ct.push_back(1u);  // unused physical SP size
     tt::tt_metal::TensorAccessorArgs(*out.buffer()).append_to(writer_ct);
-    writer_ct.push_back(0u);
-    writer_ct.push_back(0u);
+    writer_ct.push_back(has_kv_meta ? 1u : 0u);  // the reader's mailbox (kv_len_tensor)
+    writer_ct.push_back(cb_meta_writer);
 
     std::vector<uint32_t> compute_ct = common_ct;
     compute_ct.push_back(qk_subblock_h);
@@ -341,8 +362,8 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     compute_ct.push_back(1u);                        // unused block-cyclic run width
     compute_ct.push_back(1u);                        // unused logical key stripe count
     compute_ct.push_back(1u);                        // unused physical SP size
-    compute_ct.push_back(0u);                        // trace-safe metadata off
-    compute_ct.push_back(0u);                        // metadata CB unused
+    compute_ct.push_back(has_kv_meta ? 1u : 0u);     // trace-safe metadata: the reader's mailbox (kv_len_tensor)
+    compute_ct.push_back(cb_meta_derived);           // its CB (0 unused)
 
     const std::unordered_map<std::string, uint32_t> schedule_args{
         {"schedule_blocks", num_blocks},
@@ -384,6 +405,16 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
         q.buffer()->address(), k.buffer()->address(), w.buffer()->address(), 0u, k_batch_page_offset, kv_len_tiles};
     std::copy(reader_prefix.begin(), reader_prefix.end(), reader_values.begin());
     append_multicast_axes(reader_values, phys);
+    if (has_kv_meta) {
+        TT_FATAL(reader_values.size() == kv_meta_rt_base, "indexer_score: reader common-arg layout drifted");
+        reader_values.insert(
+            reader_values.end(),
+            {tensors.kv_len_tensor->buffer()->address(),
+             args.kv_len_offset,
+             chunk_t,
+             geom.straddle_q_tile,
+             geom.straddle_jump_tiles});
+    }
     tt::tt_metal::SetCommonRuntimeArgs(program, reader_id, reader_values);
     tt::tt_metal::SetCommonRuntimeArgs(
         program, compute_id, {kv_len_tiles, chunk_t, geom.straddle_q_tile, geom.straddle_jump_tiles});
@@ -458,6 +489,14 @@ void IndexerScoreProgramFactory::override_runtime_arguments(
         const std::array<uint32_t, indexer_common::compute::Count> causal_values = {
             kv_len_tiles, geom.chunk_start_tiles, geom.straddle_q_tile, geom.straddle_jump_tiles};
         std::copy(reader_values.begin(), reader_values.end(), reader_args.data());
+        if (tensors.has_kv_len_metadata()) {
+            const size_t base = reader_args.size() - 5;  // the block create_at appends after the multicast axes
+            reader_args[base + 0] = tensors.kv_len_tensor->buffer()->address();
+            reader_args[base + 1] = args.kv_len_offset;
+            reader_args[base + 2] = geom.chunk_start_tiles;
+            reader_args[base + 3] = geom.straddle_q_tile;
+            reader_args[base + 4] = geom.straddle_jump_tiles;
+        }
         std::copy(causal_values.begin(), causal_values.end(), compute_args.data());
         writer_args[indexer_common::writer::Output] = out_address;
         std::copy(causal_values.begin(), causal_values.end(), writer_args.data() + indexer_common::writer::KvLength);
