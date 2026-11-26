@@ -583,8 +583,15 @@ class TtV41BatchDecoder(TtV41Decoder):
         # the full width, as before. An idle row's sentinel fails the kernel's bound check and scans the full width.
         # ``score`` (A2): the dense score bounded the same way (``indexer_score_dsa``'s ``kv_len_tensor``) beside the
         # top-k, the sources that select densely only.
+        # ``all`` (A3): ``score``, and the candidate source's score bounded too, its superblock maxima past each row's
+        # pin forced to -inf by segment_max (``bound``), so no stale column past the bound is ever selected or read.
         self.index_bound = os.environ.get("V41_DECODE_INDEX_BOUND", "off")
-        assert self.index_bound in ("off", "topk", "score"), self.index_bound
+        assert self.index_bound in ("off", "topk", "score", "all"), self.index_bound
+        # V41_DECODE_INDEX_MASK (A3): ``drop`` skips the additive mask and its Tilize / Untilize for a source whose
+        # score and dense top-k are both bounded (V41_DECODE_INDEX_BOUND=score or all): the top-k scans exactly the
+        # visible columns, so no masked column is ever read. ``keep`` (the default): as before.
+        self.index_mask = os.environ.get("V41_DECODE_INDEX_MASK", "keep")
+        assert self.index_mask in ("keep", "drop"), self.index_mask
         # V41_DECODE_STAGE_MASKS (the same plan, C1): ``read`` builds a ratio's mask the first time a dense index
         # source of the step reads it, not for every ratio of the stage's pool; a stage whose sources of a ratio all
         # select in published candidate blocks builds none of that ratio. ``all`` (the default): as before.
@@ -1404,13 +1411,17 @@ class TtV41BatchDecoder(TtV41Decoder):
             # the top-k to it, ``score`` also the score (``kv_len_tensor``: the bands past it are not scored and their
             # columns not written, which only the bounded top-k may then follow; so not the candidate source, whose
             # block selection reads the whole row)
-            bound = self.index_bound in ("topk", "score")
+            bound = self.index_bound in ("topk", "score", "all")
             length = ttnn.slice(pins.newest, [0, 0, 0, u], [1, 1, 1, u + 1]) if bound else None
-            bounded_score = (
-                {"kv_len_tensor": length, "kv_len_offset": 1}
-                if self.index_bound == "score" and not indexer.is_candidate_source
-                else {}
+            # the candidate source selects through its published blocks (two-level superblocks) past
+            # CANDIDATE_TOPK_BLOCKS blocks of slot; below that it selects densely like any source
+            in_superblocks = (
+                indexer.is_candidate_source and (cap + 32) // cfg.CANDIDATE_BLOCK_SIZE > cfg.CANDIDATE_TOPK_BLOCKS
             )
+            score_bound = self.index_bound == "all" or (self.index_bound == "score" and not indexer.is_candidate_source)
+            bounded_score = {"kv_len_tensor": length, "kv_len_offset": 1} if score_bound else {}
+            seg_bound = score_bound and in_superblocks
+            unmasked = score_bound and not in_superblocks and self.index_mask == "drop"
             # every row sees every key (the causal window starts past the slot's rows); the mask then hides the
             # rows past each user's visible count, and the pad tile
             score = ttnn.experimental.indexer_score_dsa(
@@ -1423,9 +1434,10 @@ class TtV41BatchDecoder(TtV41Decoder):
                 cache_batch_idx=u,
                 **bounded_score,
             )
-            mask = masks[cfg.compress_ratio(source)]
-            score = ttnn.to_layout(ttnn.add(ttnn.to_layout(score, ttnn.TILE_LAYOUT), mask), ttnn.ROW_MAJOR_LAYOUT)
-            topk, blocks = indexer.select(score, pins, 0, cfg.INDEX_TOPK, mine, length=length)
+            if not unmasked:
+                mask = masks[cfg.compress_ratio(source)]
+                score = ttnn.to_layout(ttnn.add(ttnn.to_layout(score, ttnn.TILE_LAYOUT), mask), ttnn.ROW_MAJOR_LAYOUT)
+            topk, blocks = indexer.select(score, pins, 0, cfg.INDEX_TOPK, mine, length=length, seg_bound=seg_bound)
             if published is not None:
                 published[u] = blocks
             parts.append(ttnn.slice(topk, [0, 0, u, 0], [1, 1, u + 1, topk.shape[3]]))

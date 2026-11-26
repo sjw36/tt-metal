@@ -395,7 +395,7 @@ class TtV41Indexer(LightweightModule):
 
     # ---- selection (B11 candidates, B12 top-k) on a row-major score [1, 1, R, W] (W a multiple of 32) ----
 
-    def candidates(self, score, tables, start: int, bounded: bool = False) -> CandidateBlocks:
+    def candidates(self, score, tables, start: int, bounded: bool = False, seg_bound: bool = False) -> CandidateBlocks:
         """B11 on the candidate source's score: per query the CANDIDATE_TOPK_BLOCKS best blocks by max score, its
         newest row's block pinned in (``v41.select_candidate_blocks``). ``bounded``: the score is unmasked
         (``scores`` with ``masked=False``) and the kernels write -inf past each row's pin instead."""
@@ -408,12 +408,17 @@ class TtV41Indexer(LightweightModule):
         (pin, pin_base), every = tables.pin(start), 0xFFFFFFFF
         if width // SUPERBLOCK <= k:
             # one level: block maxima of the whole row (block ids in order), the newest row's block pinned to +inf
-            return CandidateBlocks(_topk(segment_max(score, block, pin, pin_base, every, bound=bounded), k))
+            return CandidateBlocks(
+                _topk(segment_max(score, block, pin, pin_base, every, bound=bounded or seg_bound), k)
+            )
         # two levels: the top-k blocks lie in the top-k superblocks by max (the newest row's superblock pinned first);
         # their rows are gathered in rank order and ranked by block max, the newest row pinned again in rank 0 (at
         # column (start + q) % 32; chunk starts and per-chip query offsets are multiples of 32)
         per = SUPERBLOCK // block
-        sb = _topk(segment_max(score, SUPERBLOCK, pin, pin_base, every, bound=bounded), k)  # sentinels: -inf sbs
+        # seg_bound (the decode's V41_DECODE_INDEX_BOUND=all): the score is bounded past each row's visible prefix, its
+        # columns there unwritten; the superblock maxima past the pin are -inf, so only written superblocks are selected
+        # and gathered (gather_runs keeps its unbounded form: its pin is the per-chip query_first page)
+        sb = _topk(segment_max(score, SUPERBLOCK, pin, pin_base, every, bound=bounded or seg_bound), k)  # sentinels
         rows = gather_runs(score, sb, SUPERBLOCK, *((pin, pin_base) if bounded else ()))
         pos = ttnn.to_layout(_topk(segment_max(rows, block, pin, pin_base, SUPERBLOCK - 1), k), ttnn.TILE_LAYOUT)
         rank = _min(ttnn.bitwise_right_shift(pos, per.bit_length() - 1), k - 1)  # pos = rank * per + sub-block
@@ -667,6 +672,7 @@ class TtV41Indexer(LightweightModule):
         candidates: CandidateBlocks | None = None,
         bounded: bool = False,
         length=None,
+        seg_bound: bool = False,
     ):
         """B11-B12 on this index source's score (``scores``) -> (top-k rows [1, 1, R, k] uint32 row-major with a
         sentinel tail, the published ``CandidateBlocks`` of the candidate source or None). ``bounded``: the score is
@@ -676,7 +682,7 @@ class TtV41Indexer(LightweightModule):
         k = min(self.config.INDEX_TOPK, visible)
         published = None
         if self.is_candidate_source:
-            published = self.candidates(score, tables, start, bounded)
+            published = self.candidates(score, tables, start, bounded, seg_bound)
             in_blocks = self.config.CANDIDATE_TOPK_BLOCKS > k  # its top-k rows lie in its top-k blocks
             if published.ids is not None and in_blocks and score.shape[3] > SUBSET_TOPK_MIN_WIDTH:
                 best = _round_up(k + 1, 4)  # the pinned block + its top-k blocks, whole tiles of candidate rows
