@@ -63,6 +63,9 @@ GATHER_INDEX_WIDTH = 60 * 32
 # (LB 2x4, 640 rows at 56,320 columns: direct top-512 1.43 ms; gather_runs of all 2048 blocks 0.62 ms + top-512 of
 # 16,384 0.31 ms + the id mapping; the gather's sequential row read and the direct top-k both grow with the row)
 SUBSET_TOPK_MIN_WIDTH = 1 << 15
+# V41_DECODE_CANDIDATE_ROW: ``one`` ranks a candidate source's in-block rows of one user as
+# that one row (``_select_rows_in_blocks``) instead of a tile padded with -inf rows; ``tile`` (the default): as before
+CANDIDATE_ONE_ROW = os.environ.get("V41_DECODE_CANDIDATE_ROW", "tile") == "one"
 # TT_V41_PREFILL_INDEX_BOUND=1: in generic mode the ratio-1
 # candidate source selects over its unmasked score when its selection runs through the candidate blocks (the long
 # buckets): ``segment_max`` writes -inf for the segments past the row's pin and ``gather_runs`` for the gathered
@@ -490,6 +493,10 @@ class TtV41Indexer(LightweightModule):
             q_n, w_n, blocks, ids_n, pin_n, 0, rows, block_base=block_base, base_page=base_page
         )  # [1, 1, n, per*8]
         rows_u = ttnn.reshape(scores, [1, 1, 1, n * per * self.config.CANDIDATE_BLOCK_SIZE])
+        if CANDIDATE_ONE_ROW:
+            # V41_DECODE_CANDIDATE_ROW=one: the top-k ranks a row on a core of its own, so the user's one row is ranked
+            # alone: no -inf rows padded in and no ids repeated over them; the same picks bit for bit
+            return self._topk_in_rows(rows_u, ids_u, k)
         # the top-k kernels take a tile of rows: the user's row first, the rest -inf (sentinel picks)
         rows_n = ttnn.pad(rows_u, [(0, 0), (0, 0), (0, n - 1), (0, 0)], float("-inf"))
         ids_rep = ttnn.concat([ids_u] * n, dim=2)
