@@ -46,7 +46,9 @@ struct operation_attributes_t {
     // L1 for every chunk past the bound and compute processes them exactly as the full width does, so the output
     // is the full-width call's bit for bit; only the DRAM reads of those chunks are saved. 2 ("merge"): those
     // chunks skip the copy's sort and index stamp and run only the merge and rebuild, which is what moves the
-    // finite survivors; their -inf lanes come back as the sentinel either way. Hashed (a compile arg).
+    // finite survivors; their -inf lanes come back as the sentinel either way. 3 to 66: as 2, with at most
+    // tail_order - 2 of those chunks (a probe: past the first few, a merge of an all -inf chunk is measured to move
+    // nothing). Hashed (a compile arg).
     uint32_t tail_order{0};
 };
 

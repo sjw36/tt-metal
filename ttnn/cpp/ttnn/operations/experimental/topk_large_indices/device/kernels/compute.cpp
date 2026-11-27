@@ -323,7 +323,12 @@ void kernel_main() {
             reduce_fused_row<K>(input, num_chunks, tail_elements);
         } else if constexpr (tail_order != 0) {
             // search_len is the host's (the full width) in metadata mode: the full row's chunk count
-            reduce_classic_row_full<K, tail_order>(input, num_chunks, tail_elements, (search_len + K - 1) / K);
+            uint32_t full_chunks = (search_len + K - 1) / K;
+            if constexpr (tail_order >= 3) {  // at most tail_order - 2 trailing chunks, merged as mode 2 merges them
+                full_chunks = std::min(full_chunks, num_chunks + (tail_order - 2));
+            }
+            reduce_classic_row_full<K, (tail_order >= 3 ? 2u : tail_order)>(
+                input, num_chunks, tail_elements, full_chunks);
         } else {
             reduce_classic_row<K>(input, num_chunks, tail_elements);
         }

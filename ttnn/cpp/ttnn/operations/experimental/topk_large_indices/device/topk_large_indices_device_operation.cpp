@@ -121,7 +121,7 @@ void validate_runtime_args(const operation_attributes_t& attrs, const tensor_arg
         TT_FATAL(
             attrs.valid_length_offset == 0, "topk_large_indices: valid_length_offset requires valid_length_tensor");
     }
-    TT_FATAL(attrs.tail_order <= 2, "topk_large_indices tail_order {} must be 0, 1 or 2", attrs.tail_order);
+    TT_FATAL(attrs.tail_order <= 66, "topk_large_indices tail_order {} must be 0 to 66", attrs.tail_order);
     TT_FATAL(
         attrs.tail_order == 0 || tensor_args.has_valid_length_metadata(),
         "topk_large_indices: tail_order requires valid_length_tensor (it orders a device-read bound)");
