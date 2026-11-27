@@ -25,6 +25,10 @@ import ttnn
 
 PCR_SPLIT = int(os.environ.get("V41_DECODE_PCR_SPLIT", "1"))
 assert PCR_SPLIT >= 1, PCR_SPLIT
+# post_combine_reduce's read_batch, a token's
+# top-k rows and weights read as one batch and waited on once (the op was read-latency bound: ~0.7 us a serial read)
+PCR_BATCH = int(os.environ.get("V41_DECODE_PCR_BATCH", "0"))
+assert PCR_BATCH in (0, 1), PCR_BATCH
 MOE_RS = os.environ.get("V41_DECODE_MOE_RS", "legacy")
 assert MOE_RS in ("legacy", "minimal"), MOE_RS
 
@@ -58,6 +62,7 @@ class DecodeMoeReduce:
             expert_dim=r.topk_dim,
             output_memory_config=ttnn.DRAM_MEMORY_CONFIG,
             emb_split=PCR_SPLIT,
+            read_batch=PCR_BATCH,
         )
         if r.mesh_device.shape[r.cluster_axis] <= 1:
             return summed
@@ -74,7 +79,7 @@ class DecodeMoeReduce:
 
 def install_decode_moe_reduce(v41_moe, ccl) -> None:
     """Swap ``v41_moe.moe``'s reduce module for :class:`DecodeMoeReduce` when either switch is set."""
-    if PCR_SPLIT == 1 and MOE_RS == "legacy":
+    if PCR_SPLIT == 1 and PCR_BATCH == 0 and MOE_RS == "legacy":
         return
     moe = v41_moe.moe
     if not isinstance(moe.reduce_module, DecodeMoeReduce):

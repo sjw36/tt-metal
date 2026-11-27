@@ -17,6 +17,8 @@ constexpr uint32_t emb_dim_cb_tiles = get_compile_time_arg_val(1);
 // transfer exactly those bytes and tolerate non-1024-aligned embedding dims.
 constexpr uint32_t emb_dim_bytes = get_compile_time_arg_val(2);
 constexpr auto combine_accessor_args = TensorAccessorArgs<3>();
+// post_combine_reduce's read_batch: a token's num_experts rows issued together and waited on once
+constexpr bool read_batch = get_compile_time_arg_val(combine_accessor_args.next_compile_time_args_offset()) != 0;
 
 constexpr uint32_t TOKENS_PER_CHUNK = 32;
 
@@ -36,6 +38,21 @@ void kernel_main() {
         for (uint32_t token_idx = 0; token_idx < TOKENS_PER_CHUNK; ++token_idx) {
             uint32_t global_token_idx = token_start_idx + token_idx;
 
+            if constexpr (read_batch) {
+                cb_combine_input.reserve_back(num_experts * emb_dim_cb_tiles);
+                const uint32_t base = cb_combine_input.get_write_ptr();
+                const uint32_t stride = emb_dim_cb_tiles * get_tile_size(cb_combine_input_id);
+                for (uint32_t expert_idx = 0; expert_idx < num_experts; ++expert_idx) {
+                    uint32_t expert_page_idx = global_token_idx * num_experts + expert_idx;
+                    noc_async_read(
+                        combine_addrg.get_noc_addr(expert_page_idx, part_byte_offset),
+                        base + expert_idx * stride,
+                        emb_dim_bytes);
+                }
+                noc_async_read_barrier();
+                cb_combine_input.push_back(num_experts * emb_dim_cb_tiles);
+                continue;
+            }
             for (uint32_t expert_idx = 0; expert_idx < num_experts; ++expert_idx) {
                 cb_combine_input.reserve_back(emb_dim_cb_tiles);
 

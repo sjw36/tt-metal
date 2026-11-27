@@ -18,6 +18,10 @@ struct PostCombineReduceParams {
     // divisor of emb_dim / 1024, each core taking emb_dim / emb_split columns (whole 1,024-element groups) of every
     // token of its chunk. The per-element arithmetic and its order are the same for every split.
     uint32_t emb_split = 1;
+    // 0 (the original program): the reader fetches one (token, expert) row and the writer one weight at a time, each
+    // read waited on before the next. 1: both issue a token's num_experts reads at once and wait once, into CBs of
+    // two tokens' pages (the same bytes into the same pages in the same order; the compute kernel is unchanged).
+    uint32_t read_batch = 0;
 };
 
 struct PostCombineReduceInputs {

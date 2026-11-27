@@ -57,6 +57,7 @@ ttnn::Tensor post_combine_reduce(
     const std::optional<ttnn::Tensor>& expert_dispatch_table = std::nullopt,
     uint32_t expert_dim = 3,
     const std::optional<tt::tt_metal::MemoryConfig>& output_memory_config = std::nullopt,
-    uint32_t emb_split = 1);
+    uint32_t emb_split = 1,
+    uint32_t read_batch = 0);
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::post_combine_reduce

@@ -88,6 +88,10 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
     // row (the same multiply and L1 accumulation per element, in the same expert order: only the work's placement
     // changes); one (chunk, part) a core.
     const uint32_t emb_split = operation_attributes.emb_split;
+    const uint32_t read_batch = operation_attributes.read_batch;
+    TT_FATAL(read_batch <= 1, "post_combine_reduce: read_batch must be 0 or 1, got {}", read_batch);
+    // read_batch: a token's num_experts pages per CB fill, two tokens buffered (else one page set at a time)
+    const uint32_t batch_pages = read_batch ? 2 * num_experts : 1;
     TT_FATAL(emb_split >= 1, "post_combine_reduce: emb_split must be >= 1, got {}", emb_split);
     if (emb_split > 1) {
         TT_FATAL(
@@ -124,7 +128,7 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
     uint32_t tile_size = tt::tile_size(input_cb_data_format);
 
     // c_0: Stream one expert at a time through c_0 to minimize L1 footprint.
-    uint32_t combine_cb_size = groups_per_core * tile_size;
+    uint32_t combine_cb_size = batch_pages * groups_per_core * tile_size;
     desc.cbs.push_back(tt::tt_metal::CBDescriptor{
         .total_size = combine_cb_size,
         .core_ranges = core_range_set,
@@ -136,7 +140,7 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
     });
 
     // c_1: Stream one weight at a time (matching expert-by-expert input streaming).
-    uint32_t weight_cb_size = tile_size;
+    uint32_t weight_cb_size = batch_pages * tile_size;
     desc.cbs.push_back(tt::tt_metal::CBDescriptor{
         .total_size = weight_cb_size,
         .core_ranges = core_range_set,
@@ -233,6 +237,7 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
         bytes_per_core,
     };
     tt::tt_metal::TensorAccessorArgs(combine_buffer).append_to(reader_compile_time_args);
+    reader_compile_time_args.push_back(read_batch);
 
     // Compute compile-time args. The skip-mode toggle is appended last so the
     // DeepSeek-only arg (dispatch_table page count) retains a stable position
@@ -267,6 +272,7 @@ tt::tt_metal::ProgramDescriptor PostCombineReduceProgramFactory::create_descript
         .append_to(writer_compile_time_args);
     writer_compile_time_args.push_back(static_cast<uint32_t>(use_dispatch_table_skip ? 1 : 0));
     writer_compile_time_args.push_back(out_tiles_per_core);
+    writer_compile_time_args.push_back(read_batch);
 
     // Build kernel descriptors and push them onto desc.kernels.  Stable indices
     // (0=reader, 1=compute, 2=writer) below let emplace_runtime_args identify

@@ -64,6 +64,10 @@ void bind_post_combine_reduce(nb::module_& mod) {
                     (whole 1,024-element groups; a divisor of emb_dim / 1024). Defaults to 1, one core a chunk.
                     The arithmetic of every element is the same for every split.
 
+                read_batch (int, keyword-only): 1 issues a token's top-k combine rows and weights as one batch of
+                    reads waited on once (two tokens buffered); 0 (default) one read at a time. The same bytes reach
+                    the same CB pages, so the output is the same.
+
             Returns:
                 ttnn.Tensor: Reduced output in TILE_LAYOUT ready for reduce_scatter.
                     Shape: [batch, dispatch_group_size, seq_len, emb_dim]
@@ -77,7 +81,8 @@ void bind_post_combine_reduce(nb::module_& mod) {
         nb::kw_only(),
         nb::arg("expert_dim") = 3,
         nb::arg("output_memory_config") = nb::none(),
-        nb::arg("emb_split") = 1);
+        nb::arg("emb_split") = 1,
+        nb::arg("read_batch") = 0);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::post_combine_reduce::detail

@@ -74,7 +74,7 @@ def test_v41_pcr_split_bit_identical(mesh_device, device_params, T, REAL):
     )
     tt_combine = ttnn.reshape(tt_combine, (1, 1, T, K, H))
 
-    def pcr(split):
+    def pcr(split, batch=0):
         return ttnn.experimental.deepseek_prefill.post_combine_reduce(
             tt_combine,
             ttnn.reshape(tt_scores, (1, 1, T, K, 1)),
@@ -83,6 +83,7 @@ def test_v41_pcr_split_bit_identical(mesh_device, device_params, T, REAL):
             expert_dim=3,
             output_memory_config=ttnn.DRAM_MEMORY_CONFIG,
             emb_split=split,
+            read_batch=batch,
         )
 
     def host_of(t):
@@ -91,25 +92,32 @@ def test_v41_pcr_split_bit_identical(mesh_device, device_params, T, REAL):
     base = host_of(pcr(1))
     again = host_of(pcr(1))
     split = host_of(pcr(5))
+    batched = {cfg: host_of(pcr(*cfg)) for cfg in ((1, 1), (5, 1))}
+    for cfg, outs in batched.items():
+        for chip, (b, o) in enumerate(zip(base, outs)):
+            assert torch.equal(
+                o, b
+            ), f"chip {chip}: split {cfg[0]} read_batch 1 differs at {int((o != b).sum())} elements"
     for chip, (b, a, s) in enumerate(zip(base, again, split)):
         assert not torch.isnan(b).any(), f"chip {chip}: NaN in the unsplit sum"
         assert torch.equal(a, b), f"chip {chip}: the unsplit op is not deterministic"
         assert torch.equal(s, b), f"chip {chip}: emb_split 5 differs at {int((s != b).sum())} of {s.numel()} elements"
+    cfgs = ((1, 0), (5, 0), (1, 1), (5, 1))
     timings = {}
-    for n in (1, 5):
-        pcr(n)
+    for n in cfgs:
+        pcr(*n)
         ttnn.synchronize_device(mesh_device)
         t0 = time.perf_counter()
         for _ in range(ITERS):
-            pcr(n)
+            pcr(*n)
         ttnn.synchronize_device(mesh_device)
         timings[n] = (time.perf_counter() - t0) / ITERS * 1e6
     traced = {}
-    for n in (1, 5):
+    for n in cfgs:
         outs = []
         tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
         for _ in range(ITERS):
-            outs.append(pcr(n))
+            outs.append(pcr(*n))
         ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
         ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)
         ttnn.synchronize_device(mesh_device)
@@ -124,6 +132,8 @@ def test_v41_pcr_split_bit_identical(mesh_device, device_params, T, REAL):
         for t in outs:
             ttnn.deallocate(t)
     logger.info(
-        f"post_combine_reduce T={T} REAL={REAL}: eager us a call, split 1 {timings[1]:.1f}, split 5 {timings[5]:.1f}; "
-        f"traced us a call, split 1 {traced[1]:.1f}, split 5 {traced[5]:.1f}"
+        f"post_combine_reduce T={T} REAL={REAL} (split, read_batch): eager us a call "
+        + ", ".join(f"{k} {v:.1f}" for k, v in timings.items())
+        + "; traced us a call "
+        + ", ".join(f"{k} {v:.1f}" for k, v in traced.items())
     )

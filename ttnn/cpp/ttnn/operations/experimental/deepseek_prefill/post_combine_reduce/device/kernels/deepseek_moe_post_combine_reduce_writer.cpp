@@ -39,6 +39,8 @@ constexpr bool use_dispatch_table_skip =
 // output tiles of a 32-token block this core writes (emb_dim_out_tiles unsplit; its part's under emb_split)
 constexpr uint32_t out_tiles_per_core =
     get_compile_time_arg_val(indices_accessor_args.next_compile_time_args_offset() + 1);
+// post_combine_reduce's read_batch: a token's num_experts weights issued together and waited on once
+constexpr bool read_batch = get_compile_time_arg_val(indices_accessor_args.next_compile_time_args_offset() + 2) != 0;
 
 constexpr uint32_t TOKENS_PER_CHUNK = 32;
 
@@ -142,6 +144,30 @@ void kernel_main() {
                 }
             }
 
+            if constexpr (read_batch) {
+                // the same pages as the loop below, filled for the whole token and waited on once
+                cb_weights.reserve_back(num_experts);
+                const uint32_t base = cb_weights.get_write_ptr();
+                for (uint32_t expert_idx = 0; expert_idx < num_experts; ++expert_idx) {
+                    const uint32_t dst = base + expert_idx * weight_tile_size;
+                    bool zero = false;
+                    if constexpr (use_dispatch_table_skip) {
+                        zero = !has_local && expert_idx == num_experts - 1;
+                    }
+                    if (zero) {
+                        volatile tt_l1_ptr uint32_t* ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
+                        for (uint32_t w = 0; w < weight_tile_size / sizeof(uint32_t); w++) {
+                            ptr[w] = 0;
+                        }
+                    } else {
+                        uint32_t weight_page_idx = global_token_idx * num_experts + expert_idx;
+                        noc_async_read(weight_addrg.get_noc_addr(weight_page_idx), dst, weight_tile_size);
+                    }
+                }
+                noc_async_read_barrier();
+                cb_weights.push_back(num_experts);
+                continue;
+            }
             for (uint32_t expert_idx = 0; expert_idx < num_experts; ++expert_idx) {
                 cb_weights.reserve_back(1);
 
