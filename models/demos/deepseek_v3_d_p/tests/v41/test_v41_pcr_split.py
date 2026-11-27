@@ -9,7 +9,10 @@ bit, on the decode MoE's tile.
 off rows (the slot's expert outside the chip's dispatch group) hold NaN, random bf16 scores, random indices with the
 first ``REAL`` rows real and the rest the sentinel, the production dispatch table. Bar: every chip's output equal to
 the unsplit op's (``torch.equal`` on the bf16 values; the split changes only which core computes an element), for
-splits 5 (1,024 columns a core) and 1 against itself on a second call (determinism). Both splits are timed eagerly.
+splits 5 (1,024 columns a core) and 1 against itself on a second call (determinism). Both splits are timed eagerly
+and, since an eager call on the 32-chip mesh is host-dispatch bound (~170 us whatever the split),
+traced: ``ITERS`` calls captured once and replayed, wall over
+calls, the device's time a call.
 
 Run: pytest models/demos/deepseek_v3_d_p/tests/v41/test_v41_pcr_split.py -k fabric2d-mesh-4x8
 """
@@ -40,8 +43,8 @@ def _replicated(mesh_device, host, dtype, layout=ttnn.ROW_MAJOR_LAYOUT):
     )
 
 
-@pytest.mark.parametrize("mesh_device, device_params", galaxy_meshes(), indirect=True)
-@pytest.mark.parametrize("T, REAL", [(64, 8), (64, 64), (32, 8)])
+@pytest.mark.parametrize("mesh_device, device_params", galaxy_meshes(trace_region_size=64 * 1024 * 1024), indirect=True)
+@pytest.mark.parametrize("T, REAL", [(64, 4), (64, 8), (64, 64), (32, 8)])
 def test_v41_pcr_split_bit_identical(mesh_device, device_params, T, REAL):
     sp, tp = tuple(mesh_device.shape)
     torch.manual_seed(13 + T + REAL)
@@ -101,6 +104,26 @@ def test_v41_pcr_split_bit_identical(mesh_device, device_params, T, REAL):
             pcr(n)
         ttnn.synchronize_device(mesh_device)
         timings[n] = (time.perf_counter() - t0) / ITERS * 1e6
+    traced = {}
+    for n in (1, 5):
+        outs = []
+        tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+        for _ in range(ITERS):
+            outs.append(pcr(n))
+        ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+        ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh_device)
+        walls = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)
+            ttnn.synchronize_device(mesh_device)
+            walls.append(time.perf_counter() - t0)
+        traced[n] = sorted(walls)[len(walls) // 2] / ITERS * 1e6
+        ttnn.release_trace(mesh_device, tid)
+        for t in outs:
+            ttnn.deallocate(t)
     logger.info(
-        f"post_combine_reduce T={T} REAL={REAL}: eager us a call, split 1 {timings[1]:.1f}, split 5 {timings[5]:.1f}"
+        f"post_combine_reduce T={T} REAL={REAL}: eager us a call, split 1 {timings[1]:.1f}, split 5 {timings[5]:.1f}; "
+        f"traced us a call, split 1 {traced[1]:.1f}, split 5 {traced[5]:.1f}"
     )
