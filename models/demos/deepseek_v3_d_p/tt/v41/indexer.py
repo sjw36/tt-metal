@@ -69,7 +69,12 @@ CANDIDATE_ONE_ROW = os.environ.get("V41_DECODE_CANDIDATE_ROW", "tile") == "one"
 # V41_DECODE_INDEX_ORDER (for an exact order): the order a
 # length-bounded dense top-k returns its selection in (``_topk``'s ``order``): ``off`` (the default) as the bound
 # alone gives it, ``replay`` / ``merge`` the full-width call's order (``topk_large_indices``' ``tail_order`` 1 / 2)
-INDEX_ORDER = {"off": 0, "replay": 1, "merge": 2}[os.environ.get("V41_DECODE_INDEX_ORDER", "off")]
+# ``mergeN`` (N 1 to 64): ``merge`` with at most N trailing chunks (tail_order N + 2)
+_ORDER = os.environ.get("V41_DECODE_INDEX_ORDER", "off")
+INDEX_ORDER = {"off": 0, "replay": 1, "merge": 2}.get(_ORDER)
+if INDEX_ORDER is None:
+    assert _ORDER[:5] == "merge" and 1 <= int(_ORDER[5:]) <= 64, _ORDER
+    INDEX_ORDER = int(_ORDER[5:]) + 2
 # TT_V41_PREFILL_INDEX_BOUND=1: in generic mode the ratio-1
 # candidate source selects over its unmasked score when its selection runs through the candidate blocks (the long
 # buckets): ``segment_max`` writes -inf for the segments past the row's pin and ``gather_runs`` for the gathered
