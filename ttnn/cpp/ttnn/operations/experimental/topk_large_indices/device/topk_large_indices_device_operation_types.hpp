@@ -40,6 +40,14 @@ struct operation_attributes_t {
     std::optional<uint32_t> valid_length;
     // Constant added to valid_length_tensor[0] on-device. Included in the program hash.
     uint32_t valid_length_offset{0};
+    // Full-width order for a valid_length_tensor bound (0 = off, today's bounded scan). The Classic body merges
+    // unstamped, so a full-width row's trailing all -inf chunks permute equal survivors at every merge; a bounded
+    // scan that skips them returns the same set in another order. 1 ("replay"): the reader writes -inf chunks to
+    // L1 for every chunk past the bound and compute processes them exactly as the full width does, so the output
+    // is the full-width call's bit for bit; only the DRAM reads of those chunks are saved. 2 ("merge"): those
+    // chunks skip the copy's sort and index stamp and run only the merge and rebuild, which is what moves the
+    // finite survivors; their -inf lanes come back as the sentinel either way. Hashed (a compile arg).
+    uint32_t tail_order{0};
 };
 
 struct tensor_args_t {

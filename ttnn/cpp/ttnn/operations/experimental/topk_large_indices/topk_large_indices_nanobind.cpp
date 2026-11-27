@@ -78,7 +78,8 @@ void bind_topk_large_indices(nb::module_& mod) {
         nb::arg("valid_length_offset") = 0,
         nb::arg("subdevice_id") = nb::none(),
         nb::arg("sub_core_grids") = nb::none(),
-        nb::arg("valid_end_tensor") = nb::none());
+        nb::arg("valid_end_tensor") = nb::none(),
+        nb::arg("tail_order") = 0);
 }
 
 }  // namespace ttnn::operations::experimental::topk_large_indices::detail

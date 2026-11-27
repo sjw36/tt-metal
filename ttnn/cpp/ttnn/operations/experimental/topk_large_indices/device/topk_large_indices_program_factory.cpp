@@ -231,6 +231,11 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
     // one flag now, and the kernel reads presence from the common arg's VALUE (0 = uncapped).
     const bool has_vend = tensor_args.has_valid_end_metadata();
     interleaved_accessor_args(has_vend ? *tensor_args.valid_end_tensor : input).append_to(reader_compile_args);
+    // tail_order: the reader writes -inf chunks to L1 past the bound (after every accessor block, so no earlier
+    // offset moves).
+    const bool classic = compute_body_mode(k, input.logical_shape()[-1]) == ComputeBodyMode::Classic;
+    const uint32_t tail_order = classic ? operation_attributes.tail_order : 0u;  // the fused bodies' order is total
+    reader_compile_args.push_back(tail_order);
 
     auto reader_kernel = tt::tt_metal::CreateKernel(
         program,
@@ -242,6 +247,7 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
     std::vector<uint32_t> compute_compile_args = {cb_in, cb_indices, llk_k, static_cast<uint32_t>(body_mode)};
     compute_compile_args.push_back(has_meta ? 1u : 0u);
     compute_compile_args.push_back(has_meta ? cb_meta : 0u);
+    compute_compile_args.push_back(tail_order);
     auto compute_kernel = tt::tt_metal::CreateKernel(
         program,
         "ttnn/cpp/ttnn/operations/experimental/topk_large_indices/device/kernels/compute.cpp",

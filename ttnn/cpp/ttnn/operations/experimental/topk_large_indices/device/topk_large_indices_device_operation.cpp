@@ -121,6 +121,13 @@ void validate_runtime_args(const operation_attributes_t& attrs, const tensor_arg
         TT_FATAL(
             attrs.valid_length_offset == 0, "topk_large_indices: valid_length_offset requires valid_length_tensor");
     }
+    TT_FATAL(attrs.tail_order <= 2, "topk_large_indices tail_order {} must be 0, 1 or 2", attrs.tail_order);
+    TT_FATAL(
+        attrs.tail_order == 0 || tensor_args.has_valid_length_metadata(),
+        "topk_large_indices: tail_order requires valid_length_tensor (it orders a device-read bound)");
+    TT_FATAL(
+        attrs.tail_order == 0 || !tensor_args.has_valid_end_metadata(),
+        "topk_large_indices: tail_order with valid_end_tensor is not supported");
     if (tensor_args.has_valid_end_metadata()) {
         TT_FATAL(
             tensor_args.has_valid_length_metadata(),
@@ -184,6 +191,7 @@ ttsl::hash::hash_t TopkLargeIndicesDeviceOperation::compute_program_hash(
         // bound's on/off, read from the common arg -- so one captured program serves partial and full chunks.
         tensor_args.has_valid_end_metadata(),
         attrs.valid_length_offset,
+        attrs.tail_order,  // a reader and compute compile arg
         attrs.k,
         attrs.resolved_worker_core_grid,
         input.dtype(),
@@ -223,7 +231,8 @@ TopkLargeIndicesDeviceOperation::invoke(
     uint32_t valid_length_offset,
     const std::optional<tt::tt_metal::SubDeviceId>& subdevice_id,
     const std::optional<CoreRangeSet>& sub_core_grid,
-    const std::optional<Tensor>& valid_end_tensor) {
+    const std::optional<Tensor>& valid_end_tensor,
+    uint32_t tail_order) {
     TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "topk_large_indices input must be on device");
     auto* device = input_tensor.device();
     TT_FATAL(device != nullptr, "topk_large_indices input must have a device");
@@ -258,7 +267,8 @@ TopkLargeIndicesDeviceOperation::invoke(
             .subdevice_manager_id = subdevice_manager_id,
             .resolved_worker_core_grid = resolved_worker_core_grid,
             .valid_length = valid_length,
-            .valid_length_offset = valid_length_offset},
+            .valid_length_offset = valid_length_offset,
+            .tail_order = tail_order},
         tensor_args_t{
             .input_tensor = input_tensor,
             .valid_length_tensor = valid_length_tensor,
@@ -277,7 +287,8 @@ Tensor topk_large_indices(
     uint32_t valid_length_offset,
     const std::optional<tt::tt_metal::SubDeviceId>& subdevice_id,
     const std::optional<CoreRangeSet>& sub_core_grid,
-    const std::optional<Tensor>& valid_end_tensor) {
+    const std::optional<Tensor>& valid_end_tensor,
+    uint32_t tail_order) {
     auto [operation_attributes, tensor_args] =
         operations::experimental::topk_large_indices::TopkLargeIndicesDeviceOperation::invoke(
             input_tensor,
@@ -287,7 +298,8 @@ Tensor topk_large_indices(
             valid_length_offset,
             subdevice_id,
             sub_core_grid,
-            valid_end_tensor);
+            valid_end_tensor,
+            tail_order);
     return ttnn::device_operation::launch<
         operations::experimental::topk_large_indices::TopkLargeIndicesDeviceOperation>(
         operation_attributes, tensor_args);

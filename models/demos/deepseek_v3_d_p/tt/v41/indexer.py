@@ -66,6 +66,10 @@ SUBSET_TOPK_MIN_WIDTH = 1 << 15
 # V41_DECODE_CANDIDATE_ROW: ``one`` ranks a candidate source's in-block rows of one user as
 # that one row (``_select_rows_in_blocks``) instead of a tile padded with -inf rows; ``tile`` (the default): as before
 CANDIDATE_ONE_ROW = os.environ.get("V41_DECODE_CANDIDATE_ROW", "tile") == "one"
+# V41_DECODE_INDEX_ORDER (for an exact order): the order a
+# length-bounded dense top-k returns its selection in (``_topk``'s ``order``): ``off`` (the default) as the bound
+# alone gives it, ``replay`` / ``merge`` the full-width call's order (``topk_large_indices``' ``tail_order`` 1 / 2)
+INDEX_ORDER = {"off": 0, "replay": 1, "merge": 2}[os.environ.get("V41_DECODE_INDEX_ORDER", "off")]
 # TT_V41_PREFILL_INDEX_BOUND=1: in generic mode the ratio-1
 # candidate source selects over its unmasked score when its selection runs through the candidate blocks (the long
 # buckets): ``segment_max`` writes -inf for the segments past the row's pin and ``gather_runs`` for the gathered
@@ -175,16 +179,21 @@ def _gather_cols(t, index):
     return ttnn.concat(parts, dim=-1)
 
 
-def _topk(score, k: int, length=None):
+def _topk(score, k: int, length=None, order: int | None = None):
     """Row-major bf16 ``score`` [1, 1, R, W] -> [1, 1, R, k] uint32 row-major indices (``topk_large_indices``).
     ``length``: a 1-element uint32 row-major DRAM page holding a newest column; every row then scans its first
     ``length[0] + 1`` columns alone, read on device (``valid_length_tensor``: one capture serves every length), the
-    unscanned lanes returned as the sentinel (V41_DECODE_INDEX_BOUND)."""
+    unscanned lanes returned as the sentinel (V41_DECODE_INDEX_BOUND).
+    ``order``: the bound's ``tail_order`` (default ``V41_DECODE_INDEX_ORDER``: ``off`` 0, today's bounded order;
+    ``replay`` 1, the full-width call's order bit for bit; ``merge`` 2, the same order through the merges only)."""
     k_pad = _round_up(max(k, TOPK_MIN), TOPK_ALIGN)
     if length is None:
         idx = ttnn.experimental.topk_large_indices(score, k=k_pad)
     else:
-        idx = ttnn.experimental.topk_large_indices(score, k=k_pad, valid_length_tensor=length, valid_length_offset=1)
+        order = INDEX_ORDER if order is None else order
+        idx = ttnn.experimental.topk_large_indices(
+            score, k=k_pad, valid_length_tensor=length, valid_length_offset=1, tail_order=order
+        )
     return idx if k_pad == k else ttnn.slice(idx, [0, 0, 0, 0], [1, 1, score.shape[2], k])
 
 

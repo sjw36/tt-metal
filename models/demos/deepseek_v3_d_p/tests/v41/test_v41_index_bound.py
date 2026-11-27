@@ -83,6 +83,33 @@ def test_v41_index_bound_sentinel_newest_scans_full_width(device):
     assert torch.equal(bounded, full)
 
 
+@pytest.mark.parametrize("order", [1, 2])
+@pytest.mark.parametrize("width", [2592, 8352, 33280, 133152, 225312, 266272])
+@pytest.mark.parametrize("seed,levels", [(0, 7), (1, 64), (2, 4096)])
+def test_v41_index_bound_ordered_topk_is_the_full_width(device, width, seed, levels, order):
+    """The exact order (``tail_order`` 1 and 2): the bounded top-k equals the full-width top-k of the masked score bit
+    for bit, indices in order, on every row whose visible count is at most the bound's (row u included), at widths of
+    one chunk group (2,592, 8,352) and of the Classic body (33,280 and up), ties at three score granularities, visible
+    counts below and above k, short and long."""
+    visible = _visible(width, seed)
+    score = _score(width, visible, seed, levels)
+    tt_score = ttnn.from_torch(score, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    full = ttnn.to_torch(_topk(tt_score, K)).to(torch.int64) & 0xFFFFFFFF
+    newest = torch.tensor(visible, dtype=torch.int32).view(1, 1, 1, ROWS) - 1
+    page = ttnn.from_torch(
+        newest, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    checked = 0
+    for u in range(ROWS):
+        length = ttnn.slice(page, [0, 0, 0, u], [1, 1, 1, u + 1])
+        bounded = ttnn.to_torch(_topk(tt_score, K, length, order)).to(torch.int64) & 0xFFFFFFFF
+        for r in range(ROWS):
+            if visible[r] <= visible[u]:
+                assert torch.equal(bounded[0, 0, r], full[0, 0, r]), (width, seed, order, u, r, visible[u], visible[r])
+                checked += 1
+    assert checked >= ROWS
+
+
 def _bf16_bits(t: torch.Tensor) -> torch.Tensor:
     return t.to(torch.bfloat16).contiguous().view(torch.int16)
 

@@ -36,6 +36,9 @@ void kernel_main() {
     // Real-token-end block, appended after the accessor above so those offsets are untouched.
     constexpr uint32_t vend_args_base = meta_args.next_compile_time_args_offset();
     constexpr auto vend_args = TensorAccessorArgs<vend_args_base>();
+    // tail_order (the factory's last reader compile arg): after a row's bounded chunks, one -inf chunk written to L1
+    // for every chunk of the full row past the bound, so compute merges what the full-width call merges.
+    constexpr uint32_t tail_order = get_compile_time_arg_val(vend_args.next_compile_time_args_offset());
 
     const auto input = TensorAccessor(input_args, src_addr, input_page_bytes);
     const uint32_t input_width = input_page_bytes / element_bytes;
@@ -105,6 +108,18 @@ void kernel_main() {
             }
             noc.async_read_barrier();
             input_cb.push_back(tiles_per_chunk);
+        }
+        if constexpr (tail_order != 0) {
+            const uint32_t full_chunks = (input_width + llk_k - 1) / llk_k;
+            for (uint32_t chunk = bounds.num_chunks; chunk < full_chunks; ++chunk) {
+                input_cb.reserve_back(tiles_per_chunk);
+                volatile tt_l1_ptr uint32_t* fill =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(input_cb.get_write_ptr());
+                for (uint32_t w = 0; w < chunk_bytes / sizeof(uint32_t); ++w) {
+                    fill[w] = 0xFF80FF80u;  // two bf16 -inf
+                }
+                input_cb.push_back(tiles_per_chunk);
+            }
         }
     }
 }

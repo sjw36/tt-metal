@@ -141,6 +141,39 @@ FORCE_INLINE void reduce_classic_row(CircularBuffer& input, uint32_t num_chunks,
     }
 }
 
+// tail_order: the Classic reduction of a bounded row continued over the full row's trailing chunks, which the
+// reader writes as -inf. Mode 1 processes them exactly as the full width does (bit for bit by construction); mode 2
+// copies them and runs only the merge and rebuild (no index stamp, no local sort: an all -inf chunk is sorted in any
+// order, and its lanes only ever win where the survivor holds -inf, which mark_neginf turns into the sentinel).
+template <uint32_t K, uint32_t TailOrder>
+FORCE_INLINE void reduce_classic_row_full(
+    CircularBuffer& input, uint32_t num_chunks, uint32_t tail_elements, uint32_t full_chunks) {
+    constexpr uint32_t tiles_per_sequence = (K + elements_per_tile - 1) / elements_per_tile;
+    constexpr uint32_t survivor_slot = 0;
+    constexpr uint32_t incoming_slot = 2 * tiles_per_sequence;
+    // The full row's shape decides the branch, as in reduce_classic_row on the full width.
+    const auto active = [&](uint32_t chunk) { return chunk + 1 == num_chunks ? tail_elements : K; };
+
+    topk_xl_separate_indices_row_major_init_static<0, 0>();
+    // a bounded chunk's lanes past its read elements are the tail path's -inf, the full row's masked values
+    sort_classic_chunk<K>(input, survivor_slot, active(0), false);
+    if (full_chunks == 1) {
+        topk_xl_init<K, false>();
+        topk_xl_rebuild<K, false>(survivor_slot, false);
+        return;
+    }
+    for (uint32_t chunk = 1; chunk < full_chunks; ++chunk) {
+        if (TailOrder == 2 && chunk >= num_chunks) {
+            copy_chunk<K>(input, incoming_slot, K);
+        } else {
+            sort_classic_chunk<K>(input, incoming_slot, chunk < num_chunks ? active(chunk) : K, true);
+        }
+        topk_xl_init<K, false>();
+        topk_xl_merge<K, false>(survivor_slot);
+        topk_xl_rebuild<K, false>(survivor_slot, false);
+    }
+}
+
 template <uint32_t K>
 FORCE_INLINE void reduce_fused_row(CircularBuffer& input, uint32_t num_chunks, uint32_t tail_elements) {
     constexpr uint32_t tiles_per_sequence = (K + elements_per_tile - 1) / elements_per_tile;
@@ -250,6 +283,7 @@ void kernel_main() {
     constexpr auto body_mode = static_cast<ComputeBodyMode>(get_compile_time_arg_val(3));
     constexpr bool valid_length_from_metadata = get_compile_time_arg_val(4) != 0;
     constexpr uint32_t meta_cb = get_compile_time_arg_val(5);
+    constexpr uint32_t tail_order = get_compile_time_arg_val(6);
 
     static_assert(K == 512 || K == 1024 || K == 2048, "K must be 512, 1024, or 2048");
     static_assert(
@@ -287,6 +321,9 @@ void kernel_main() {
             reduce_segmented_row<K>(input, num_chunks, tail_elements);
         } else if constexpr (body_mode == ComputeBodyMode::FusedEndToEnd) {
             reduce_fused_row<K>(input, num_chunks, tail_elements);
+        } else if constexpr (tail_order != 0) {
+            // search_len is the host's (the full width) in metadata mode: the full row's chunk count
+            reduce_classic_row_full<K, tail_order>(input, num_chunks, tail_elements, (search_len + K - 1) / K);
         } else {
             reduce_classic_row<K>(input, num_chunks, tail_elements);
         }
