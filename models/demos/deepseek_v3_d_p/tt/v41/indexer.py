@@ -72,6 +72,9 @@ CANDIDATE_ONE_ROW = os.environ.get("V41_DECODE_CANDIDATE_ROW", "tile") == "one"
 # ``mergeN`` (N 1 to 64): ``merge`` with at most N trailing chunks (tail_order N + 2)
 _ORDER = os.environ.get("V41_DECODE_INDEX_ORDER", "off")
 INDEX_ORDER = {"off": 0, "replay": 1, "merge": 2}.get(_ORDER)
+# V41_DECODE_CANDIDATE_BATCH: ``users`` scores and ranks every user's candidate
+# rows in one call each (``select_users_in_blocks``); ``user`` (the default) one user at a time
+CANDIDATE_BATCH = os.environ.get("V41_DECODE_CANDIDATE_BATCH", "user") == "users"
 if INDEX_ORDER is None:
     assert _ORDER[:5] == "merge" and 1 <= int(_ORDER[5:]) <= 64, _ORDER
     INDEX_ORDER = int(_ORDER[5:]) + 2
@@ -486,6 +489,63 @@ class TtV41Indexer(LightweightModule):
         q_n, w_n = ttnn.concat([q_u] * n, dim=2), ttnn.concat([w_u] * n, dim=2)
         pin_n = ttnn.concat([pin_u] * n, dim=3)
         return self._select_rows_in_blocks(q_n, w_n, blocks, pin_n, ids_u, rows, block_base, k)
+
+    def select_users_in_blocks(self, q_rm, w_rm, blocks, newest, ids, users: int, rows: int, slot: int, k: int):
+        """``select_user_in_blocks`` for users 0 to ``users`` - 1 at once (V41_DECODE_CANDIDATE_BATCH=users)
+        -> one [1, 1, 1, k] selection a
+        user, each bit for bit the per-user call's. User u's rows are laid out exactly as the per-user call lays them
+        (ROWS rows of its query, its K blocks split K / ROWS a row), stacked: one ``candidate_scores`` call over
+        users x ROWS rows, block_base 0, each user's block ids and pins moved by its slot's first block (``slot`` rows
+        a user: ``u * slot / 8`` blocks; the sentinel kept), so every row reads the same pages and masks at the same
+        rows as before. Then one top-k over the users' rows (each row its user's K x 8 scores, as the per-user call
+        ranks them in row 0; the top-k ranks every row on its own) and the ids mapped back through each user's own
+        published ids."""
+        assert self.uses_candidates and self.ratio == 1
+        block = self.config.CANDIDATE_BLOCK_SIZE
+        n = q_rm.shape[2]
+        q_all, w_all, pin_all, ids_all, ids_own = [], [], [], [], []
+        for u in range(users):
+            row = [0, 0, u, 0]
+            q_u = ttnn.slice(q_rm, row, [1, 1, u + 1, q_rm.shape[3]])
+            w_u = ttnn.slice(w_rm, row, [1, 1, u + 1, w_rm.shape[3]])
+            ids_u = ids[u] if ids[u].shape[2] == 1 else ttnn.slice(ids[u], row, [1, 1, u + 1, ids[u].shape[3]])
+            pin_u = newest if newest.shape[3] == 1 else ttnn.slice(newest, [0, 0, 0, u], [1, 1, 1, u + 1])
+            q_all.append(ttnn.concat([q_u] * n, dim=2))
+            w_all.append(ttnn.concat([w_u] * n, dim=2))
+            pin_all.append(ttnn.concat([pin_u] * n, dim=3))
+            per = ids_u.shape[3] // n
+            assert per * n == ids_u.shape[3] and (per * block) % 32 == 0, (tuple(ids_u.shape), n)
+            ids_own.append(ids_u)
+            ids_all.append(ttnn.reshape(ids_u, [1, 1, n, per]))
+        q_n, w_n = ttnn.concat(q_all, dim=2), ttnn.concat(w_all, dim=2)
+        ids_t = ttnn.to_layout(ttnn.concat(ids_all, dim=2), ttnn.TILE_LAYOUT)  # [1, 1, users * n, per]
+        pin_t = ttnn.to_layout(ttnn.concat(pin_all, dim=3), ttnn.TILE_LAYOUT)  # [1, 1, 1, users * n]
+        # each row's slot offset (block pages for the ids, rows for the pin) as a constant of the shape
+        ids_base = self._split_const(
+            "cand_batch_ids",
+            (users * n, per),
+            lambda: (torch.arange(users * n) // n * (slot // block))
+            .view(-1, 1)
+            .expand(users * n, per)
+            .reshape(1, 1, users * n, per)
+            .to(torch.int32),
+        )
+        pin_base = self._split_const(
+            "cand_batch_pin",
+            (1, users * n),
+            lambda: (torch.arange(users * n) // n * slot).view(1, 1, 1, users * n).to(torch.int32),
+        )
+        ids_off = ttnn.to_layout(_keep_sentinel(_u32(ttnn.add(ids_t, ids_base)), ids_t), ttnn.ROW_MAJOR_LAYOUT)
+        pin_off = ttnn.to_layout(_keep_sentinel(_u32(ttnn.add(pin_t, pin_base)), pin_t), ttnn.ROW_MAJOR_LAYOUT)
+        scores = candidate_scores(q_n, w_n, blocks, ids_off, pin_off, 0, users * slot)  # [1, 1, users * n, per * 8]
+        rows_u = ttnn.reshape(scores, [1, 1, users, n * per * block])  # row u: user u's K x 8 scores, in order
+        ids_u = ttnn.concat(ids_own, dim=2)  # [1, 1, users, K]
+        pad = _round_up(users, 32) - users
+        if pad:
+            rows_u = ttnn.pad(rows_u, [(0, 0), (0, 0), (0, pad), (0, 0)], float("-inf"))
+            ids_u = ttnn.concat([ids_u] + [ids_own[0]] * pad, dim=2)
+        picks = self._topk_in_rows(rows_u, ids_u, k)  # [1, 1, users + pad, k]
+        return [ttnn.slice(picks, [0, 0, u, 0], [1, 1, u + 1, k]) for u in range(users)]
 
     def select_live_in_blocks(self, q_n, w_n, blocks, pin_n, ids_u, base_page, rows: int, k: int):
         """``select_user_in_blocks`` for the one-live-row capture: the live user's query and

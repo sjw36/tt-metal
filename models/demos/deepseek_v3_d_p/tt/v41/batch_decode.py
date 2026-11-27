@@ -47,7 +47,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.exact_sampler import MODE as SAMPLER_MO
 from models.demos.deepseek_v3_d_p.tt.v41.exact_sampler import PACKED, ExactDraws
 from models.demos.deepseek_v3_d_p.tt.v41.flash_sdpa import FlashSdpa
 from models.demos.deepseek_v3_d_p.tt.v41.head_layout import o_heads, q_heads
-from models.demos.deepseek_v3_d_p.tt.v41.indexer import CandidateBlocks, DecodePins, TtV41Indexer
+from models.demos.deepseek_v3_d_p.tt.v41.indexer import CANDIDATE_BATCH, CandidateBlocks, DecodePins, TtV41Indexer
 from models.demos.deepseek_v3_d_p.tt.v41.indexer_kernels import range_scores
 from models.demos.deepseek_v3_d_p.tt.v41.layout import TP_AXIS
 from models.demos.deepseek_v3_d_p.tt.v41.moe import TtV41Moe
@@ -1381,7 +1381,30 @@ class TtV41BatchDecoder(TtV41Decoder):
         )
         single = self.single_query
         q_rm, w_rm = indexer.decode_query(q, w) if in_blocks or single else (None, None)
+        batched = None
+        if (
+            CANDIDATE_BATCH
+            and in_blocks
+            and not single
+            and all(candidates[u].ids is not None for u in range(self.users))
+        ):
+            # V41_DECODE_CANDIDATE_BATCH=users: every user's candidate rows in one scorer call and one top-k (package
+            # C4), each user's selection the per-user call's bit for bit
+            batched = indexer.select_users_in_blocks(
+                q_rm,
+                w_rm,
+                blocks_of,
+                pins.newest,
+                [candidates[u].ids for u in range(self.users)],
+                self.users,
+                cap,
+                cap + 32,
+                cfg.INDEX_TOPK,
+            )
         for u in range(self.users):
+            if batched is not None:
+                parts.append(batched[u])
+                continue
             # Row u is the user's; the other rows' selections (and pins) are other users' queries against this
             # user's keys, discarded
             mine = candidates[u] if candidates is not None else None
