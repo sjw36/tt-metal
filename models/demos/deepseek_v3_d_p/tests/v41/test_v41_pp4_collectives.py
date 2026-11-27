@@ -27,6 +27,12 @@ Timing, all isolated (nothing else in flight) and on the stage's own child mesh:
 
 V41_PP4_CC_TOPOLOGY=linear forces Linear on both axes (legal on either fabric), so the row-pair geometry can be
 measured with the declared layout's algorithm; ``fabric`` (default) is what the model issues.
+
+``tp_reduce_scatter_legacy`` is the decode MoE's
+own TP reduce-scatter as ``TtReduceModule`` issues it after ``post_combine_reduce``: ``ttnn.reduce_scatter(x, dim=-1,
+cluster_axis=TP, num_links, topology)`` with the model's links and the fabric's TP topology. It takes the same input
+as ``tp_reduce_scatter`` (the same seed), so the two records' ``sha`` say whether ``V41_DECODE_MOE_RS=minimal`` is bit
+for bit the legacy program's sum.
 """
 
 import hashlib
@@ -53,7 +59,7 @@ from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import (
     save_json,
 )
 from models.demos.deepseek_v3_d_p.tt.v41.ccl import V41Collectives
-from models.demos.deepseek_v3_d_p.tt.v41.layout import SP_AXIS
+from models.demos.deepseek_v3_d_p.tt.v41.layout import SP_AXIS, TP_AXIS
 
 ROWS = [int(r) for r in os.environ.get("V41_PP4_CC_ROWS", "32,2560").split(",") if r.strip()]
 STAGE_LIST = [int(s) for s in os.environ.get("V41_PP4_CC_STAGES", "0,1,2,3").split(",") if s.strip()]
@@ -90,7 +96,7 @@ def shards(t: Any) -> list[torch.Tensor]:
 
 def make_input(stage: Any, case: str, rows: int, seed: int) -> tuple[Any, torch.Tensor]:
     """A different shard a chip: the host tensor [1, 1, rows * SP, width * TP] sharded rows over SP, columns over TP."""
-    width = W if case == "tp_reduce_scatter" or case == "tp_all_reduce" else W // TP
+    width = W if case.startswith("tp_reduce_scatter") or case == "tp_all_reduce" else W // TP
     g = torch.Generator().manual_seed(seed)
     host = torch.randn(1, 1, rows * SP, width * TP, generator=g).to(torch.bfloat16)
     t = ttnn.from_torch(
@@ -109,6 +115,8 @@ def call(coll: V41Collectives, case: str, x: Any) -> Any:
         return coll.tp_all_gather(x, dim=3)
     if case == "tp_reduce_scatter":
         return coll.tp_reduce_scatter(x, dim=3)
+    if case == "tp_reduce_scatter_legacy":
+        return ttnn.reduce_scatter(x, dim=-1, cluster_axis=TP_AXIS, num_links=coll.num_links, topology=coll.tp_topology)
     if case == "tp_all_reduce":
         return coll.tp_all_reduce(x)
     if case == "sp_all_gather":
@@ -138,7 +146,7 @@ def expected(case: str, host: torch.Tensor, rows: int) -> list[torch.Tensor]:
                 out.append(torch.cat([block(rr, c) for rr in range(SP)], dim=2))
             else:
                 total = sum(block(r, cc).float() for cc in range(TP))  # [1, 1, rows, W]
-                if case == "tp_reduce_scatter":
+                if case.startswith("tp_reduce_scatter"):
                     q = W // TP
                     out.append(total[:, :, :, c * q : (c + 1) * q])
                 else:
@@ -231,7 +239,10 @@ def test_v41_pp4_collectives(mesh_device: Any, device_params: Any) -> None:
             result.setdefault("topology", {})[s] = {"sp": str(coll.sp_topology), "tp": str(coll.tp_topology)}
             for rows in ROWS:
                 for k, case in enumerate(CASES):
-                    rec = measure(stage, coll, case, rows, seed=1000 * rows + k)
+                    # the legacy reduce-scatter reads the minimal one's input (its seed), so their sha compare
+                    base = "tp_reduce_scatter" if case == "tp_reduce_scatter_legacy" else case
+                    seed = 1000 * rows + (CASES.index(base) if base in CASES else k)
+                    rec = measure(stage, coll, case, rows, seed=seed)
                     rec.update(
                         stage=s,
                         devices=list(stage.get_device_ids()),
