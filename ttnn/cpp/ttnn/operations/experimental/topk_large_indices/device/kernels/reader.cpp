@@ -111,8 +111,8 @@ void kernel_main() {
         }
         if constexpr (tail_order != 0) {
             uint32_t full_chunks = (input_width + llk_k - 1) / llk_k;
-            if constexpr (tail_order >= 3) {  // at most tail_order - 2 trailing chunks
-                full_chunks = std::min(full_chunks, bounds.num_chunks + (tail_order - 2));
+            if constexpr (tail_order >= 3) {  // the trailing chunks modulo tail_order - 2
+                full_chunks = bounds.num_chunks + (full_chunks - bounds.num_chunks) % (tail_order - 2);
             }
             for (uint32_t chunk = bounds.num_chunks; chunk < full_chunks; ++chunk) {
                 input_cb.reserve_back(tiles_per_chunk);
