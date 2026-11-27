@@ -83,7 +83,7 @@ def test_v41_index_bound_sentinel_newest_scans_full_width(device):
     assert torch.equal(bounded, full)
 
 
-@pytest.mark.parametrize("order", [1, 2, 3, 4, 6, 10])
+@pytest.mark.parametrize("order", [1, 2, 18, 34, 50, 66])
 @pytest.mark.parametrize("width", [2592, 8352, 33280, 133152, 225312, 266272])
 @pytest.mark.parametrize("seed,levels", [(0, 7), (1, 64), (2, 4096)])
 def test_v41_index_bound_ordered_topk_is_the_full_width(device, width, seed, levels, order):
