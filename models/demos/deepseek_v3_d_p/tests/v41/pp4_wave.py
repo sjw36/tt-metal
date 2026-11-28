@@ -105,6 +105,14 @@ class _WaveClock:
 
 WAVE_CLOCK = _WaveClock(WAVE_TIMES) if WAVE_TIMES else None
 
+# V41_PP4_WAVE_PREP=ahead (default inline: as
+# before) builds the next wave's host chunks (token ids, the Engram hash, row gather and shards: tokens only) right
+# after this wave's replays are issued, while the devices run, instead of in the next wave's issue loop before each
+# stage's replay. Each stage's generators are advanced in the same order, one chunk earlier; no device call is
+# added, removed or moved (the staging writes stay in the issue loop).
+PREP_AHEAD = os.environ.get("V41_PP4_WAVE_PREP", "inline") == "ahead"
+assert os.environ.get("V41_PP4_WAVE_PREP", "inline") in ("inline", "ahead"), "V41_PP4_WAVE_PREP: inline or ahead"
+
 
 class PrefillWave:
     """The captures and the schedule of the served prefill wave over ``pipe`` (the module docstring)."""
@@ -330,6 +338,7 @@ class PrefillWave:
         items = [(r, c) for r in range(len(prompts)) for c in range(chunks[r])]
         waves = len(items) + n - 1
         current: list[Any] = [None] * n  # the host chunk each stage runs this wave
+        ahead: list[Any] = [None] * n  # V41_PP4_WAVE_PREP=ahead: each stage's host chunk for the next wave
         logits: list = [None] * len(prompts)
         rows: list = []
         wave_s, done_s = [], []
@@ -353,11 +362,18 @@ class PrefillWave:
                     mark(f"i{s}")
                     if s == 0 and c == 0:
                         self._reset(0)
-                    host = next(hosts[r][s])
+                    host = ahead[s] if ahead[s] is not None else next(hosts[r][s])
+                    ahead[s] = None
                     mark(f"h{s}")
                     current[s] = host
                     busy[s] = (r, c, self._step(s, host, "replay"))
                     mark(f"r{s}")
+            if PREP_AHEAD:  # the next wave's host chunks, while the devices run this wave's
+                for s in range(n):
+                    i = w + 1 - s
+                    if 0 <= i < len(items):
+                        ahead[s] = next(hosts[items[i][0]][s])
+                mark("P")
             if n - 1 in busy:
                 r, c, (x, pre) = busy[n - 1]
                 host = current[n - 1]
