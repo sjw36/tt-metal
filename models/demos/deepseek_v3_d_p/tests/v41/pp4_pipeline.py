@@ -99,6 +99,10 @@ SCHEDULE = os.environ.get("V41_PP4_SCHEDULE", "serial")
 # under V41_PP4_WAVE_TIMES, and ``Boundary.carry_start`` / ``carry`` mark each pair's drain and end on it. None (the
 # default): nothing is marked. A mark is a host clock read; no device call is added or moved.
 WAVE_CLOCK = None
+# tests/v41/pp4_wave.py sets this False while a wave's carries are issued under
+# V41_PP4_WAVE_CARRY=queued; ``carry`` then starts each pair with no host drain of the receiver. True (the default):
+# as before.
+PREFILL_DRAIN = True
 assert SCHEDULE in ("serial", "microbatch"), f"V41_PP4_SCHEDULE must be serial or microbatch, not {SCHEDULE!r}"
 ROWS = ttnn.TILE_SIZE  # the decode tile
 
@@ -249,7 +253,7 @@ class Boundary:
     def carry(self, name: str, t: Any, kind: str) -> Any:
         """Push ``t`` from the sender stage and return the receiver's tensor (the pair's backing tensor: copy or
         consume it before this pair carries again)."""
-        got = self.carry_finish(self.carry_start(name, t, kind))
+        got = self.carry_finish(self.carry_start(name, t, kind, drain=PREFILL_DRAIN))
         if WAVE_CLOCK is not None:
             WAVE_CLOCK.mark(f"c{self.index}{name}")
         return got

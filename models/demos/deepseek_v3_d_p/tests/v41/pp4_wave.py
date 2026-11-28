@@ -105,6 +105,15 @@ class _WaveClock:
 
 WAVE_CLOCK = _WaveClock(WAVE_TIMES) if WAVE_TIMES else None
 
+# V41_PP4_WAVE_CARRY=queued (default drained: as
+# before) runs the wave's carries with no host drain of the receiver (``Boundary.carry_start(drain=False)``, the
+# decode groups' queued carries, tests/v41/pp4_groups.py; V41_PP4_TICK=queued): the grants, the
+# inbound op and the fences are command-queue work behind each stage's queued chunk, the host does not wait between
+# pairs, and the wave's closing sync of every busy stage is kept. The device ops and their order on each mesh are
+# unchanged.
+CARRY_QUEUED = os.environ.get("V41_PP4_WAVE_CARRY", "drained") == "queued"
+assert os.environ.get("V41_PP4_WAVE_CARRY", "drained") in ("drained", "queued"), "V41_PP4_WAVE_CARRY: drained or queued"
+
 # V41_PP4_WAVE_PREP=ahead (default inline: as
 # before) builds the next wave's host chunks (token ids, the Engram hash, row gather and shards: tokens only) right
 # after this wave's replays are issued, while the devices run, instead of in the next wave's issue loop before each
@@ -353,6 +362,8 @@ class PrefillWave:
             if clock is not None:
                 clock.begin()
                 pp4_pipeline.WAVE_CLOCK = clock
+            if CARRY_QUEUED:
+                pp4_pipeline.PREFILL_DRAIN = False
             mark = clock.mark if clock is not None else (lambda tag: None)
             busy: dict[int, tuple] = {}
             for s in range(n):  # issue: every busy stage's replay, not awaited
@@ -405,6 +416,7 @@ class PrefillWave:
                     if c == chunks[r] - 1 and on_stage_done is not None:
                         on_stage_done(r, b)
                         mark(f"j{b}")
+            pp4_pipeline.PREFILL_DRAIN = True
             mark("S<")
             for s in busy:
                 ttnn.synchronize_device(self.stages[s].mesh_device)
