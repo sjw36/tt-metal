@@ -95,6 +95,12 @@ assert READ in ("logits", "argmax"), f"V41_PP4_READ must be logits or argmax, no
 # The same ops on the same data either way; ``decode()`` (the serial schedule) is unchanged.
 READ_AT = os.environ.get("V41_PP4_READ_AT", "finish")
 assert READ_AT in ("finish", "launch"), f"V41_PP4_READ_AT must be finish or launch, not {READ_AT!r}"
+# V41_PP4_STAGE_MASKS: ``read`` builds a
+# stage step's per-ratio index masks lazily, the first time an index source reads one (``bd._LazyMasks``); ``all``
+# (the default) builds every ratio's mask the stage's pool holds, as before. The declared V41_DECODE_STAGE_MASKS=read
+# is read by ``DecodeStep._forward`` only, never by this stage decoder's ``_forward``.
+STAGE_MASKS = os.environ.get("V41_PP4_STAGE_MASKS", "all")
+assert STAGE_MASKS in ("all", "read"), f"V41_PP4_STAGE_MASKS must be all or read, not {STAGE_MASKS!r}"
 
 
 def _empty(candidates) -> bool:
@@ -325,7 +331,15 @@ class StageDecoder(TtV41BatchDecoder):
         else:
             self.inputs = self.buffers
         self._neg_sin = {}
-        masks = {ratio: None if self.single_query else self._mask(ratio) for ratio in self.iota}
+        if self.single_query:
+            masks = {ratio: None for ratio in self.iota}
+        elif STAGE_MASKS == "read":
+            # V41_PP4_STAGE_MASKS=read: a ratio's mask built the first time an index source reads it, as
+            # V41_DECODE_STAGE_MASKS=read does for DecodeStep._forward (bd._LazyMasks); a mask no source of the stage
+            # reads (V41_DECODE_INDEX_MASK=drop, the candidate consumers) costs nothing
+            masks = bd._LazyMasks(self._mask, self.iota)
+        else:
+            masks = {ratio: self._mask(ratio) for ratio in self.iota}
         selection = {}
         if self.is_first:
             h = model.embedding(self.inputs["token"])
