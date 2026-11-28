@@ -94,6 +94,11 @@ PREFILL_STEP_LOG = os.environ.get("V41_PP4_PREFILL_STEP_LOG", "0") == "1"
 assert CROSSING in ("delta", "whole"), f"V41_PP4_CROSSING must be delta or whole, not {CROSSING!r}"
 # V41_PP4_SCHEDULE: ``serial`` (default) or ``microbatch`` (the module docstring, "The schedule")
 SCHEDULE = os.environ.get("V41_PP4_SCHEDULE", "serial")
+# The prefill wave's host timers:
+# tests/v41/pp4_wave.py sets this to its clock while a wave runs
+# under V41_PP4_WAVE_TIMES, and ``Boundary.carry_start`` / ``carry`` mark each pair's drain and end on it. None (the
+# default): nothing is marked. A mark is a host clock read; no device call is added or moved.
+WAVE_CLOCK = None
 assert SCHEDULE in ("serial", "microbatch"), f"V41_PP4_SCHEDULE must be serial or microbatch, not {SCHEDULE!r}"
 ROWS = ttnn.TILE_SIZE  # the decode tile
 
@@ -244,7 +249,10 @@ class Boundary:
     def carry(self, name: str, t: Any, kind: str) -> Any:
         """Push ``t`` from the sender stage and return the receiver's tensor (the pair's backing tensor: copy or
         consume it before this pair carries again)."""
-        return self.carry_finish(self.carry_start(name, t, kind))
+        got = self.carry_finish(self.carry_start(name, t, kind))
+        if WAVE_CLOCK is not None:
+            WAVE_CLOCK.mark(f"c{self.index}{name}")
+        return got
 
     def carry_start(self, name: str, t: Any, kind: str, drain: bool = True) -> tuple:
         """``carry``'s first half: the outbound op, the receiver drained, both leases granted, the inbound op. The
@@ -261,8 +269,13 @@ class Boundary:
         # the receiving stage is drained before its link is granted. Both leases are reclaimed before the host
         # issues anything else, so the next stage's collectives find the links free. Serial, and correct first.
         # Without the drain the receiver's grant is ordered behind its stage's queued work by the queue itself.
+        clock = WAVE_CLOCK
         if drain:
+            if clock is not None:
+                clock.mark(f"d{self.index}{name}<")
             ttnn.synchronize_device(self.receiver)
+            if clock is not None:
+                clock.mark(f"d{self.index}{name}>")
         sender.release_fabric_links()
         receiver.release_fabric_links()
         got = ttnn.experimental.deepseek_prefill.inbound_socket_service_sync(receiver)[0]

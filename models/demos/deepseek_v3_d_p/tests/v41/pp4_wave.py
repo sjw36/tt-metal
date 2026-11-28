@@ -39,6 +39,7 @@ A prompt whose geometries are not all captured is the caller's (``covers``): the
 serial eager prefill after the call's wave has synchronized.
 """
 
+import json
 import os
 import time
 from typing import Any, Callable, Sequence
@@ -46,6 +47,7 @@ from typing import Any, Callable, Sequence
 import torch
 from loguru import logger
 
+import models.demos.deepseek_v3_d_p.tests.v41.pp4_pipeline as pp4_pipeline
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41_flash_config import DeepSeekV41FlashConfig as C
 from models.demos.deepseek_v3_d_p.tests.v41.pp4_pipeline import PP4Pipeline
@@ -68,6 +70,40 @@ def _med(v: Sequence[float]) -> float | None:
 # window's waves are not the served wave's wall: the kernel times and the stages' idle are what it is for. The device
 # log's size after each read is logged.
 PROFILE_WAVES = os.environ.get("V41_PP4_PROFILE_WAVES")
+
+# The wave's host timers:
+# V41_PP4_WAVE_TIMES=<path> (unset by default: nothing here changes)
+# appends one JSON line a wave to <path>: the process's run, the wave, the busy stages and their items, and the host
+# clock (ms from the wave's start) at each mark: i<s> before stage s's issue, h<s> after its host chunk, r<s> after
+# its staging and replay; H after the head; L< L> around the last chunk's sync of stage 3, Lj after its logits and
+# join; b<b>< at boundary b's start, b<b>r after the receiver's reset, d<b><pair>< and d<b><pair>> around each
+# pair's receiver drain and c<b><pair> after the pair (tests/v41/pp4_pipeline.py), b<b>> after the hand-over,
+# j<b> after the join; S< S> around the closing sync. A mark is a clock read and a list append: no device call is
+# added, removed or moved.
+WAVE_TIMES = os.environ.get("V41_PP4_WAVE_TIMES")
+
+
+class _WaveClock:
+    """V41_PP4_WAVE_TIMES' marks of one wave at a time, a JSON line a wave."""
+
+    def __init__(self, path: str):
+        self.out = open(path, "a", buffering=1)
+        self.t0 = 0.0
+        self.ev: list = []
+
+    def begin(self) -> None:
+        self.ev = []
+        self.t0 = time.perf_counter()
+
+    def mark(self, tag: str) -> None:
+        self.ev.append((tag, round((time.perf_counter() - self.t0) * 1e3, 3)))
+
+    def end(self, run: int, w: int, busy: dict) -> None:
+        rec = {"run": run, "w": w, "busy": {s: list(busy[s][:2]) for s in sorted(busy)}, "ev": self.ev}
+        self.out.write(json.dumps(rec) + "\n")
+
+
+WAVE_CLOCK = _WaveClock(WAVE_TIMES) if WAVE_TIMES else None
 
 
 class PrefillWave:
@@ -304,42 +340,63 @@ class PrefillWave:
             if win and w == win[1]:
                 self._profile_read(f"before wave {w} of run {self.runs} (discard)")
             t0 = time.perf_counter()
+            clock = WAVE_CLOCK
+            if clock is not None:
+                clock.begin()
+                pp4_pipeline.WAVE_CLOCK = clock
+            mark = clock.mark if clock is not None else (lambda tag: None)
             busy: dict[int, tuple] = {}
             for s in range(n):  # issue: every busy stage's replay, not awaited
                 i = w - s
                 if 0 <= i < len(items):
                     r, c = items[i]
+                    mark(f"i{s}")
                     if s == 0 and c == 0:
                         self._reset(0)
                     host = next(hosts[r][s])
+                    mark(f"h{s}")
                     current[s] = host
                     busy[s] = (r, c, self._step(s, host, "replay"))
+                    mark(f"r{s}")
             if n - 1 in busy:
                 r, c, (x, pre) = busy[n - 1]
                 host = current[n - 1]
                 rows += self.pipe._head(self.stages[-1], x, pre, host.start, host.length, int(prompts[r].numel()) - 1)
                 self.states[n - 1].advance(host.length)
+                mark("H")
                 if c == chunks[r] - 1:
                     last = self.stages[-1]
+                    mark("L<")
                     ttnn.synchronize_device(last.mesh_device)
+                    mark("L>")
                     logits[r] = last._logits(rows)  # read now: nothing allocated here may outlive a replay
                     rows = []
                     if on_stage_done is not None:
                         on_stage_done(r, n - 1)
+                    mark("Lj")
             for b in reversed(range(n - 1)):  # carry: in reverse, each stage sends, advances, then receives
                 if b in busy:
                     r, c, (x, pre) = busy[b]
                     host = current[b]
+                    mark(f"b{b}<")
                     if c == 0:
                         self._reset(b + 1)
+                    mark(f"b{b}r")
                     self.states[b].selection = dict(self.selection[(b, (host.start, host.length))])
                     self._hand_over(b, host, x, pre)
                     self.states[b].advance(host.length)
+                    mark(f"b{b}>")
                     if c == chunks[r] - 1 and on_stage_done is not None:
                         on_stage_done(r, b)
+                        mark(f"j{b}")
+            mark("S<")
             for s in busy:
                 ttnn.synchronize_device(self.stages[s].mesh_device)
+            mark("S>")
             wave_s.append(time.perf_counter() - t0)
+            if clock is not None:
+                pp4_pipeline.WAVE_CLOCK = None
+                clock.end(self.runs, w, busy)
             if win and win[1] <= w < win[1] + win[2]:
                 self._profile_read(
                     f"after wave {w} of run {self.runs} (busy {sorted(busy)}, items {[busy[s][:2] for s in sorted(busy)]}, {wave_s[-1]:.4f} s)"
