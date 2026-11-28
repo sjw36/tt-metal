@@ -48,7 +48,13 @@ from models.demos.deepseek_v3_d_p.tt.v41.exact_sampler import PACKED, ExactDraws
 from models.demos.deepseek_v3_d_p.tt.v41.flash_sdpa import FlashSdpa
 from models.demos.deepseek_v3_d_p.tt.v41.head_layout import o_heads, q_heads
 from models.demos.deepseek_v3_d_p.tt.v41.index_rows import INDEX_ROWS, fused_index_rows
-from models.demos.deepseek_v3_d_p.tt.v41.indexer import CANDIDATE_BATCH, CandidateBlocks, DecodePins, TtV41Indexer
+from models.demos.deepseek_v3_d_p.tt.v41.indexer import (
+    CANDIDATE_BATCH,
+    SUBSET_TOPK_MIN_WIDTH,
+    CandidateBlocks,
+    DecodePins,
+    TtV41Indexer,
+)
 from models.demos.deepseek_v3_d_p.tt.v41.indexer_kernels import range_scores
 from models.demos.deepseek_v3_d_p.tt.v41.layout import TP_AXIS
 from models.demos.deepseek_v3_d_p.tt.v41.moe import TtV41Moe
@@ -88,6 +94,37 @@ def c1_place(topk, put_row):
 
 NEG_SIN = os.environ.get("V41_DECODE_NEG_SIN", "layer")
 assert NEG_SIN in ("layer", "once"), NEG_SIN
+# V41_DECODE_SOURCE_BATCH: ``users`` runs the
+# candidate source's superblock selection once for the tile's users (``_index``), each user's row of its own score
+# gathered into one score; ``user`` (the default) once a user, as before
+_SOURCE_BATCH = os.environ.get("V41_DECODE_SOURCE_BATCH", "user")
+assert _SOURCE_BATCH in ("user", "users"), _SOURCE_BATCH
+SOURCE_BATCH = _SOURCE_BATCH == "users"
+
+
+def select_source_users(indexer: TtV41Indexer, scores: list, mask, pins: DecodePins, k: int, seg_bound: bool):
+    """V41_DECODE_SOURCE_BATCH=users: the candidate source's selection for users 0 .. len(scores) - 1 in one chain.
+    ``scores[u]``: user u's score ``[1, 1, ROWS, W]`` bf16 row-major (all tile rows against user u's keys, row u its
+    own; deallocated here); ``mask`` the step's additive ``[1, 1, ROWS, W]`` mask of the source's ratio; ``pins`` the
+    tile's per-row pins. Row u of every score is gathered into row u of one ``[1, 1, ROWS, W]`` score (the rows past
+    the users zero), masked and selected exactly as a per-user call masks and selects its score (``_index``: the same
+    programs on the same shapes, each working row by row) -> (the top-k ``[1, 1, ROWS, k]``, row u user u's; the
+    published ``CandidateBlocks``, row u user u's), each row the per-user call's row u bit for bit."""
+    users = len(scores)
+    rows = []
+    for u, score in enumerate(scores):
+        rows.append(ttnn.slice(score, [0, 0, u, 0], [1, 1, u + 1, score.shape[3]]))
+        ttnn.deallocate(score)
+    score = ttnn.concat(rows, dim=2) if users > 1 else rows[0]
+    if users > 1:
+        for r in rows:
+            ttnn.deallocate(r)
+    if users < ROWS:
+        padded = ttnn.pad(score, [(0, 0), (0, 0), (0, ROWS - users), (0, 0)], 0.0)
+        ttnn.deallocate(score)
+        score = padded
+    score = ttnn.to_layout(ttnn.add(ttnn.to_layout(score, ttnn.TILE_LAYOUT), mask), ttnn.ROW_MAJOR_LAYOUT)
+    return indexer.select(score, pins, 0, k, None, seg_bound=seg_bound)
 
 
 def _dram_rows(t) -> bool:
@@ -1428,6 +1465,44 @@ class TtV41BatchDecoder(TtV41Decoder):
                 cap + 32,
                 cfg.INDEX_TOPK,
             )
+        bound = self.index_bound in ("topk", "score", "all")
+        score_bound = self.index_bound == "all" or (self.index_bound == "score" and not indexer.is_candidate_source)
+        in_superblocks = (
+            indexer.is_candidate_source and (cap + 32) // cfg.CANDIDATE_BLOCK_SIZE > cfg.CANDIDATE_TOPK_BLOCKS
+        )
+        # past SUBSET_TOPK_MIN_WIDTH the candidate source's top-k runs in its published blocks, unbounded; below it the
+        # dense top-k takes the user's own bound (``length``), which one call for every user cannot carry
+        if SOURCE_BATCH and in_superblocks and cap + 32 > SUBSET_TOPK_MIN_WIDTH and not single and not in_blocks:
+            # V41_DECODE_SOURCE_BATCH=users:
+            # the candidate source's selection once for the tile's users instead of once a user. Each user's score is
+            # the per-user call's (all 32 tile rows against user u's keys); its row u is gathered into row u of one
+            # 32-row score (rows past the users zero), which is masked and selected by the same programs on the same
+            # shapes as a per-user call, every one of them row by row: row u of the selection and of the published
+            # ids is the per-user call's row u, bit for bit
+            scores = []
+            for u in range(self.users):
+                length = ttnn.slice(pins.newest, [0, 0, 0, u], [1, 1, 1, u + 1]) if bound else None
+                bounded_score = {"kv_len_tensor": length, "kv_len_offset": 1} if score_bound else {}
+                scores.append(
+                    ttnn.experimental.indexer_score_dsa(
+                        q,
+                        k,
+                        w,
+                        chunk_start_idx=cap,
+                        seq_shard_axes=[],
+                        program_config=config,
+                        cache_batch_idx=u,
+                        **bounded_score,
+                    )
+                )
+            mask = masks[cfg.compress_ratio(source)]
+            topk, blocks = select_source_users(indexer, scores, mask, pins, cfg.INDEX_TOPK, score_bound)
+            for u in range(self.users):
+                published[u] = blocks
+            if self.users < ROWS:
+                mine = ttnn.slice(topk, [0, 0, 0, 0], [1, 1, self.users, topk.shape[3]])
+                return ttnn.concat([mine, self.pad_topk], dim=2), published
+            return topk, published
         for u in range(self.users):
             if batched is not None:
                 parts.append(batched[u])
