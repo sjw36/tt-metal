@@ -105,6 +105,11 @@ GROUPS_LEN = int(os.environ.get("V41_PP4_GEN_GROUPS_LEN", 1028))
 GROUPS_LONG = int(os.environ.get("V41_PP4_GEN_GROUPS_LONG", 0))
 GROUPS_EARLY = int(os.environ.get("V41_PP4_GEN_GROUPS_EARLY", 6))
 GROUPS_STEPS = int(os.environ.get("V41_PP4_GEN_GROUPS_STEPS", 12))
+# V41_PP4_GEN_GROUPS_STRIDE=n (unset or 0: the prompts lie end
+# to end as before): the i-th prompt starts at i x n tokens into the book, so 36 prompts of 65,539 tokens fit the
+# book's 189,261 by overlapping (n under 3,533); every prompt is still distinct (its offset), and so are its
+# continuation and its decode rows
+GROUPS_STRIDE = int(os.environ.get("V41_PP4_GEN_GROUPS_STRIDE", 0))
 GROUPS_DEPTH = 4
 # With
 # the generator's TT_V41_PP4_SAMPLE_ON_DEVICE=1 the driver's decode calls carry the plugin's device sampling_params
@@ -244,6 +249,8 @@ def test_v41_pp4_generator(mesh_device, device_params):
     }
     if GROUPS_RUN:
         need = (GROUPS_N + 4) * (GROUPS_LEN + GROUPS_STEPS + 2) + GROUPS_LONG + 64
+        if GROUPS_STRIDE:
+            need = (GROUPS_N + 3) * GROUPS_STRIDE + max(GROUPS_LEN, GROUPS_LONG) + GROUPS_STEPS + 2 + 64
         _groups_contract(gen, orc.text_tokens(need)[0], result, mesh_device)
         return
     if WAVE:
@@ -759,7 +766,7 @@ def _groups_contract(gen, text, result, mesh_device):
         starts, a = [], 0
         for n in lens:
             starts.append(a)
-            a += n + GROUPS_STEPS + 2
+            a += GROUPS_STRIDE if GROUPS_STRIDE else n + GROUPS_STEPS + 2
         prompts = {101 + i: text[st : st + n].clone() for i, (st, n) in enumerate(zip(starts, lens))}
         cont = {
             101 + i: text[st + n : st + n + GROUPS_STEPS + 2].clone() for i, (st, n) in enumerate(zip(starts, lens))

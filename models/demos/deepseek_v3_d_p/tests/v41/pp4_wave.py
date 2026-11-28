@@ -39,6 +39,7 @@ A prompt whose geometries are not all captured is the caller's (``covers``): the
 serial eager prefill after the call's wave has synchronized.
 """
 
+import os
 import time
 from typing import Any, Callable, Sequence
 
@@ -56,6 +57,17 @@ from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceCo
 def _med(v: Sequence[float]) -> float | None:
     v = sorted(v)
     return v[len(v) // 2] if v else None
+
+
+# The device profiler in a window of prefill waves:
+# V41_PP4_PROFILE_WAVES=<call>:<first>:<count> (unset by default: nothing here
+# changes) needs TT_METAL_DEVICE_PROFILER=1. In the <call>-th ``run`` of this process (from 1), every stage's mesh is
+# synchronized and read once before wave <first> (the discard read: it empties the per-core buffers), then after each
+# of waves <first> to <first> + <count> - 1, and nowhere else: the waves' programs, every stage, are read whole. As
+# V41_PP4_PROFILE_TICKS (tests/v41/pp4_groups.py) for decode ticks; a read drains the wave, so the
+# window's waves are not the served wave's wall: the kernel times and the stages' idle are what it is for. The device
+# log's size after each read is logged.
+PROFILE_WAVES = os.environ.get("V41_PP4_PROFILE_WAVES")
 
 
 class PrefillWave:
@@ -80,6 +92,28 @@ class PrefillWave:
         self.carry: dict[tuple, dict] = {}
         self.prepared: set[int] = set()  # prompt lengths ``prepare`` ran
         self.last: dict = {}
+        self.runs = 0  # V41_PP4_PROFILE_WAVES: this process's calls of ``run``
+        self.profile_window = None
+        if PROFILE_WAVES:
+            assert os.environ.get("TT_METAL_DEVICE_PROFILER") == "1", "V41_PP4_PROFILE_WAVES needs the device profiler"
+            self.profile_window = tuple(int(x) for x in PROFILE_WAVES.split(":"))
+            assert len(self.profile_window) == 3 and min(self.profile_window) >= 0, PROFILE_WAVES
+            logger.info(
+                f"PP4 profile wave window: run {self.profile_window[0]}, waves {self.profile_window[1]} to "
+                f"{self.profile_window[1] + self.profile_window[2] - 1}, read before and after each"
+            )
+
+    def _profile_read(self, what: str) -> None:
+        t0 = time.perf_counter()
+        for st in self.stages:
+            ttnn.synchronize_device(st.mesh_device)
+        for st in self.stages:
+            ttnn.ReadDeviceProfiler(st.mesh_device)
+        log = os.path.join(os.environ.get("TT_METAL_PROFILER_DIR", ""), ".logs", "profile_log_device.csv")
+        size = os.path.getsize(log) if os.path.exists(log) else None
+        logger.info(
+            f"PP4 profile wave window: read {what} in {time.perf_counter() - t0:.2f} s; device log bytes {size}"
+        )
 
     # ------------------------------------------------------------------ geometry
     def geometries(self, n: int) -> list[tuple[int, int]]:
@@ -264,7 +298,11 @@ class PrefillWave:
         rows: list = []
         wave_s, done_s = [], []
         t_start = time.perf_counter()
+        self.runs += 1
+        win = self.profile_window if self.profile_window and self.profile_window[0] == self.runs else None
         for w in range(waves):
+            if win and w == win[1]:
+                self._profile_read(f"before wave {w} of run {self.runs} (discard)")
             t0 = time.perf_counter()
             busy: dict[int, tuple] = {}
             for s in range(n):  # issue: every busy stage's replay, not awaited
@@ -302,6 +340,10 @@ class PrefillWave:
             for s in busy:
                 ttnn.synchronize_device(self.stages[s].mesh_device)
             wave_s.append(time.perf_counter() - t0)
+            if win and win[1] <= w < win[1] + win[2]:
+                self._profile_read(
+                    f"after wave {w} of run {self.runs} (busy {sorted(busy)}, items {[busy[s][:2] for s in sorted(busy)]}, {wave_s[-1]:.4f} s)"
+                )
             done_s.append(time.perf_counter() - t_start)
         for r, per in enumerate(hosts):  # every stage consumed exactly its chunks
             for s, gen in enumerate(per):
