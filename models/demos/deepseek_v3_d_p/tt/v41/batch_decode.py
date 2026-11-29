@@ -107,22 +107,22 @@ def select_source_users(indexer: TtV41Indexer, scores: list, mask, pins: DecodeP
     ``scores[u]``: user u's score ``[1, 1, ROWS, W]`` bf16 row-major (all tile rows against user u's keys, row u its
     own; deallocated here); ``mask`` the step's additive ``[1, 1, ROWS, W]`` mask of the source's ratio; ``pins`` the
     tile's per-row pins. Row u of every score is gathered into row u of one ``[1, 1, ROWS, W]`` score (the rows past
-    the users zero), masked and selected exactly as a per-user call masks and selects its score (``_index``: the same
-    programs on the same shapes, each working row by row) -> (the top-k ``[1, 1, ROWS, k]``, row u user u's; the
-    published ``CandidateBlocks``, row u user u's), each row the per-user call's row u bit for bit."""
+    the users are the last user's score's own rows there, never read), masked and selected exactly as a per-user call
+    masks and selects its score (``_index``: the same programs on the same shapes, each working row by row) -> (the
+    top-k ``[1, 1, ROWS, k]``, row u user u's; the published ``CandidateBlocks``, row u user u's), each row the
+    per-user call's row u bit for bit. (The rows past the users are not a ``ttnn.pad``: its row-major factory holds a
+    whole row in L1 and refuses the 450,560 pool's 901,184-byte rows.)"""
     users = len(scores)
-    rows = []
-    for u, score in enumerate(scores):
-        rows.append(ttnn.slice(score, [0, 0, u, 0], [1, 1, u + 1, score.shape[3]]))
+    width = scores[0].shape[3]
+    rows = [ttnn.slice(score, [0, 0, u, 0], [1, 1, u + 1, width]) for u, score in enumerate(scores)]
+    if users < ROWS:
+        rows.append(ttnn.slice(scores[-1], [0, 0, users, 0], [1, 1, ROWS, width]))
+    for score in scores:
         ttnn.deallocate(score)
-    score = ttnn.concat(rows, dim=2) if users > 1 else rows[0]
-    if users > 1:
+    score = ttnn.concat(rows, dim=2) if len(rows) > 1 else rows[0]
+    if len(rows) > 1:
         for r in rows:
             ttnn.deallocate(r)
-    if users < ROWS:
-        padded = ttnn.pad(score, [(0, 0), (0, 0), (0, ROWS - users), (0, 0)], 0.0)
-        ttnn.deallocate(score)
-        score = padded
     score = ttnn.to_layout(ttnn.add(ttnn.to_layout(score, ttnn.TILE_LAYOUT), mask), ttnn.ROW_MAJOR_LAYOUT)
     return indexer.select(score, pins, 0, k, None, seg_bound=seg_bound)
 

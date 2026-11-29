@@ -8,7 +8,8 @@ for every user u, exactly the per-user call's row u: the top-k (indices in order
 The per-user call is ``TtV41BatchDecoder._index``'s for the candidate source past CANDIDATE_TOPK_BLOCKS blocks a slot:
 user u's 32-row score (every tile row against u's keys), Tilize, the step's additive mask, Untilize, then
 ``TtV41Indexer.select`` with the tile's per-row pins (``DecodePins``) and ``seg_bound`` (V41_DECODE_INDEX_BOUND=all),
-row u kept. Here the scores are built on the host at the served pool's ratio-1 width (266,272 columns) with ties
+row u kept. Here the scores are built on the host at the served pool's ratio-1 width (266,272 columns; and the
+450,560 pool's 450,592, whose rows a row-major ttnn.pad cannot hold in L1), for 4 and for 16 users, with ties
 (values quantized to a few levels), negative zeros, and finite garbage past each user's visible count (the columns
 the bounded scorer does not write), each user's 31 other rows different garbage; the mask and the pins as the step
 builds them (-inf at and past each row's visible count; newest = visible - 1, the sentinel for an idle row)."""
@@ -23,13 +24,17 @@ from models.demos.deepseek_v3_d_p.tt.v41.decode import ROWS
 from models.demos.deepseek_v3_d_p.tt.v41.indexer import DecodePins, TtV41Indexer
 
 WIDTH = 266240 + 32  # the served pool's source-20 slot plus its pad tile
+WIDTH_450 = 450560 + 32  # the 450,560 pool's
 SENTINEL = 0xFFFFFFFF
+# case -> (score width, every user's visible count): 4 users a rank as the served 8-row step, 16 as the harness's 32
 CASES = {
-    "1k": [1028, 1029, 700, 1500],
-    "16k": [16388, 16389, 16000, 17000],
-    "64k": [65539, 65540, 60000, 65536],
-    "long": [200000, 199999, 150000, 266000],
-    "mixed": [1028, 65539, 16388, 266240],
+    "1k": (WIDTH, [1028, 1029, 700, 1500]),
+    "16k": (WIDTH, [16388, 16389, 16000, 17000]),
+    "64k": (WIDTH, [65539, 65540, 60000, 65536]),
+    "long": (WIDTH, [200000, 199999, 150000, 266000]),
+    "mixed": (WIDTH, [1028, 65539, 16388, 266240]),
+    "16users": (WIDTH, [1028 + 997 * i for i in range(15)] + [266240]),
+    "450k-16users": (WIDTH_450, [1028 + 30011 * i for i in range(15)] + [450560]),
 }
 
 
@@ -40,12 +45,12 @@ def _indexer(device):
     return ind
 
 
-def _score(u: int, visible: int, seed: int, levels: int) -> torch.Tensor:
+def _score(u: int, visible: int, seed: int, levels: int, width: int) -> torch.Tensor:
     g = torch.Generator().manual_seed(1000 * seed + u)
-    s = torch.randint(0, levels, (1, 1, ROWS, WIDTH), generator=g).float() / levels - 0.25
+    s = torch.randint(0, levels, (1, 1, ROWS, width), generator=g).float() / levels - 0.25
     s = torch.where(s == 0, torch.tensor(-0.0), s)  # negative zeros where the level is zero
-    stale = torch.randn((1, 1, 1, WIDTH), generator=g) * 50  # the unwritten columns: finite garbage
-    cols = torch.arange(WIDTH).view(1, 1, 1, -1)
+    stale = torch.randn((1, 1, 1, width), generator=g) * 50  # the unwritten columns: finite garbage
+    cols = torch.arange(width).view(1, 1, 1, -1)
     row_u = torch.where(cols >= visible, stale, s[:, :, u : u + 1])
     s[:, :, u : u + 1] = row_u
     return s.to(torch.bfloat16)
@@ -59,11 +64,11 @@ def _u32(t) -> torch.Tensor:
 @pytest.mark.parametrize("seed,levels", [(0, 8), (1, 4096)])
 @pytest.mark.parametrize("seg_bound", [True, False])
 def test_v41_source_batch_matches_per_user(device, case, seed, levels, seg_bound):
-    vis_users = CASES[case]
+    width, vis_users = CASES[case]
     users = len(vis_users)
     visible = vis_users + [0] * (ROWS - users)
     ind = _indexer(device)
-    cols = torch.arange(WIDTH).view(1, 1, 1, -1)
+    cols = torch.arange(width).view(1, 1, 1, -1)
     mask = torch.where(cols >= torch.tensor(visible).view(1, 1, ROWS, 1), float("-inf"), 0.0).to(torch.bfloat16)
     mask = ttnn.from_torch(mask, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     newest = torch.tensor([v - 1 if v else -1 for v in visible], dtype=torch.int32).view(1, 1, 1, ROWS)
@@ -71,7 +76,7 @@ def test_v41_source_batch_matches_per_user(device, case, seed, levels, seg_bound
         newest, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
     )
     pins = DecodePins(page)
-    host = [_score(u, vis_users[u], seed, levels) for u in range(users)]
+    host = [_score(u, vis_users[u], seed, levels, width) for u in range(users)]
 
     def dev(s):
         return ttnn.from_torch(
