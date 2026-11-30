@@ -169,18 +169,22 @@ def test_sk_qkv(mesh_device, device_params):
     med = lambda n: [result[f"{n}_{r}"]["median"] for r in (1, 2)]
     result["saved_us"] = round(min(med("reference_us")) - max(med("sk_qkv_us")), 1)
     result["saved_late_us"] = round(min(med("reference_us")) - max(med("sk_qkv_late_us")), 1)
-    # the hub's phase timestamps of one untraced call a form, cycles from the program's start, every chip
+    # the hub's phase timestamps, cycles from the hub reader's start, every chip: the last traced call of each form
+    # (an eager call's cross-chip launch skew inflates the exchange)
     names = ["row_mcast", "partials_in", "exchange_done", "stats_in", "r_mcast", "qr_in", "wqb_row_mcast", "hub_wqb_in"]
     for label, m in (("early", sk), ("late", sk_late)):
-        for t in m(xq):
-            ttnn.deallocate(t)
-        ttnn.synchronize_device(sub)
         chips = []
         for d in ttnn.get_device_tensors(m.timer):
             v = ttnn.to_torch(d).flatten().to(torch.int64) & 0xFFFFFFFF
             ts = v[4:13].tolist()
             chips.append([(ts[i + 1] - ts[0]) & 0xFFFFFFFF for i in range(len(names))])
-        result[f"hub_cycles_{label}"] = {n: [c[i] for c in chips] for i, n in enumerate(names)}
+        result[f"hub_cycles_{label}_traced"] = {n: [c[i] for c in chips] for i, n in enumerate(names)}
+    # which reference op is imprecise: the bf16-accumulated ttnn.linear partials against fp32 host partials (TP row 0)
+    for name, w, ws_ in (("wq_a", wq_a, was), ("wkv", wkv, wks)):
+        part = _per_chip(dense(xq, w, 5))
+        truth = [(xs[c].double() @ ws_[c].double()).float() for c in range(tp)]
+        result[f"{name}_linear_partial_vs_host"] = _cmp(part[:tp], truth)
+        result[f"{name}_decode_dense_partial_vs_host"] = _cmp(_per_chip(DecodeDense(w, sub, segments=1)(xq))[:tp], truth)
     logger.info(f"V41_SK_RESULT {json.dumps(result)}")
     out = os.environ.get("V41_SK_OUT")
     if out:

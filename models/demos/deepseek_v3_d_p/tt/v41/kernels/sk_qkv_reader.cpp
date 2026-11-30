@@ -137,6 +137,16 @@ void kernel_main() {
         noc_async_write_multicast(l1, get_noc_multicast_addr(gx0, gy0, gx1, gy1, l1), bytes, GRID_N - 1);
     };
 
+    // the row's stripe first: its reads queue ahead of the weights' (they share the DRAM banks)
+    xbuf.reserve_back(KT);
+    const uint32_t x_l1 = xbuf.get_write_ptr();
+    if (x_sender) {
+        noc_async_read_set_trid(4);
+        for (uint32_t t = x_first; t < x_first + x_count; ++t) {
+            noc_async_read(x.get_noc_addr(t), x_l1 + t * X_TILE, X_TILE);
+        }
+    }
+
     // every weight block this core reads, issued now: the ring holds them all
     wbuf.reserve_back(RING * BLK);
     const uint32_t w_l1 = wbuf.get_write_ptr();
@@ -248,13 +258,7 @@ void kernel_main() {
     }
 
     // phase 1: the row
-    xbuf.reserve_back(KT);
-    const uint32_t x_l1 = xbuf.get_write_ptr();
     if (x_sender) {
-        noc_async_read_set_trid(4);
-        for (uint32_t t = x_first; t < x_first + x_count; ++t) {
-            noc_async_read(x.get_noc_addr(t), x_l1 + t * X_TILE, X_TILE);
-        }
         noc_async_read_barrier_with_trid(4);
         noc_async_write(x_l1 + x_first * X_TILE, get_noc_addr(hub_nx, hub_ny, x_l1 + x_first * X_TILE), x_count * X_TILE);
         noc_async_write_barrier();
