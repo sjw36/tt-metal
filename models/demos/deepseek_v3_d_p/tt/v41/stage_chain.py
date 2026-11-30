@@ -266,3 +266,158 @@ class DenseChain2:
         sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=self.cores, initial_value=0) for i in range(4)]
         ttnn.generic_op([x, *self.ws, y], ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs))
         return y
+
+
+class DenseChainTP:
+    """The inline TP exchange: ``x <- all_gather_TP(x @ W_l[:, this chip's columns])`` for the chain's
+    layers as ONE program a chip, over TP groups of ``tp`` consecutive chips of each mesh row
+    (``kernels/sk_tp_reader.cpp``, ``sk_chain_compute.cpp``, ``sk_tp_writer.cpp``). ``ws`` are mesh tensors whose
+    per-chip shard is that chip's column slice ``[1, 1, D, D / tp]``, bfp8, in DRAM (interleaved or
+    column-sharded); ``x`` is the full row ``[1, 1, 32, D]``, the same on the chips of a group; the output is each
+    chip's last product ``[1, 1, 32, D / tp]``. Core 0 of each chip gathers its chip's part as :class:`DenseChain`
+    does, sends it to the group's other chips over the fabric (2D unicast writes into their core 0's row buffer,
+    then an atomic increment of a global semaphore), waits for theirs, and multicasts the row. Two global
+    semaphores are made here, once, before any capture. ``exchange=False`` is a timing probe: no fabric, a wrong
+    row."""
+
+    RING = 3
+
+    def __init__(self, ws, mesh_device, tp: int = 4, exchange: bool = True, fidelity=ttnn.MathFidelity.HiFi2):
+        shape = tuple(int(d) for d in ws[0].padded_shape)
+        assert len(shape) == 4 and shape[:2] == (1, 1) and shape[2] == shape[3] * tp, (shape, tp)
+        self.col_contig = is_column_sharded(ws[0])
+        for w in ws:
+            assert w.dtype == ttnn.bfloat8_b and w.layout == ttnn.TILE_LAYOUT, (w.dtype, w.layout)
+            assert tuple(int(d) for d in w.padded_shape) == shape and is_column_sharded(w) == self.col_contig
+        self.ws, self.mesh, self.tp, self.exchange, self.LAYERS = ws, mesh_device, tp, exchange, len(ws)
+        self.D = shape[2]
+        self.KT = self.D // _TILE
+        self.NTC = shape[3] // _TILE
+        rows, cols = tuple(mesh_device.shape)
+        assert cols % tp == 0, (cols, tp)
+        self.rows, self.cols = rows, cols
+        self.BLK = max(b for b in (32, 20, 16, 10, 8, 5, 4, 2, 1) if self.KT % b == 0)
+        grid = mesh_device.compute_with_storage_grid_size()
+        self.gx, self.gy = grid.x, grid.y
+        self.n_cores = self.gx * self.gy
+        self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(self.gx - 1, self.gy - 1))])
+        noc = lambda x, y: mesh_device.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
+        self.noc = [noc(i % self.gx, i // self.gx) for i in range(self.n_cores)]
+        c00, c11 = self.noc[0], self.noc[-1]
+        self.rect = [c00.x, c00.y, c11.x, c11.y]
+        self.X_SENDERS = min(self.gy, self.KT)
+        self.units = [[j for j in range(self.NTC) if j % self.n_cores == i] for i in range(self.n_cores)]
+        assert all(self.units[i] for i in range(self.X_SENDERS)), "every row sender owns a column"
+        stripe, extra = divmod(self.KT, self.X_SENDERS)
+        self.x_parts, first = [], 0
+        for i in range(self.n_cores):
+            count = (stripe + (i < extra)) if i < self.X_SENDERS else 0
+            self.x_parts.append((first, count))
+            first += count
+        max_payload = int(ttnn.get_tt_fabric_max_payload_size_bytes())
+        self.PAYLOAD = max(p for p in (4 * X_TILE, 2 * X_TILE, X_TILE) if p <= max_payload and (self.NTC * X_TILE) % p == 0)
+        self.n_owned_max = max(len(u) for u in self.units)
+        all_cores = ttnn.num_cores_to_corerangeset(self.n_cores, grid, row_wise=True)
+        self.gsem_ready = ttnn.create_global_semaphore(mesh_device, all_cores, 0)
+        self.gsem_rx = ttnn.create_global_semaphore(mesh_device, all_cores, 0)
+        self.compute = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True, math_approx_mode=False)
+
+    def _node(self, r, c):
+        n = self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
+        return n, int(n.chip_id), int(n.mesh_id)
+
+    def __call__(self, x):
+        assert x.dtype == ttnn.bfloat16 and x.layout == ttnn.TILE_LAYOUT, (x.dtype, x.layout)
+        assert tuple(int(d) for d in x.padded_shape) == (1, 1, _TILE, self.D), x.padded_shape
+        y = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, _TILE, self.NTC * _TILE]),
+            ttnn.bfloat16,
+            ttnn.TILE_LAYOUT,
+            self.mesh,
+            ttnn.DRAM_MEMORY_CONFIG,
+        )
+        cb_x, cb_w, cb_hdr, cb_out = 0, 1, 2, 16
+        sem_xgo, sem_xready, sem_cnt = 0, 1, 2
+        c0 = self.noc[0]
+        waddrs = [w.buffer_address() for w in self.ws]
+        gready = ttnn.get_global_semaphore_address(self.gsem_ready)
+        grx = ttnn.get_global_semaphore_address(self.gsem_rx)
+        mpd = ttnn.MeshProgramDescriptor()
+        for r in range(self.rows):
+            for col in range(self.cols):
+                g, pos = divmod(col, self.tp)
+                me, _, _ = self._node(r, col)
+                peers = []
+                for q in range(self.tp):
+                    if q != pos:
+                        _, chip, mesh = self._node(r, g * self.tp + q)
+                        peers += [chip, mesh, int(q > pos)]
+                rd, wr, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+                for i in range(self.n_cores):
+                    cx, cy = i % self.gx, i // self.gx
+                    units = self.units[i]
+                    x_first, x_count = self.x_parts[i]
+                    mn = self.noc[i]
+                    rd[cx][cy] = (
+                        [x.buffer_address(), int(i == 0), c0.x, c0.y]
+                        + self.rect
+                        + [sem_xgo, sem_xready, sem_cnt, int(x_count > 0), x_first, x_count, len(units)]
+                        + [pos, gready, grx, mn.x, mn.y]
+                        + peers
+                        + waddrs
+                        + units
+                    )
+                    wr[cx][cy] = [y.buffer_address(), c0.x, c0.y, sem_cnt, len(units), pos * self.NTC] + units
+                    cm[cx][cy] = [len(units)]
+                kernels = [
+                    ttnn.KernelDescriptor(
+                        kernel_source=f"{_KERNELS}/sk_tp_reader.cpp",
+                        core_ranges=self.cores,
+                        compile_time_args=[cb_x, cb_w, cb_hdr, self.KT, self.NTC, self.BLK, self.RING, self.n_cores]
+                        + [self.X_SENDERS, X_TILE, W_TILE, self.LAYERS, int(self.col_contig), self.tp, self.NTC]
+                        + [self.PAYLOAD, int(self.exchange)]
+                        + ttnn.TensorAccessorArgs(x).get_compile_time_args()
+                        + ttnn.TensorAccessorArgs(self.ws[0]).get_compile_time_args(),
+                        runtime_args=rd,
+                        config=ttnn.ReaderConfigDescriptor(),
+                    ),
+                    ttnn.KernelDescriptor(
+                        kernel_source=f"{_KERNELS}/sk_tp_writer.cpp",
+                        core_ranges=self.cores,
+                        compile_time_args=[cb_x, cb_out, X_TILE, self.KT, self.LAYERS]
+                        + ttnn.TensorAccessorArgs(y).get_compile_time_args(),
+                        runtime_args=wr,
+                        config=ttnn.WriterConfigDescriptor(),
+                    ),
+                    ttnn.KernelDescriptor(
+                        kernel_source=f"{_KERNELS}/sk_chain_compute.cpp",
+                        core_ranges=self.cores,
+                        compile_time_args=[cb_x, cb_w, cb_out, self.KT, self.BLK, self.LAYERS],
+                        runtime_args=cm,
+                        config=self.compute,
+                    ),
+                ]
+
+                def cb(index, fmt, pages, page):
+                    f = ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=page)
+                    return ttnn.CBDescriptor(total_size=pages * page, core_ranges=self.cores, format_descriptors=[f])
+
+                cbs = [
+                    cb(cb_x, ttnn.bfloat16, 2 * self.KT, X_TILE),
+                    cb(cb_w, ttnn.bfloat8_b, self.RING * self.BLK, W_TILE),
+                    cb(cb_hdr, ttnn.uint32, 3, 256),  # three fabric packet headers (core 0)
+                    cb(cb_out, ttnn.bfloat16, 2, X_TILE),
+                ]
+                sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=self.cores, initial_value=0) for i in range(3)]
+                prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
+                if self.exchange:
+                    ref = prog.kernels[0].runtime_args[0][0]
+                    for nb_col, has in ((col + 1, pos + 1 < self.tp), (col - 1, pos > 0)):
+                        ref.append(int(has))
+                        if has:
+                            nb, _, _ = self._node(r, nb_col)
+                            ref.extend(ttnn.setup_fabric_connection(me, nb, 0, prog, ttnn.CoreCoord(0, 0)))
+                coord = ttnn.MeshCoordinate(r, col)
+                mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+        ttnn.generic_op([x, *self.ws, y], mpd)
+        return y
