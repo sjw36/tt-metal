@@ -11,7 +11,7 @@
 //
 // compile_time_args = [cb_x, cb_w, cb_xb, cb_sum, cb_scaler, cb_send, cb_recv, cb_hdr, G, KA, NA, KB, NB, NF, BLK,
 //                      RING, GRID_N, X_SENDERS, X_TILE, W_TILE, TP, PAYLOAD, WOB_LATE, cb_info, TIMER_ADDR,
-//                      PROBE_NX, PROBE_NY, WA_LATE, COL_A, COL_B,
+//                      PROBE_NX, PROBE_NY, WA_LATE, COL_A, COL_B, LINKS,
 //                      TensorAccessorArgs(o, wo_a, wo_b)...]
 // runtime args      = [o, wo_a, wo_b addresses, is_hub, is_ghub, hub_nx, hub_ny, ghub_nx, ghub_ny, gr x0 y0 x1 y1
 //                      (the group's rows), x0 y0 x1 y1 (the grid), g, a_col (0xFFFF: none), x_sender, x_first,
@@ -88,7 +88,10 @@ void kernel_main() {
     // 1: the weight is column-sharded (decode_dense.column_memory_config): a block of a column's K tiles is one
     // contiguous request
     constexpr uint32_t COL_A = get_compile_time_arg_val(28), COL_B = get_compile_time_arg_val(29);
-    constexpr auto o_args = TensorAccessorArgs<30>();
+    // fabric links the exchange uses (1 or 2): with 2 the hub holds a second connection a direction and sends
+    // every other packet of a slice over it, each link's packets followed by its own counter increment
+    constexpr uint32_t LINKS = get_compile_time_arg_val(30);
+    constexpr auto o_args = TensorAccessorArgs<31>();
     constexpr auto wa_args = TensorAccessorArgs<o_args.next_compile_time_args_offset()>();
     constexpr auto wb_args = TensorAccessorArgs<wa_args.next_compile_time_args_offset()>();
     constexpr uint32_t NBA = KA / BLK, NBB = KB / BLK;
@@ -207,26 +210,32 @@ void kernel_main() {
     if constexpr (WOB_LATE == 1) {
         issue_wob();
     }
+    if constexpr (WOB_LATE == 3) {
+        if (a_col == SK_NO_COL) {
+            issue_wob();
+        }
+    }
     if (a_col != SK_NO_COL) {
         noc_async_read_barrier_with_trid(1);
         wbuf.push_back(NBA * BLK);
-        if constexpr (WOB_LATE == 2) {
+        if constexpr (WOB_LATE == 2 || WOB_LATE == 3) {
             issue_wob();
         }
     }
     stamp();  // wo_a's column in (owners)
 
     // the hub: fabric opened, "ready" sent
-    FabricConnectionManager fabric;
-    volatile PACKET_HEADER_TYPE* hdr[2] = {nullptr, nullptr};
-    volatile PACKET_HEADER_TYPE* hdr_sem = nullptr;
+    FabricConnectionManager fabric, fabric2;
+    volatile PACKET_HEADER_TYPE* hdr[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};  // [link][fwd ? 0 : 1]
+    volatile PACKET_HEADER_TYPE* hdr_sem[2] = {nullptr, nullptr};
     volatile tt_l1_ptr uint32_t* gsem_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gsem_ready_addr);
     volatile tt_l1_ptr uint32_t* gsem_rx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gsem_rx_addr);
-    auto send = [&](uint32_t q, uint32_t src, uint64_t dst_noc, uint32_t size, bool sem) {
+    auto send = [&](uint32_t q, uint32_t src, uint64_t dst_noc, uint32_t size, bool sem, uint32_t link = 0) {
         const uint32_t chip = get_arg_val<uint32_t>(PEERS + 3 * q), mesh = get_arg_val<uint32_t>(PEERS + 3 * q + 1);
         const bool fwd = get_arg_val<uint32_t>(PEERS + 3 * q + 2) != 0;
-        auto& conn = fwd ? fabric.get_forward_connection() : fabric.get_backward_connection();
-        volatile PACKET_HEADER_TYPE* h = sem ? hdr_sem : hdr[fwd ? 0 : 1];
+        auto& mgr = link ? fabric2 : fabric;
+        auto& conn = fwd ? mgr.get_forward_connection() : mgr.get_backward_connection();
+        volatile PACKET_HEADER_TYPE* h = sem ? hdr_sem[link] : hdr[link][fwd ? 0 : 1];
         fabric_set_unicast_route(h, chip, mesh);
         if (sem) {
             h->to_noc_unicast_atomic_inc(tt::tt_fabric::NocUnicastAtomicIncCommandHeader{dst_noc, 1});
@@ -247,15 +256,24 @@ void kernel_main() {
         size_t arg_idx = NB_ARG + 1 + n_b;
         fabric = FabricConnectionManager::build_from_args<
             FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
+        if constexpr (LINKS == 2) {
+            fabric2 = FabricConnectionManager::build_from_args<
+                FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
+        }
         DataflowBuffer hb(cb_hdr);
-        hb.reserve_back(3);
+        hb.reserve_back(6);
         const uint32_t h0 = hb.get_write_ptr();
-        hb.push_back(3);
+        hb.push_back(6);
         constexpr uint32_t HSZ = (sizeof(PACKET_HEADER_TYPE) + 63) & ~63u;
-        hdr[0] = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0);
-        hdr[1] = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + HSZ);
-        hdr_sem = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + 2 * HSZ);
+        for (uint32_t l = 0; l < 2; ++l) {
+            hdr[l][0] = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + (3 * l) * HSZ);
+            hdr[l][1] = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + (3 * l + 1) * HSZ);
+            hdr_sem[l] = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + (3 * l + 2) * HSZ);
+        }
         fabric.open_finish();
+        if constexpr (LINKS == 2) {
+            fabric2.open_finish();
+        }
         const uint64_t peer_ready = safe_get_noc_addr(hub_nx, hub_ny, gsem_ready_addr, 0);
         for (uint32_t q = 0; q < TP; ++q) {
             if (q != my_pos) {
@@ -302,12 +320,14 @@ void kernel_main() {
             }
             const uint32_t src = send_l1 + (q < my_pos ? q : q - 1) * NF * X_TILE;
             const uint32_t dst = recv_l1 + (my_pos < q ? my_pos : my_pos - 1) * NF * X_TILE;  // on chip q
-            for (uint32_t off = 0; off < NF * X_TILE; off += PAYLOAD) {
-                send(q, src + off, safe_get_noc_addr(hub_nx, hub_ny, dst + off, 0), PAYLOAD, false);
+            for (uint32_t off = 0, k = 0; off < NF * X_TILE; off += PAYLOAD, ++k) {
+                send(q, src + off, safe_get_noc_addr(hub_nx, hub_ny, dst + off, 0), PAYLOAD, false, LINKS == 2 ? (k & 1) : 0);
             }
-            send(q, 0, safe_get_noc_addr(hub_nx, hub_ny, gsem_rx_addr, 0), 0, true);
+            for (uint32_t l = 0; l < LINKS; ++l) {
+                send(q, 0, safe_get_noc_addr(hub_nx, hub_ny, gsem_rx_addr, 0), 0, true, l);
+            }
         }
-        noc_semaphore_wait_min(gsem_rx, TP - 1);
+        noc_semaphore_wait_min(gsem_rx, LINKS * (TP - 1));
         stamp();  // hub: the exchange done
         *go = 3;
         noc_semaphore_set_multicast(get_semaphore(SEM_GO), get_noc_multicast_addr(gx0, gy0, gx1, gy1, get_semaphore(SEM_GO)), GRID_N - 1);
@@ -341,8 +361,11 @@ void kernel_main() {
     }
 
     if (is_hub) {
-        noc_semaphore_inc(get_noc_addr(my_nx, my_ny, gsem_rx_addr), (uint32_t)(0u - (TP - 1)));
+        noc_semaphore_inc(get_noc_addr(my_nx, my_ny, gsem_rx_addr), (uint32_t)(0u - LINKS * (TP - 1)));
         fabric.close();
+        if constexpr (LINKS == 2) {
+            fabric2.close();
+        }
     }
     noc_async_read_set_trid(0);
     noc_async_read_barrier();

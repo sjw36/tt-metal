@@ -296,7 +296,8 @@ class SkOut:
        ``(p0 + p1) + (p2 + p3)`` by chip position in fp32, written bf16 to the output."""
 
     def __init__(
-        self, wo_a, wo_b, mesh_device, tp: int = 4, wob_late=None, fidelity=None, timers=False, wa_late=None
+        self, wo_a, wo_b, mesh_device, tp: int = 4, wob_late=None, fidelity=None, timers=False, wa_late=None,
+        links=None,
     ):
         from models.demos.deepseek_v3_d_p.tt.v41.decode_dense import is_column_sharded
 
@@ -326,12 +327,14 @@ class SkOut:
         noc = lambda x, y: mesh_device.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
         self.noc = [noc(i % self.gx, i // self.gx) for i in range(self.n_cores)]
         self.X_SENDERS = min(self.gx, self.KA)
-        modes = {"early": 0, "row": 1, "balanced": 2}
+        modes = {"early": 0, "row": 1, "balanced": 2, "row_first": 3}
+        self.links = int(os.environ.get("V41_SK_LINKS", 1) if links is None else links)
+        assert self.links in (1, 2), self.links
         mode = os.environ.get("V41_SK_WOB", "row") if wob_late is None else wob_late
         self.wob_late = modes[mode] if isinstance(mode, str) else int(mode)
         wa_mode = os.environ.get("V41_SK_WA", "start") if wa_late is None else wa_late
         self.wa_late = {"start": 0, "row": 1}[wa_mode] if isinstance(wa_mode, str) else int(wa_mode)
-        if self.wob_late == 2:
+        if self.wob_late in (2, 3):
             # wo_b's columns on the cores with no wo_a column first, two each, then one each on the owners;
             # a core's two columns are more than NF apart, so at most one is a final column of this chip
             owner = lambda i: 1 <= i % self.per_group <= self.NA
@@ -393,7 +396,7 @@ class SkOut:
         ct_reader += [self.G, self.KA, self.NA, self.KB, self.NB, self.NF, self.BLK, self.RING, self.n_cores]
         ct_reader += [self.X_SENDERS, X_TILE, W_TILE, self.tp, self.PAYLOAD, self.wob_late, cb_info]
         ct_reader += [self.timer.buffer_address() if self.timer is not None else 0, self.noc[1].x, self.noc[1].y]
-        ct_reader += [self.wa_late] + self.col
+        ct_reader += [self.wa_late] + self.col + [self.links]
         for t in (o, wa, wb):
             ct_reader += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ct_writer = [cb_a8, cb_bo, cb_y, cb_xb, cb_sum, cb_info, X_TILE, self.NA, self.NF, self.tp]
@@ -424,7 +427,7 @@ class SkOut:
             cb(cb_y, bf, 1, X_TILE),
             cb(cb_send, bf, (self.tp - 1) * self.NF, X_TILE, self.hub),
             cb(cb_recv, bf, (self.tp - 1) * self.NF, X_TILE, self.hub),
-            cb(cb_hdr, ttnn.uint32, 3, 256, self.hub),
+            cb(cb_hdr, ttnn.uint32, 6, 256, self.hub),
         ]
         rows_per_group = self.gy // self.G
         mpd = ttnn.MeshProgramDescriptor()
@@ -492,11 +495,12 @@ class SkOut:
                 sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=self.cores, initial_value=0) for s in range(5)]
                 prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
                 ref = prog.kernels[0].runtime_args[0][0]
-                for nb_col, has in ((col + 1, pos + 1 < self.tp), (col - 1, pos > 0)):
-                    ref.append(int(has))
-                    if has:
-                        nb, _, _ = self._node(r, nb_col)
-                        ref.extend(ttnn.setup_fabric_connection(me, nb, 0, prog, ttnn.CoreCoord(0, 0)))
+                for link in range(self.links):  # a connection manager a link
+                    for nb_col, has in ((col + 1, pos + 1 < self.tp), (col - 1, pos > 0)):
+                        ref.append(int(has))
+                        if has:
+                            nb, _, _ = self._node(r, nb_col)
+                            ref.extend(ttnn.setup_fabric_connection(me, nb, link, prog, ttnn.CoreCoord(0, 0)))
                 coord = ttnn.MeshCoordinate(r, col)
                 mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
         ttnn.generic_op([o, wa, wb, y], mpd)
