@@ -496,7 +496,7 @@ def test_v41_pp4_decode(mesh_device, device_params):
         )
         if OUT:
             save_json(OUT, result)
-        assert result["book_top1"] >= 0.9, result["book_top1"]
+        assert FREE or result["book_top1"] >= 0.9, result["book_top1"]  # free-running streams leave the text
         if CHECK:
             assert result["pool_replica_all_equal"], result["pool_replica_checks"]
     except BaseException:
