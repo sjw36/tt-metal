@@ -1,0 +1,244 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""The mHC site's split as ONE program a chip.
+
+``V41_SK_MHC=split`` replaces, on the decode tile, ``_V41Site.split``'s
+
+    fused_project (K split over 20 cores) -> ttnn.sum (the splits) -> all_gather + ttnn.sum (the TP group, gather)
+    -> the rsqrt mix (_stream_mix, coef_rsqrt) -> mhc_split_sinkhorn
+
+(five to six programs a site, two sites a layer) with :class:`SkSplit`, one JIT ``generic_op`` program a chip over the
+stage's TP rows (``MeshProgramDescriptor``). Logical core 0 is the hub; cores 1 .. S run ``fused_project``'s reader and
+compute unchanged on the same K blocks, and send their partial tile to the hub (``kernels/sk_split_writer.cpp``). The
+hub (``kernels/sk_split_hub_{reader,compute}.cpp``, the library's Sinkhorn writer) sums the partials, exchanges the
+chip's sum with the TP group's other hubs over the fabric (one 4 KB unicast a peer), adds the four
+in chip order, applies the rsqrt mix and runs the Sinkhorn (``mhc_split_sinkhorn_compute.cpp``'s matmul form, its
+helpers copied). Outputs: ``pre``, ``post``, ``comb`` as the library op's. Not bit-identical by construction: the
+partial and TP sums are exact fp32 adds in a fixed order where the reference uses ``ttnn.sum``."""
+
+import os
+import struct
+
+import ttnn
+
+SK_MHC = frozenset(p for p in os.environ.get("V41_SK_MHC", "").split(",") if p)
+assert SK_MHC <= {"split"}, SK_MHC
+_KERNELS = "models/demos/deepseek_v3_d_p/tt/v41/kernels"
+_SINKHORN_WRITER = (
+    "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/mhc_split_sinkhorn/device/kernels/dataflow/"
+    "writer_mhc_split_sinkhorn.cpp"
+)
+F_TILE = 4096
+_PROJ_BK, _PROJ_X_BLOCKS = 8, 6  # mhc.py's
+_GSEMS = {}  # mesh id -> (gsem_ready, gsem_rx): made once, before any capture, shared by every SkSplit of the mesh
+
+
+def _f32(v: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", v))[0]
+
+
+class SkSplit:
+    def __init__(self, site, timers: bool = False):
+        self.site, self.mesh = site, site.device
+        self.rows, self.tp = tuple(self.mesh.shape)
+        assert site.tp_factor == self.tp and site.tp_axis == 1, (site.tp_factor, site.tp_axis)
+        fn_T = site.fn_T
+        assert fn_T.dtype == ttnn.float32 and fn_T.layout == ttnn.TILE_LAYOUT
+        self.K = int(fn_T.padded_shape[-2])
+        assert int(fn_T.padded_shape[-1]) == 32 and site.mix_hc < 32, (tuple(fn_T.padded_shape), site.mix_hc)
+        self.KT = self.K // 32
+        self.BK = max(b for b in range(1, _PROJ_BK + 1) if self.KT % b == 0)
+        self.NB = self.KT // self.BK
+        grid = self.mesh.compute_with_storage_grid_size()
+        self.gx, self.gy = grid.x, grid.y
+        self.S = min(self.NB, self.gx * self.gy - 1)  # fused_project's splits at one tile row, the hub beside them
+        self.n_cores = self.S + 1
+        self.cores = ttnn.num_cores_to_corerangeset(self.n_cores, grid, row_wise=True)
+        self.hub = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
+        split_cores = [ttnn.CoreCoord(i % self.gx, i // self.gx) for i in range(1, self.n_cores)]
+        self.splits = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in split_cores])
+        self.split_coords = split_cores
+        self.hub_noc = self.mesh.worker_core_from_logical_core(ttnn.CoreCoord(0, 0))
+        key = id(self.mesh)
+        if key not in _GSEMS:
+            _GSEMS[key] = (
+                ttnn.create_global_semaphore(self.mesh, self.hub, 0),
+                ttnn.create_global_semaphore(self.mesh, self.hub, 0),
+            )
+        self.gsem_ready, self.gsem_rx = _GSEMS[key]
+        self.timer = None
+        if timers:
+            import torch
+
+            self.timer = ttnn.from_torch(
+                torch.zeros(1, 1, 1, 16, dtype=torch.int32),
+                device=self.mesh,
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            )
+
+    def _node(self, r, c):
+        n = self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
+        return n, int(n.chip_id), int(n.mesh_id)
+
+    def __call__(self, x):
+        site = self.site
+        assert x.dtype == ttnn.float32 and x.layout == ttnn.TILE_LAYOUT and not x.memory_config().is_sharded()
+        assert tuple(int(d) for d in x.padded_shape) == (1, 1, 32, self.K), (tuple(x.padded_shape), self.K)
+        n = site.n
+        alloc = lambda w: ttnn.allocate_tensor_on_device(
+            ttnn.Shape([32, w]), ttnn.float32, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
+        )
+        pre, post, comb = alloc(n), alloc(n), alloc(n * n)
+        fn_T, consts = site.fn_T, site.consts
+        # CBs on every core of the program (the same L1 addresses everywhere: the split cores write the hub's cb_p)
+        cb_x, cb_xsq, cb_w, cb_const, cb_mix, cb_hi, cb_lo = 0, 1, 2, 3, 4, 5, 6  # mhc.py's projection
+        cb_p, cb_s, cb_t, cb_r, cb_r2, cb_coef, cb_mixes, cb_consts = 8, 9, 10, 11, 12, 13, 14, 15
+        cb_out = 16  # mhc.py's _CB_OUT: the projection's partial
+        cb_pre, cb_post, cb_comb, cb_ma, cb_mb, cb_rs, cb_recip, cb_tmp, cb_hdr = 17, 18, 19, 20, 21, 22, 23, 24, 25
+        page = lambda i, fmt=ttnn.float32, size=F_TILE: ttnn.CBFormatDescriptor(
+            buffer_index=i, data_format=fmt, page_size=size
+        )
+        cb = lambda i, pages: ttnn.CBDescriptor(total_size=pages * F_TILE, core_ranges=self.cores, format_descriptors=[page(i)])
+        cbs = [
+            ttnn.CBDescriptor(
+                total_size=_PROJ_X_BLOCKS * self.BK * F_TILE, core_ranges=self.cores, format_descriptors=[page(cb_x), page(cb_xsq)]
+            ),
+            cb(cb_w, 2 * self.BK),
+            cb(cb_const, 1),
+            cb(cb_mix, 1),
+            cb(cb_hi, 1),
+            cb(cb_lo, 1),
+            cb(cb_out, 2),
+            cb(cb_p, self.S),
+            cb(cb_s, 1),
+            cb(cb_t, self.tp),
+            cb(cb_r, 1),
+            cb(cb_r2, 1),
+            cb(cb_coef, 1),
+            cb(cb_mixes, 1),
+            cb(cb_consts, 8),
+            cb(cb_pre, 1),
+            cb(cb_post, 1),
+            cb(cb_comb, 1),
+            cb(cb_ma, 2),
+            cb(cb_mb, 2),
+            cb(cb_rs, 2),
+            cb(cb_recip, 2),
+            cb(cb_tmp, 2),
+            ttnn.CBDescriptor(total_size=3 * 256, core_ranges=self.cores, format_descriptors=[page(cb_hdr, ttnn.uint32, 256)]),
+        ]
+        acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        width = self.K * self.tp
+        eps_part = site.norm_eps / self.tp
+        # the projection's kernels as fused_project builds them (mhc.py), at one tile row
+        proj_compute = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+        )
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        modes[cb_xsq] = modes[cb_mix] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        proj_compute.unpack_to_dest_mode = modes
+        proj_ct = [cb_x, cb_xsq, cb_w, cb_const, cb_mix, cb_hi, cb_lo, cb_out, self.KT, self.BK]
+        proj_ct += [_f32(1.0 / width), _f32(eps_part / 32 / self.S)]
+        hub_compute = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+        )
+        hmodes = [ttnn.UnpackToDestMode.Default] * 64
+        for i in (cb_p, cb_t, cb_r2, cb_coef):
+            hmodes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        hub_compute.unpack_to_dest_mode = hmodes
+        hub_ct = [cb_p, cb_s, cb_t, cb_r, cb_r2, cb_coef, cb_mixes, cb_consts, cb_pre, cb_post, cb_comb]
+        hub_ct += [cb_ma, cb_mb, cb_rs, cb_recip, cb_tmp, self.S, self.tp, site.iters, _f32(site.eps)]
+        rd_ct = [cb_p, cb_s, cb_t, cb_r, cb_coef, cb_consts, cb_hdr, self.S, self.tp, site.mix_hc] + acc(consts)
+        gready = ttnn.get_global_semaphore_address(self.gsem_ready)
+        grx = ttnn.get_global_semaphore_address(self.gsem_rx)
+        timer = self.timer.buffer_address() if self.timer is not None else 0
+        h = self.hub_noc
+        mpd = ttnn.MeshProgramDescriptor()
+        for r in range(self.rows):
+            for col in range(self.tp):
+                me, _, _ = self._node(r, col)
+                peers = []
+                for pc in range(self.tp):
+                    if pc != col:
+                        _, chip, mesh = self._node(r, pc)
+                        peers += [chip, mesh, int(pc > col)]
+                pr, pw, pc_args = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+                for s, c in enumerate(self.split_coords):
+                    nb_start = s * (self.NB // self.S) + min(s, self.NB % self.S)
+                    nb_count = self.NB // self.S + (s < self.NB % self.S)
+                    pr[c.x][c.y] = [x.buffer_address(), 0, 1, nb_start, nb_count]
+                    pw[c.x][c.y] = [fn_T.buffer_address(), nb_start, nb_count, s, h.x, h.y, 0]
+                    pc_args[c.x][c.y] = [1, nb_count]
+                hr, hw, hc = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+                hr[0][0] = [consts.buffer_address(), 0, col, gready, grx, h.x, h.y, timer] + peers
+                hw[0][0] = [pre.buffer_address(), post.buffer_address(), comb.buffer_address(), 1, 0]
+                hc[0][0] = []
+                kernels = [
+                    ttnn.KernelDescriptor(
+                        kernel_source=f"{_KERNELS}/mhc_proj_reader.cpp",
+                        core_ranges=self.splits,
+                        compile_time_args=[cb_x, cb_xsq, cb_const, self.KT, self.BK, site.mix_hc] + acc(x),
+                        runtime_args=pr,
+                        config=ttnn.ReaderConfigDescriptor(),
+                    ),
+                    ttnn.KernelDescriptor(
+                        kernel_source=f"{_KERNELS}/sk_split_writer.cpp",
+                        core_ranges=self.splits,
+                        compile_time_args=[cb_w, cb_out, cb_p, self.KT, self.BK] + acc(fn_T),
+                        runtime_args=pw,
+                        config=ttnn.WriterConfigDescriptor(),
+                    ),
+                    ttnn.KernelDescriptor(
+                        kernel_source=f"{_KERNELS}/mhc_proj_compute.cpp",
+                        core_ranges=self.splits,
+                        compile_time_args=proj_ct,
+                        runtime_args=pc_args,
+                        config=proj_compute,
+                    ),
+                    ttnn.KernelDescriptor(
+                        kernel_source=f"{_KERNELS}/sk_split_hub_reader.cpp",
+                        core_ranges=self.hub,
+                        compile_time_args=rd_ct,
+                        runtime_args=hr,
+                        config=ttnn.ReaderConfigDescriptor(),
+                    ),
+                    ttnn.KernelDescriptor(
+                        kernel_source=_SINKHORN_WRITER,
+                        core_ranges=self.hub,
+                        compile_time_args=[cb_pre, cb_post, cb_comb] + acc(pre) + acc(post) + acc(comb),
+                        runtime_args=hw,
+                        config=ttnn.WriterConfigDescriptor(),
+                    ),
+                    ttnn.KernelDescriptor(
+                        kernel_source=f"{_KERNELS}/sk_split_hub_compute.cpp",
+                        core_ranges=self.hub,
+                        compile_time_args=hub_ct,
+                        runtime_args=hc,
+                        config=hub_compute,
+                    ),
+                ]
+                sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=self.cores, initial_value=0)]
+                prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
+                ref = prog.kernels[3].runtime_args[0][0]
+                for nb_col, has in ((col + 1, col + 1 < self.tp), (col - 1, col > 0)):
+                    ref.append(int(has))
+                    if has:
+                        nb, _, _ = self._node(r, nb_col)
+                        ref.extend(ttnn.setup_fabric_connection(me, nb, 0, prog, ttnn.CoreCoord(0, 0)))
+                coord = ttnn.MeshCoordinate(r, col)
+                mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+        ttnn.generic_op([x, fn_T, consts, pre, post, comb], mpd)
+        return pre, post, comb
+
+
+def sk_split_for(site) -> SkSplit:
+    """The site's :class:`SkSplit`, built at its first decode call (an eager step, before any capture)."""
+    sk = getattr(site, "_sk_split", None)
+    if sk is None:
+        sk = site._sk_split = SkSplit(site)
+    return sk

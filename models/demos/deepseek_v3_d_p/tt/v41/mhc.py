@@ -25,6 +25,7 @@ from models.common.lightweightmodule import LightweightModule
 from models.demos.deepseek_v3_d_p.reference.mhc.mhc_reference import MHCConfig
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import TtMHCWrap
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
+from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import SK_MHC, sk_split_for
 
 SUBLAYER_DTYPE = ttnn.bfloat16
 
@@ -103,6 +104,14 @@ class _V41Site(TtMHCWrap):
         out = ttnn.sum(gathered, dim=1, keepdim=True, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.deallocate(gathered)
         return out
+
+    def split(self, x):
+        """``TtMHCWrap.split``; with ``V41_SK_MHC=split`` on the decode tile, one program a chip
+        (``tt/v41/sk_mhc.py`` SkSplit)."""
+        if "split" in SK_MHC and int(x.shape[-2]) == 32 and self.tp_factor > 1 and not x.memory_config().is_sharded():
+            T = x.shape[-2]
+            return tuple(ttnn.reshape(t, [1, 1, T, t.shape[-1]]) for t in sk_split_for(self)(x))
+        return super().split(x)
 
     def project(self, x):
         tp_sum = self._tp_sum if self.tp_factor > 1 else None

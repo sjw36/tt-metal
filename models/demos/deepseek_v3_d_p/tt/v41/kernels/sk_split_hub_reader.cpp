@@ -1,0 +1,192 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// The mHC site's split as one program (tt/v41/sk_mhc.py SkSplit): the hub's reader.
+//
+// 1. the Sinkhorn's 8 constant tiles from DRAM (reader_mhc_split_sinkhorn.cpp's read);
+// 2. the K-split cores' S partial tiles: they write them into cb_p (slot = split) and increment sem_p; pushed whole;
+// 3. the chip's sum (the compute's, cb_s) put in cb_t at slot my_pos and sent over the fabric to the same slot of
+//    the TP group's other hubs (a unicast write a peer, then an atomic increment of its rx counter); every peer's
+//    tile waited for (gsem_rx), cb_t pushed (the compute sums it in chip order);
+// 4. the coefficient tile: the TP sum's column mix_col broadcast along each row (fp32 words in L1; the tile's four
+//    16 x 16 faces), as mhc_mix_reader.cpp builds a coefficient for the rsqrt mix.
+// The global counters (ready, rx) are given back at the end, so every launch starts them at 0.
+//
+// compile_time_args = [cb_p, cb_s, cb_t, cb_r, cb_coef, cb_consts, cb_hdr, S, TP, MIX_COL, TensorAccessorArgs(consts)]
+// runtime args      = [consts_addr, sem_p_id, my_pos, gsem_ready_addr, gsem_rx_addr, my_noc_x, my_noc_y, timer_addr,
+//                      (chip, mesh, fwd) for each of the TP - 1 peers, then the fabric connections]
+
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
+#include "tt_metal/fabric/hw/inc/noc_addr.h"
+#include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
+
+void kernel_main() {
+    const uint32_t consts_addr = get_arg_val<uint32_t>(0);
+    const uint32_t sem_p_id = get_arg_val<uint32_t>(1);
+    const uint32_t my_pos = get_arg_val<uint32_t>(2);
+    const uint32_t gsem_ready_addr = get_arg_val<uint32_t>(3);
+    const uint32_t gsem_rx_addr = get_arg_val<uint32_t>(4);
+    const uint32_t my_nx = get_arg_val<uint32_t>(5);
+    const uint32_t my_ny = get_arg_val<uint32_t>(6);
+    const uint32_t timer_addr = get_arg_val<uint32_t>(7);
+    constexpr uint32_t PEERS = 8;
+
+    constexpr uint32_t cb_p = get_compile_time_arg_val(0);
+    constexpr uint32_t cb_s = get_compile_time_arg_val(1);
+    constexpr uint32_t cb_t = get_compile_time_arg_val(2);
+    constexpr uint32_t cb_r = get_compile_time_arg_val(3);
+    constexpr uint32_t cb_coef = get_compile_time_arg_val(4);
+    constexpr uint32_t cb_consts = get_compile_time_arg_val(5);
+    constexpr uint32_t cb_hdr = get_compile_time_arg_val(6);
+    constexpr uint32_t S = get_compile_time_arg_val(7);
+    constexpr uint32_t TP = get_compile_time_arg_val(8);
+    constexpr uint32_t MIX_COL = get_compile_time_arg_val(9);
+    constexpr auto consts_args = TensorAccessorArgs<10>();
+    constexpr uint32_t F_TILE = 4096;
+    constexpr uint32_t NCONST = 8;
+    constexpr uint32_t ARGS_END = PEERS + 3 * (TP - 1);
+
+    uint64_t t0 = 0;
+    uint32_t stamps[6] = {0, 0, 0, 0, 0, 0};
+    auto stamp = [&](uint32_t i) {
+        if (timer_addr != 0) {
+            stamps[i] = (uint32_t)(get_timestamp() - t0);
+        }
+    };
+    if (timer_addr != 0) {
+        t0 = get_timestamp();
+    }
+
+    FabricConnectionManager fabric;
+    volatile PACKET_HEADER_TYPE* hdr[2] = {nullptr, nullptr};
+    volatile PACKET_HEADER_TYPE* hdr_sem = nullptr;
+    volatile tt_l1_ptr uint32_t* gsem_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gsem_ready_addr);
+    volatile tt_l1_ptr uint32_t* gsem_rx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gsem_rx_addr);
+    auto send = [&](uint32_t p, uint32_t src, uint64_t dst_noc, uint32_t size, bool sem) {
+        const uint32_t chip = get_arg_val<uint32_t>(PEERS + 3 * p), mesh = get_arg_val<uint32_t>(PEERS + 3 * p + 1);
+        const bool fwd = get_arg_val<uint32_t>(PEERS + 3 * p + 2) != 0;
+        auto& conn = fwd ? fabric.get_forward_connection() : fabric.get_backward_connection();
+        volatile PACKET_HEADER_TYPE* h = sem ? hdr_sem : hdr[fwd ? 0 : 1];
+        fabric_set_unicast_route(h, chip, mesh);
+        if (sem) {
+            h->to_noc_unicast_atomic_inc(tt::tt_fabric::NocUnicastAtomicIncCommandHeader{dst_noc, 1});
+            conn.wait_for_empty_write_slot();
+            conn.send_payload_flush_blocking_from_address((uint32_t)h, sizeof(PACKET_HEADER_TYPE));
+        } else {
+            h->to_noc_unicast_write(tt::tt_fabric::NocUnicastCommandHeader{dst_noc}, size);
+            conn.wait_for_empty_write_slot();
+            conn.send_payload_without_header_non_blocking_from_address(src, size);
+            conn.send_payload_flush_blocking_from_address((uint32_t)h, sizeof(PACKET_HEADER_TYPE));
+        }
+    };
+    if constexpr (TP > 1) {
+        size_t arg_idx = ARGS_END;
+        fabric = FabricConnectionManager::build_from_args<
+            FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
+        DataflowBuffer hb(cb_hdr);
+        hb.reserve_back(3);
+        const uint32_t h0 = hb.get_write_ptr();
+        hb.push_back(3);
+        constexpr uint32_t HSZ = (sizeof(PACKET_HEADER_TYPE) + 63) & ~63u;
+        hdr[0] = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0);
+        hdr[1] = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + HSZ);
+        hdr_sem = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + 2 * HSZ);
+        fabric.open_finish();
+        // ready: this hub's cb_t may now be written by the peers
+        const uint64_t peer_ready = safe_get_noc_addr(my_nx, my_ny, gsem_ready_addr, 0);
+        for (uint32_t p = 0; p < TP - 1; ++p) {
+            send(p, 0, peer_ready, 0, true);
+        }
+    }
+
+    // 1. the Sinkhorn's constants
+    {
+        const auto s_consts = TensorAccessor(consts_args, consts_addr, F_TILE);
+        DataflowBuffer cc(cb_consts);
+        cc.reserve_back(NCONST);
+        const uint32_t base = cc.get_write_ptr();
+        for (uint32_t i = 0; i < NCONST; ++i) {
+            noc_async_read(s_consts.get_noc_addr(i), base + i * F_TILE, F_TILE);
+        }
+        noc_async_read_barrier();
+        cc.push_back(NCONST);
+    }
+
+    // 2. the K splits' partials
+    {
+        DataflowBuffer pb(cb_p);
+        pb.reserve_back(S);
+        volatile tt_l1_ptr uint32_t* sem_p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_p_id));
+        noc_semaphore_wait_min(sem_p, S);
+        pb.push_back(S);
+    }
+    stamp(0);
+
+    // 3. the TP sum's inputs: this chip's sum in slot my_pos, the peers' in theirs
+    DataflowBuffer tb(cb_t);
+    tb.reserve_back(TP);
+    const uint32_t t_base = tb.get_write_ptr();
+    {
+        DataflowBuffer sb(cb_s);
+        sb.wait_front(1);
+        const uint32_t src = sb.get_read_ptr();
+        const uint32_t mine = t_base + my_pos * F_TILE;
+        noc_async_write(src, get_noc_addr(my_nx, my_ny, mine), F_TILE);
+        noc_async_write_barrier();
+        sb.pop_front(1);
+        stamp(1);
+        if constexpr (TP > 1) {
+            noc_semaphore_wait_min(gsem_ready, TP - 1);
+            noc_semaphore_inc(get_noc_addr(my_nx, my_ny, gsem_ready_addr), (uint32_t)(0u - (TP - 1)));
+            for (uint32_t p = 0; p < TP - 1; ++p) {
+                send(p, mine, safe_get_noc_addr(my_nx, my_ny, mine, 0), F_TILE, false);
+                send(p, 0, safe_get_noc_addr(my_nx, my_ny, gsem_rx_addr, 0), 0, true);
+            }
+            noc_semaphore_wait_min(gsem_rx, TP - 1);
+            noc_semaphore_inc(get_noc_addr(my_nx, my_ny, gsem_rx_addr), (uint32_t)(0u - (TP - 1)));
+        }
+    }
+    tb.push_back(TP);
+    stamp(2);
+
+    // 4. the coefficient: row r of every column = R[r, MIX_COL]
+    {
+        DataflowBuffer rb(cb_r), kb(cb_coef);
+        rb.wait_front(1);
+        kb.reserve_back(1);
+        volatile tt_l1_ptr uint32_t* r = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rb.get_read_ptr());
+        volatile tt_l1_ptr uint32_t* k = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kb.get_write_ptr());
+        constexpr uint32_t cf = MIX_COL / 16, cc = MIX_COL % 16;
+        for (uint32_t row = 0; row < 32; ++row) {
+            const uint32_t fr = row / 16, rr = row % 16;
+            const uint32_t v = r[(fr * 2 + cf) * 256 + rr * 16 + cc];
+            for (uint32_t fc = 0; fc < 2; ++fc) {
+                volatile tt_l1_ptr uint32_t* dst = k + (fr * 2 + fc) * 256 + rr * 16;
+                for (uint32_t c = 0; c < 16; ++c) {
+                    dst[c] = v;
+                }
+            }
+        }
+        kb.push_back(1);
+        rb.pop_front(1);
+    }
+    stamp(3);
+
+    if constexpr (TP > 1) {
+        fabric.close();
+    }
+    if (timer_addr != 0) {
+        // the stamps, cycles from this kernel's start: partials in, own sum out, exchange done, coefficient done
+        volatile tt_l1_ptr uint32_t* out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_hdr) + 640);
+        for (uint32_t i = 0; i < 4; ++i) {
+            out[i] = stamps[i];
+        }
+        noc_async_write(get_write_ptr(cb_hdr) + 640, get_noc_addr_from_bank_id<true>(0, timer_addr), 16);
+        noc_async_write_barrier();
+    }
+    noc_async_atomic_barrier();
+}
