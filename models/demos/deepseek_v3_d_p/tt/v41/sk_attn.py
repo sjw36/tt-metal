@@ -295,7 +295,7 @@ class SkOut:
        sends each peer its 40 tiles (fabric unicast), the final owners pull the three received partials and sum
        ``(p0 + p1) + (p2 + p3)`` by chip position in fp32, written bf16 to the output."""
 
-    def __init__(self, wo_a, wo_b, mesh_device, tp: int = 4, wob_late=None, fidelity=None):
+    def __init__(self, wo_a, wo_b, mesh_device, tp: int = 4, wob_late=None, fidelity=None, timers=False):
         for w in (wo_a, wo_b):
             assert w.dtype == ttnn.bfloat8_b and w.layout == ttnn.TILE_LAYOUT, (w.dtype, w.layout)
             assert not w.memory_config().is_sharded() and w.memory_config().buffer_type == ttnn.BufferType.DRAM
@@ -340,6 +340,18 @@ class SkOut:
         self.fidelity = fidelity or os.environ.get("V41_SK_FIDELITY", "hifi4")
         math = {"hifi2": ttnn.MathFidelity.HiFi2, "hifi4": ttnn.MathFidelity.HiFi4}[self.fidelity]
         self.compute = ttnn.ComputeConfigDescriptor(math_fidelity=math, fp32_dest_acc_en=True, math_approx_mode=False)
+        self.timer = None
+        if timers:  # the hub's and core 1's phase timestamps (sk_out_reader.cpp), one DRAM page a chip
+            import torch
+
+            self.timer = ttnn.from_torch(
+                torch.zeros(1, 1, 1, 32, dtype=torch.int32),
+                device=mesh_device,
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+            )
 
     def _node(self, r, c):
         n = self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
@@ -361,6 +373,7 @@ class SkOut:
         ct_reader = [cb_x, cb_w, cb_xb, cb_sum, cb_scaler, cb_send, cb_recv, cb_hdr]
         ct_reader += [self.G, self.KA, self.NA, self.KB, self.NB, self.NF, self.BLK, self.RING, self.n_cores]
         ct_reader += [self.X_SENDERS, X_TILE, W_TILE, self.tp, self.PAYLOAD, self.wob_late, cb_info]
+        ct_reader += [self.timer.buffer_address() if self.timer is not None else 0, self.noc[1].x, self.noc[1].y]
         for t in (o, wa, wb):
             ct_reader += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ct_writer = [cb_a8, cb_bo, cb_y, cb_xb, cb_sum, cb_info, X_TILE, self.NA, self.NF, self.tp]

@@ -76,7 +76,7 @@ def test_sk_out(mesh_device, device_params):
         ttnn.deallocate(out)
         return y
 
-    sk = SkOut(wo_a, wo_b, sub, wob_late=1, fidelity="hifi4")
+    sk = SkOut(wo_a, wo_b, sub, wob_late=1, fidelity="hifi4", timers=True)
     sk_early = SkOut(wo_a, wo_b, sub, wob_late=0, fidelity="hifi4")
     sk_h2 = SkOut(wo_a, wo_b, sub, wob_late=1, fidelity="hifi2")
     sk_h2e = SkOut(wo_a, wo_b, sub, wob_late=0, fidelity="hifi2")
@@ -88,8 +88,8 @@ def test_sk_out(mesh_device, device_params):
     result["y"] = _cmp(got, ref)
     eq = [torch.equal(a, b) for a, b in zip(got + got + got, got_e + _per_chip(sk_h2(o)) + _per_chip(sk_h2e(o)))]
     result["forms_vs_hifi4_row"] = f"{sum(eq)}/{len(eq)} chip outputs bit-identical (early, HiFi2 row, HiFi2 early)"
-    if not all(eq):
-        failures.append("the forms differ")
+    if not all(eq[: len(got)]):  # the HiFi4 forms must agree; HiFi2 truncates the bf16 input
+        failures.append("the HiFi4 forms differ")
     if result["y"]["pcc"] < 0.999:
         failures.append(f"y: PCC {result['y']['pcc']}")
 
@@ -111,6 +111,17 @@ def test_sk_out(mesh_device, device_params):
     result["saved_early_us"] = round(min(med("reference_us")) - max(med("sk_out_early_us")), 1)
     result["saved_hifi2_us"] = round(min(med("reference_us")) - max(med("sk_out_hifi2_us")), 1)
     result["saved_hifi2_early_us"] = round(min(med("reference_us")) - max(med("sk_out_hifi2_early_us")), 1)
+    # the hub's and core 1's phase timestamps, cycles from each one's start, every chip: the last traced call
+    hub_names = ["group_row", "wa_in", "fabric_open", "qr_in", "wob_row", "wob_in", "parts_in", "ready", "exchange_done", "end"]
+    probe_names = ["group_row", "wa_in", "after_fabric", "wob_row", "wob_in", "end"]
+    for label, m in (("row", sk),):
+        hub, prb = [], []
+        for d in ttnn.get_device_tensors(m.timer):
+            v = (ttnn.to_torch(d).flatten().to(torch.int64) & 0xFFFFFFFF).tolist()
+            hub.append([(v[5 + i] - v[4]) & 0xFFFFFFFF for i in range(len(hub_names))])
+            prb.append([(v[21 + i] - v[20]) & 0xFFFFFFFF for i in range(len(probe_names))])
+        result[f"hub_cycles_{label}_traced"] = {n: [c[i] for c in hub] for i, n in enumerate(hub_names)}
+        result[f"core1_cycles_{label}_traced"] = {n: [c[i] for c in prb] for i, n in enumerate(probe_names)}
     logger.info(f"V41_SK_RESULT {json.dumps(result)}")
     out = os.environ.get("V41_SK_OUT")
     if out:

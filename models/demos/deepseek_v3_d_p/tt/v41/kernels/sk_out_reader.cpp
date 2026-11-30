@@ -10,7 +10,8 @@
 // tiles, a peer's slice at index q < pos ? q : q - 1 (q the peer's position; on the receiver, pos is its own).
 //
 // compile_time_args = [cb_x, cb_w, cb_xb, cb_sum, cb_scaler, cb_send, cb_recv, cb_hdr, G, KA, NA, KB, NB, NF, BLK,
-//                      RING, GRID_N, X_SENDERS, X_TILE, W_TILE, TP, PAYLOAD, WOB_LATE, cb_info,
+//                      RING, GRID_N, X_SENDERS, X_TILE, W_TILE, TP, PAYLOAD, WOB_LATE, cb_info, TIMER_ADDR,
+//                      PROBE_NX, PROBE_NY,
 //                      TensorAccessorArgs(o, wo_a, wo_b)...]
 // runtime args      = [o, wo_a, wo_b addresses, is_hub, is_ghub, hub_nx, hub_ny, ghub_nx, ghub_ny, gr x0 y0 x1 y1
 //                      (the group's rows), x0 y0 x1 y1 (the grid), g, a_col (0xFFFF: none), x_sender, x_first,
@@ -79,7 +80,10 @@ void kernel_main() {
     constexpr uint32_t PAYLOAD = get_compile_time_arg_val(21);
     constexpr uint32_t WOB_LATE = get_compile_time_arg_val(22);
     constexpr uint32_t cb_info = get_compile_time_arg_val(23);
-    constexpr auto o_args = TensorAccessorArgs<24>();
+    // 0: none; else a DRAM page (bank 0): the hub's timestamps at bytes 16.., the probe core's at 80..
+    constexpr uint32_t TIMER_ADDR = get_compile_time_arg_val(24);
+    constexpr uint32_t PROBE_NX = get_compile_time_arg_val(25), PROBE_NY = get_compile_time_arg_val(26);
+    constexpr auto o_args = TensorAccessorArgs<27>();
     constexpr auto wa_args = TensorAccessorArgs<o_args.next_compile_time_args_offset()>();
     constexpr auto wb_args = TensorAccessorArgs<wa_args.next_compile_time_args_offset()>();
     constexpr uint32_t NBA = KA / BLK, NBB = KB / BLK;
@@ -96,6 +100,18 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_GO));
     volatile tt_l1_ptr uint32_t* ggo = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_GGO));
     auto sem_ptr = [](uint32_t id) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id)); };
+    const bool probe = my_nx == PROBE_NX && my_ny == PROBE_NY;
+    const bool timed = TIMER_ADDR != 0 && (is_hub || probe);
+    uint32_t ts[12] = {0};
+    uint32_t nts = 0;
+    auto stamp = [&]() {
+        if constexpr (TIMER_ADDR != 0) {
+            if (timed && nts < 12) {
+                ts[nts++] = get_timestamp_32b();
+            }
+        }
+    };
+    stamp();  // start
 
     // the row's stripe first
     xbuf.reserve_back(KA);
@@ -156,6 +172,7 @@ void kernel_main() {
         noc_semaphore_set_multicast(get_semaphore(SEM_GGO), get_noc_multicast_addr(rx0, ry0, rx1, ry1, get_semaphore(SEM_GGO)), GROUP_N - 1);
     }
     noc_semaphore_wait_min(ggo, 1);
+    stamp();  // the group's row in
     xbuf.push_back(KA);
     if constexpr (WOB_LATE == 1) {
         issue_wob();
@@ -164,6 +181,7 @@ void kernel_main() {
         noc_async_read_barrier_with_trid(1);
         wbuf.push_back(NBA * BLK);
     }
+    stamp();  // wo_a's column in (owners)
 
     // the hub: fabric opened, "ready" sent
     FabricConnectionManager fabric;
@@ -212,6 +230,7 @@ void kernel_main() {
             }
         }
     }
+    stamp();  // the hub's fabric open and ready sent
 
     // phase 2: wo_b's row (the QDQ'd wo_a tiles, written into the hub's cb_xb by the owners)
     xbb.reserve_back(KB);
@@ -221,6 +240,7 @@ void kernel_main() {
         inf[0] = send_l1;  // the hub's send and receive areas, multicast with the row
         inf[1] = recv_l1;
         noc_semaphore_wait_min(sem_ptr(SEM_QR), G * NA);
+        stamp();  // hub: the QDQ'd wo_a tiles in
         noc_async_write_multicast(info.get_write_ptr(), get_noc_multicast_addr(gx0, gy0, gx1, gy1, info.get_write_ptr()), 64, GRID_N - 1);
         noc_async_write_multicast(xbb.get_write_ptr(), get_noc_multicast_addr(gx0, gy0, gx1, gy1, xbb.get_write_ptr()), KB * X_TILE, GRID_N - 1);
         noc_async_write_barrier();
@@ -228,8 +248,10 @@ void kernel_main() {
         noc_semaphore_set_multicast(get_semaphore(SEM_GO), get_noc_multicast_addr(gx0, gy0, gx1, gy1, get_semaphore(SEM_GO)), GRID_N - 1);
     }
     noc_semaphore_wait_min(go, 2);
+    stamp();  // wo_b's row in
     xbb.push_back(KB);
     noc_async_read_barrier_with_trid(2);
+    stamp();  // wo_b's blocks in
     if (n_b) {
         wbuf.push_back(n_b * NBB * BLK);
     }
@@ -237,7 +259,9 @@ void kernel_main() {
     // phase 3: the reduce-scatter's exchange (the hub), then the final owners pull the peers' partials
     if (is_hub) {
         noc_semaphore_wait_min(sem_ptr(SEM_PARTS), (TP - 1) * NF);
+        stamp();  // hub: the partials for the peers in
         noc_semaphore_wait_min(gsem_ready, TP - 1);
+        stamp();  // hub: the peers ready
         noc_semaphore_inc(get_noc_addr(my_nx, my_ny, gsem_ready_addr), (uint32_t)(0u - (TP - 1)));
         for (uint32_t q = 0; q < TP; ++q) {
             if (q == my_pos) {
@@ -251,6 +275,7 @@ void kernel_main() {
             send(q, 0, safe_get_noc_addr(hub_nx, hub_ny, gsem_rx_addr, 0), 0, true);
         }
         noc_semaphore_wait_min(gsem_rx, TP - 1);
+        stamp();  // hub: the exchange done
         *go = 3;
         noc_semaphore_set_multicast(get_semaphore(SEM_GO), get_noc_multicast_addr(gx0, gy0, gx1, gy1, get_semaphore(SEM_GO)), GRID_N - 1);
     }
@@ -268,6 +293,18 @@ void kernel_main() {
         noc_async_read_barrier_with_trid(5);
         noc_semaphore_wait_min(sem_ptr(SEM_PARTS), 1);  // this core's own partial is in slot my_pos (its writer's)
         sum.push_back(TP);
+    }
+    stamp();  // the final owner's partials in
+    if constexpr (TIMER_ADDR != 0) {
+        if (timed) {
+            DataflowBuffer tinfo(cb_info);
+            volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tinfo.get_write_ptr());
+            for (uint32_t i = 0; i < 12; ++i) {
+                t[4 + i] = ts[i];
+            }
+            noc_async_write(tinfo.get_write_ptr(), get_noc_addr_from_bank_id<true>(0, TIMER_ADDR + (is_hub ? 0 : 64)), 64);
+            noc_async_write_barrier();
+        }
     }
 
     if (is_hub) {
