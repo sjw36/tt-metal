@@ -18,7 +18,7 @@
 #include "api/dataflow/dataflow_buffer.h"
 
 constexpr uint32_t SEM_PARTS = 2, SEM_STATS = 3, SEM_QR = 4;
-constexpr uint32_t NONE = 0xFFFF;
+constexpr uint32_t SK_NO_COL = 0xFFFF;
 
 void kernel_main() {
     const uint32_t qr_addr = get_arg_val<uint32_t>(0);
@@ -53,7 +53,7 @@ void kernel_main() {
     const auto q = TensorAccessor(q_args, q_addr, X_TILE);
     DataflowBuffer part(cb_part), stat(cb_stat), nb(cb_n), q8(cb_q8), qo(cb_qo), abuf(cb_a), xbb(cb_xb), info(cb_info);
 
-    if (p != NONE) {
+    if (p != SK_NO_COL) {
         part.wait_front(1);  // after the row (GO >= 1), so cb_info holds the hub's receive buffer
         const uint32_t recv = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(info.get_write_ptr());
         noc_async_write(

@@ -34,7 +34,7 @@
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 
 constexpr uint32_t SEM_GO = 0, SEM_XREADY = 1, SEM_PARTS = 2, SEM_STATS = 3, SEM_QR = 4;
-constexpr uint32_t NONE = 0xFFFF;
+constexpr uint32_t SK_NO_COL = 0xFFFF;
 
 void kernel_main() {
     const uint32_t x_addr = get_arg_val<uint32_t>(0);
@@ -102,7 +102,7 @@ void kernel_main() {
     static_assert((NP * X_TILE) % PAYLOAD == 0, "the chip's partials must be whole packets");
     static_assert(NA + NK == NP, "the projection columns");
 
-    const bool owner = p != NONE;
+    const bool owner = p != SK_NO_COL;
     const auto x = TensorAccessor(x_args, x_addr, X_TILE);
     const auto wa = TensorAccessor(wa_args, wa_addr, W_TILE);
     const auto wk = TensorAccessor(wk_args, wk_addr, W_TILE);

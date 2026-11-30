@@ -101,7 +101,7 @@ inline void sk_qdq(const uint x_idx, const uint s_idx, const uint out_idx) {
 }  // namespace ckernel::sfpu
 #endif
 
-constexpr uint32_t NONE = 0xFFFF;
+constexpr uint32_t SK_NO_COL = 0xFFFF;
 
 void kernel_main() {
     const uint32_t is_hub = get_arg_val<uint32_t>(0);
@@ -134,7 +134,7 @@ void kernel_main() {
     constexpr uint32_t KB = get_compile_time_arg_val(23);
     constexpr uint32_t BLK = get_compile_time_arg_val(24);
     constexpr uint32_t NA = get_compile_time_arg_val(25);
-    constexpr uint32_t EPS = get_compile_time_arg_val(26);
+    constexpr uint32_t EPS_BITS = get_compile_time_arg_val(26);
     constexpr uint32_t INV_WQ = get_compile_time_arg_val(27);
     constexpr uint32_t INV_WKV = get_compile_time_arg_val(28);
 
@@ -176,7 +176,7 @@ void kernel_main() {
         tile_regs_release();
     };
 
-    if (p != NONE) {
+    if (p != SK_NO_COL) {
         // the partial
         xb.wait_front(KT);
         product(cb_x, KT, cb_part);
@@ -306,9 +306,9 @@ void kernel_main() {
         matmul_tiles(cb_a, cb_ones, 2, 0, 1);
         binop_with_scalar_tile_init();
         mul_unary_tile(0, INV_WQ);
-        add_unary_tile(0, EPS);
+        add_unary_tile(0, EPS_BITS);
         mul_unary_tile(1, INV_WKV);
-        add_unary_tile(1, EPS);
+        add_unary_tile(1, EPS_BITS);
         rsqrt_tile_init();
         rsqrt_tile(0);
         rsqrt_tile(1);
