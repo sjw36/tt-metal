@@ -86,8 +86,8 @@ def test_sk_out(mesh_device, device_params):
     wb_col = ttnn.to_device(ttnn.from_device(wo_b), sub, memory_config=column_memory_config(sub, GROUPS * RANK // tp))
     sk_row_wa = SkOut(wa_col, wb_col, sub, wob_late=2, fidelity="hifi4", timers=True, wa_late=1)  # column-sharded
     sk_col = SkOut(wa_col, wb_col, sub, wob_late=2, fidelity="hifi4", timers=True)
-    sk_bal = SkOut(wa_col, wb_col, sub, wob_late=3, fidelity="hifi4", timers=True, wa_late=1)  # col, row first
-    sk_bal_wa = SkOut(wa_col, wb_col, sub, wob_late=3, fidelity="hifi4", timers=True, wa_late=1, links=2)  # and two links
+    sk_bal = SkOut(wa_col, wb_col, sub, wob_late=2, fidelity="hifi4", timers=True, nb_send=1)  # col, non-blocking
+    sk_bal_wa = SkOut(wa_col, wb_col, sub, wob_late=2, fidelity="hifi4", timers=True, links=2, nb_send=1)  # and two links
     result.update({"payload": sk.PAYLOAD, "ring_blocks": sk.RING, "blk": sk.BLK, "per_group": sk.per_group})
     ref = _per_chip(reference())
     got = _per_chip(sk(o))
@@ -97,7 +97,7 @@ def test_sk_out(mesh_device, device_params):
     got_b = _per_chip(sk_bal(o)) + _per_chip(sk_bal_wa(o)) + _per_chip(sk_row_wa(o)) + _per_chip(sk_col(o))
     eq = [torch.equal(a, b) for a, b in zip(got * 7, got_e + got_b + _per_chip(sk_h2(o)) + _per_chip(sk_h2e(o)))]
     result["forms_vs_hifi4_row"] = f"{sum(eq)}/{len(eq)} chip outputs bit-identical (early, HiFi2 row, HiFi2 early)"
-    result["hifi4_forms_vs_row"] = f"{sum(eq[: 5 * len(got)])}/{5 * len(got)} (early, col row-first, col row-first 2 links, col wa-late, col)"
+    result["hifi4_forms_vs_row"] = f"{sum(eq[: 5 * len(got)])}/{5 * len(got)} (early, col non-blocking, col non-blocking 2 links, col wa-late, col)"
     if not all(eq[: 5 * len(got)]):  # the HiFi4 forms must agree; HiFi2 truncates the bf16 input
         failures.append("the HiFi4 forms differ")
     if result["y"]["pcc"] < 0.999:
@@ -112,8 +112,8 @@ def test_sk_out(mesh_device, device_params):
         ("sk_out_early_us", sk_fn(sk_early)),
         ("sk_out_hifi2_us", sk_fn(sk_h2)),
         ("sk_out_hifi2_early_us", sk_fn(sk_h2e)),
-        ("sk_out_col_rowfirst_us", sk_fn(sk_bal)),
-        ("sk_out_col_rowfirst_2link_us", sk_fn(sk_bal_wa)),
+        ("sk_out_col_nb_us", sk_fn(sk_bal)),
+        ("sk_out_col_nb_2link_us", sk_fn(sk_bal_wa)),
         ("sk_out_col_wa_late_us", sk_fn(sk_row_wa)),
         ("sk_out_col_us", sk_fn(sk_col)),
     )
@@ -128,9 +128,9 @@ def test_sk_out(mesh_device, device_params):
     # the hub's and core 1's phase timestamps, cycles from each one's start, every chip: the last traced call
     hub_names = ["group_row", "wa_in", "fabric_open", "qr_in", "wob_row", "wob_in", "parts_in", "ready", "exchange_done", "end"]
     probe_names = ["group_row", "wa_in", "after_fabric", "wob_row", "wob_in", "end"]
-    for n in ("col_rowfirst", "col_rowfirst_2link", "col_wa_late", "col"):
+    for n in ("col_nb", "col_nb_2link", "col_wa_late", "col"):
         result[f"saved_{n}_us"] = round(min(med("reference_us")) - max(med(f"sk_out_{n}_us")), 1)
-    for label, m in (("row", sk), ("col_rowfirst", sk_bal), ("col_rowfirst_2link", sk_bal_wa), ("col_wa_late", sk_row_wa), ("col", sk_col)):
+    for label, m in (("row", sk), ("col_nb", sk_bal), ("col_nb_2link", sk_bal_wa), ("col_wa_late", sk_row_wa), ("col", sk_col)):
         hub, prb = [], []
         for d in ttnn.get_device_tensors(m.timer):
             v = (ttnn.to_torch(d).flatten().to(torch.int64) & 0xFFFFFFFF).tolist()

@@ -297,7 +297,7 @@ class SkOut:
 
     def __init__(
         self, wo_a, wo_b, mesh_device, tp: int = 4, wob_late=None, fidelity=None, timers=False, wa_late=None,
-        links=None,
+        links=None, nb_send=None,
     ):
         from models.demos.deepseek_v3_d_p.tt.v41.decode_dense import is_column_sharded
 
@@ -330,6 +330,7 @@ class SkOut:
         modes = {"early": 0, "row": 1, "balanced": 2, "row_first": 3}
         self.links = int(os.environ.get("V41_SK_LINKS", 1) if links is None else links)
         assert self.links in (1, 2), self.links
+        self.nb_send = int(os.environ.get("V41_SK_NBSEND", 0) if nb_send is None else nb_send)
         mode = os.environ.get("V41_SK_WOB", "balanced") if wob_late is None else wob_late
         self.wob_late = modes[mode] if isinstance(mode, str) else int(mode)
         wa_mode = os.environ.get("V41_SK_WA", "start") if wa_late is None else wa_late
@@ -396,7 +397,7 @@ class SkOut:
         ct_reader += [self.G, self.KA, self.NA, self.KB, self.NB, self.NF, self.BLK, self.RING, self.n_cores]
         ct_reader += [self.X_SENDERS, X_TILE, W_TILE, self.tp, self.PAYLOAD, self.wob_late, cb_info]
         ct_reader += [self.timer.buffer_address() if self.timer is not None else 0, self.noc[1].x, self.noc[1].y]
-        ct_reader += [self.wa_late] + self.col + [self.links]
+        ct_reader += [self.wa_late] + self.col + [self.links, self.nb_send]
         for t in (o, wa, wb):
             ct_reader += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ct_writer = [cb_a8, cb_bo, cb_y, cb_xb, cb_sum, cb_info, X_TILE, self.NA, self.NF, self.tp]
@@ -427,7 +428,7 @@ class SkOut:
             cb(cb_y, bf, 1, X_TILE),
             cb(cb_send, bf, (self.tp - 1) * self.NF, X_TILE, self.hub),
             cb(cb_recv, bf, (self.tp - 1) * self.NF, X_TILE, self.hub),
-            cb(cb_hdr, ttnn.uint32, 6, 256, self.hub),
+            cb(cb_hdr, ttnn.uint32, 6 + (self.tp - 1) * (self.NF * X_TILE // self.PAYLOAD), 256, self.hub),
         ]
         rows_per_group = self.gy // self.G
         mpd = ttnn.MeshProgramDescriptor()

@@ -11,7 +11,7 @@
 //
 // compile_time_args = [cb_x, cb_w, cb_xb, cb_sum, cb_scaler, cb_send, cb_recv, cb_hdr, G, KA, NA, KB, NB, NF, BLK,
 //                      RING, GRID_N, X_SENDERS, X_TILE, W_TILE, TP, PAYLOAD, WOB_LATE, cb_info, TIMER_ADDR,
-//                      PROBE_NX, PROBE_NY, WA_LATE, COL_A, COL_B, LINKS,
+//                      PROBE_NX, PROBE_NY, WA_LATE, COL_A, COL_B, LINKS, NB_SEND,
 //                      TensorAccessorArgs(o, wo_a, wo_b)...]
 // runtime args      = [o, wo_a, wo_b addresses, is_hub, is_ghub, hub_nx, hub_ny, ghub_nx, ghub_ny, gr x0 y0 x1 y1
 //                      (the group's rows), x0 y0 x1 y1 (the grid), g, a_col (0xFFFF: none), x_sender, x_first,
@@ -91,7 +91,11 @@ void kernel_main() {
     // fabric links the exchange uses (1 or 2): with 2 the hub holds a second connection a direction and sends
     // every other packet of a slice over it, each link's packets followed by its own counter increment
     constexpr uint32_t LINKS = get_compile_time_arg_val(30);
-    constexpr auto o_args = TensorAccessorArgs<31>();
+    // 1: the exchange's data packets sent non-blocking, each from its own header buffer (no NoC write barrier a
+    // packet); the counter increment after a peer's packets stays blocking, so it follows them
+    constexpr uint32_t NB_SEND = get_compile_time_arg_val(31);
+    constexpr uint32_t PKTS = NF * X_TILE / PAYLOAD;  // data packets a peer
+    constexpr auto o_args = TensorAccessorArgs<32>();
     constexpr auto wa_args = TensorAccessorArgs<o_args.next_compile_time_args_offset()>();
     constexpr auto wb_args = TensorAccessorArgs<wa_args.next_compile_time_args_offset()>();
     constexpr uint32_t NBA = KA / BLK, NBB = KB / BLK;
@@ -230,7 +234,9 @@ void kernel_main() {
     volatile PACKET_HEADER_TYPE* hdr_sem[2] = {nullptr, nullptr};
     volatile tt_l1_ptr uint32_t* gsem_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gsem_ready_addr);
     volatile tt_l1_ptr uint32_t* gsem_rx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gsem_rx_addr);
-    auto send = [&](uint32_t q, uint32_t src, uint64_t dst_noc, uint32_t size, bool sem, uint32_t link = 0) {
+    uint32_t h_data = 0;  // the hub's data header buffers (NB_SEND), one a packet
+    auto send = [&](uint32_t q, uint32_t src, uint64_t dst_noc, uint32_t size, bool sem, uint32_t link = 0,
+                    volatile PACKET_HEADER_TYPE* hslot = nullptr) {
         const uint32_t chip = get_arg_val<uint32_t>(PEERS + 3 * q), mesh = get_arg_val<uint32_t>(PEERS + 3 * q + 1);
         const bool fwd = get_arg_val<uint32_t>(PEERS + 3 * q + 2) != 0;
         auto& mgr = link ? fabric2 : fabric;
@@ -241,6 +247,12 @@ void kernel_main() {
             h->to_noc_unicast_atomic_inc(tt::tt_fabric::NocUnicastAtomicIncCommandHeader{dst_noc, 1});
             conn.wait_for_empty_write_slot();
             conn.send_payload_flush_blocking_from_address((uint32_t)h, sizeof(PACKET_HEADER_TYPE));
+        } else if (NB_SEND && hslot != nullptr) {
+            fabric_set_unicast_route(hslot, chip, mesh);
+            hslot->to_noc_unicast_write(tt::tt_fabric::NocUnicastCommandHeader{dst_noc}, size);
+            conn.wait_for_empty_write_slot();
+            conn.send_payload_without_header_non_blocking_from_address(src, size);
+            conn.send_payload_flush_non_blocking_from_address((uint32_t)hslot, sizeof(PACKET_HEADER_TYPE));
         } else {
             h->to_noc_unicast_write(tt::tt_fabric::NocUnicastCommandHeader{dst_noc}, size);
             conn.wait_for_empty_write_slot();
@@ -261,10 +273,12 @@ void kernel_main() {
                 FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
         }
         DataflowBuffer hb(cb_hdr);
-        hb.reserve_back(6);
+        hb.reserve_back(6 + (TP - 1) * PKTS);
         const uint32_t h0 = hb.get_write_ptr();
-        hb.push_back(6);
+        hb.push_back(6 + (TP - 1) * PKTS);
         constexpr uint32_t HSZ = (sizeof(PACKET_HEADER_TYPE) + 63) & ~63u;
+        static_assert(HSZ <= 256, "a header a cb_hdr page");
+        h_data = h0 + 6 * 256;
         for (uint32_t l = 0; l < 2; ++l) {
             hdr[l][0] = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + (3 * l) * HSZ);
             hdr[l][1] = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + (3 * l + 1) * HSZ);
@@ -320,8 +334,13 @@ void kernel_main() {
             }
             const uint32_t src = send_l1 + (q < my_pos ? q : q - 1) * NF * X_TILE;
             const uint32_t dst = recv_l1 + (my_pos < q ? my_pos : my_pos - 1) * NF * X_TILE;  // on chip q
+            const uint32_t qi = q < my_pos ? q : q - 1;
             for (uint32_t off = 0, k = 0; off < NF * X_TILE; off += PAYLOAD, ++k) {
-                send(q, src + off, safe_get_noc_addr(hub_nx, hub_ny, dst + off, 0), PAYLOAD, false, LINKS == 2 ? (k & 1) : 0);
+                volatile PACKET_HEADER_TYPE* hs = nullptr;
+                if constexpr (NB_SEND) {
+                    hs = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h_data + (qi * PKTS + k) * 256);
+                }
+                send(q, src + off, safe_get_noc_addr(hub_nx, hub_ny, dst + off, 0), PAYLOAD, false, LINKS == 2 ? (k & 1) : 0, hs);
             }
             for (uint32_t l = 0; l < LINKS; ++l) {
                 send(q, 0, safe_get_noc_addr(hub_nx, hub_ny, gsem_rx_addr, 0), 0, true, l);
