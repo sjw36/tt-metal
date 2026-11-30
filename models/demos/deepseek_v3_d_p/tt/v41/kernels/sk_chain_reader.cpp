@@ -18,8 +18,10 @@
 //
 // A core that owns no column returns at once (core 0 always owns column 0). Multicast on this RISC's NoC (NoC 0).
 //
-// compile_time_args = [cb_x, cb_w, KT, NT, BLK, RING, GRID_N, X_SENDERS, X_TILE, W_TILE, LAYERS,
+// compile_time_args = [cb_x, cb_w, KT, NT, BLK, RING, GRID_N, X_SENDERS, X_TILE, W_TILE, LAYERS, COL_CONTIG,
 //                      TensorAccessorArgs(x)..., TensorAccessorArgs(w_0)...]
+// COL_CONTIG: the weights in decode_dense.column_memory_config, a column's K tiles one contiguous shard,
+// so a block of BLK tiles is one read (kernels/dense_row_reader.cpp's COL_CONTIG); the arithmetic is unchanged.
 // runtime args      = [x_addr, is_core0, core0_nx, core0_ny, gx0, gy0, gx1, gy1, sem_xgo, sem_xready, sem_cnt,
 //                      x_sender, x_first, x_count, n_units, w_addr * LAYERS, j * n_units]
 
@@ -57,7 +59,8 @@ void kernel_main() {
     constexpr uint32_t X_TILE = get_compile_time_arg_val(8);
     constexpr uint32_t W_TILE = get_compile_time_arg_val(9);
     constexpr uint32_t LAYERS = get_compile_time_arg_val(10);
-    constexpr auto x_args = TensorAccessorArgs<11>();
+    constexpr uint32_t COL_CONTIG = get_compile_time_arg_val(11);  // 1: the weights column-sharded (DecodeDense's)
+    constexpr auto x_args = TensorAccessorArgs<12>();
     constexpr auto w_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     static_assert(KT % BLK == 0, "the blocks must tile K");
     static_assert(RING >= 3, "two blocks in flight beside the one the compute reads");
@@ -84,8 +87,13 @@ void kernel_main() {
             const uint32_t slot = gb % RING;
             noc_async_read_set_trid(1 + (gb & 1));
             const uint32_t n = get_arg_val<uint32_t>(UNITS + u), k0 = b * BLK;
-            for (uint32_t t = 0; t < BLK; ++t) {
-                noc_async_read(w.get_noc_addr((k0 + t) * NT + n), w_l1 + (slot * BLK + t) * W_TILE, W_TILE);
+            if constexpr (COL_CONTIG) {
+                // a column's K tiles are one contiguous shard in one bank: a block is one request
+                noc_async_read(w.get_noc_addr(k0 * NT + n), w_l1 + slot * BLK * W_TILE, BLK * W_TILE);
+            } else {
+                for (uint32_t t = 0; t < BLK; ++t) {
+                    noc_async_read(w.get_noc_addr((k0 + t) * NT + n), w_l1 + (slot * BLK + t) * W_TILE, W_TILE);
+                }
             }
             ++gb;
         };

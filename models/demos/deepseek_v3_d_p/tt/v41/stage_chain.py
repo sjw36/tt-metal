@@ -12,6 +12,7 @@ first weight blocks are read before its row is ready. The kernels are ``kernels/
 A probe of the mechanism, not a model path: square bfp8 weights in DRAM (interleaved), one bf16 row block."""
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tt.v41.decode_dense import is_column_sharded
 
 _KERNELS = "models/demos/deepseek_v3_d_p/tt/v41/kernels"
 _TILE = 32
@@ -28,7 +29,11 @@ class DenseChain:
         for w in ws:
             assert w.dtype == ttnn.bfloat8_b and w.layout == ttnn.TILE_LAYOUT, (w.dtype, w.layout)
             assert tuple(int(d) for d in w.padded_shape) == shape, w.padded_shape
-            assert w.memory_config().buffer_type == ttnn.BufferType.DRAM and not w.memory_config().is_sharded()
+            assert w.memory_config().buffer_type == ttnn.BufferType.DRAM
+        # the weights interleaved, or column-sharded (decode_dense.column_memory_config), all alike
+        self.col_contig = is_column_sharded(ws[0])
+        for w in ws:
+            assert is_column_sharded(w) == self.col_contig and (self.col_contig or not w.memory_config().is_sharded())
         self.ws, self.device, self.L = ws, device, len(ws)
         self.D = shape[3]
         self.KT = self.NT = self.D // _TILE
@@ -82,7 +87,7 @@ class DenseChain:
                 kernel_source=f"{_KERNELS}/sk_chain_reader.cpp",
                 core_ranges=self.cores,
                 compile_time_args=[cb_x, cb_w, self.KT, self.NT, self.BLK, self.RING, self.n_cores, self.X_SENDERS]
-                + [X_TILE, W_TILE, self.L]
+                + [X_TILE, W_TILE, self.L, int(self.col_contig)]
                 + ttnn.TensorAccessorArgs(x).get_compile_time_args()
                 + ttnn.TensorAccessorArgs(self.ws[0]).get_compile_time_args(),
                 runtime_args=rd,
