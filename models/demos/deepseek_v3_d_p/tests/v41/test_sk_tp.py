@@ -78,8 +78,11 @@ def test_sk_tp(mesh_device, device_params):
                 ref = parts
         chain = DenseChainTP(ws, mesh_device, tp=TP, exchange=True)
         probe = DenseChainTP(ws, mesh_device, tp=TP, exchange=False)
+        chain_m = DenseChainTP(ws, mesh_device, tp=TP, exchange=True, mcast=True)  # the second form
         got = _per_chip(chain(x), rows, cols)
         eq = [torch.equal(got[r][c], ref[r][c]) for r in range(rows) for c in range(cols)]
+        got_m = _per_chip(chain_m(x), rows, cols)
+        eq_m = [torch.equal(got_m[r][c], ref[r][c]) for r in range(rows) for c in range(cols)]
         g_all = torch.stack([torch.stack(row) for row in got])
         r_all = torch.stack([torch.stack(row) for row in ref])
         mb_chip = D * DC * W_TILE_BYTES / 1e6
@@ -90,10 +93,13 @@ def test_sk_tp(mesh_device, device_params):
             "row_part_bytes_a_chip": DC * 32 * 2,
             "mb_a_product_a_chip": round(mb_chip, 3),
             "equal_chips": f"{sum(eq)}/{len(eq)}",
+            "mcast_equal_chips": f"{sum(eq_m)}/{len(eq_m)}",
             "vs_ref": _stats(g_all, r_all),
         }
         if not all(eq):
             failures.append(f"D={D}: not bit-identical on {len(eq) - sum(eq)} chips")
+        if not all(eq_m):
+            failures.append(f"D={D}: the multicast form not bit-identical on {len(eq_m) - sum(eq_m)} chips")
 
         def dd_chain():  # ten DecodeDense programs on the slice, the input row reused (no gather): the compute's time
             outs = [d(x) for d in dds]
@@ -101,7 +107,13 @@ def test_sk_tp(mesh_device, device_params):
                 ttnn.deallocate(o)
             return outs[-1]
 
-        for name, fn in (("tp_chain", lambda: chain(x)), ("tp_probe_no_exchange", lambda: probe(x)), ("dd_x10", dd_chain)):
+        arms = (
+            ("tp_chain", lambda: chain(x)),
+            ("tp_chain_mcast", lambda: chain_m(x)),
+            ("tp_probe_no_exchange", lambda: probe(x)),
+            ("dd_x10", dd_chain),
+        )
+        for name, fn in arms:
             t = _trace_us(mesh_device, fn, calls, replays)
             entry[f"{name}_us"] = t
             entry[f"{name}_us_a_product"] = round(t["median"] / layers, 2)
@@ -109,6 +121,9 @@ def test_sk_tp(mesh_device, device_params):
         entry["exchange_us_a_call"] = round(ex, 1)
         entry["exchange_us_each"] = round(ex / (layers - 1), 2)  # layers - 1 exchanges a call (and one ready round)
         entry["exchange_gbps_a_chip_out"] = round(DC * 32 * 2 * (TP - 1) / (ex / (layers - 1)) / 1e3, 2) if ex > 0 else None
+        exm = entry["tp_chain_mcast_us"]["median"] - entry["tp_probe_no_exchange_us"]["median"]
+        entry["mcast_exchange_us_a_call"] = round(exm, 1)
+        entry["mcast_exchange_us_each"] = round(exm / (layers - 1), 2)
         logger.info(f"sk tp D={D}: {entry}")
         result["dims"][str(D)] = entry
         for w in ws:

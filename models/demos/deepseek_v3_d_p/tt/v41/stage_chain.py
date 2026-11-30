@@ -282,7 +282,9 @@ class DenseChainTP:
 
     RING = 3
 
-    def __init__(self, ws, mesh_device, tp: int = 4, exchange: bool = True, fidelity=ttnn.MathFidelity.HiFi2):
+    def __init__(
+        self, ws, mesh_device, tp: int = 4, exchange: bool = True, mcast: bool = False, fidelity=ttnn.MathFidelity.HiFi2
+    ):
         shape = tuple(int(d) for d in ws[0].padded_shape)
         assert len(shape) == 4 and shape[:2] == (1, 1) and shape[2] == shape[3] * tp, (shape, tp)
         self.col_contig = is_column_sharded(ws[0])
@@ -290,6 +292,7 @@ class DenseChainTP:
             assert w.dtype == ttnn.bfloat8_b and w.layout == ttnn.TILE_LAYOUT, (w.dtype, w.layout)
             assert tuple(int(d) for d in w.padded_shape) == shape and is_column_sharded(w) == self.col_contig
         self.ws, self.mesh, self.tp, self.exchange, self.LAYERS = ws, mesh_device, tp, exchange, len(ws)
+        self.mcast = mcast  # the second form: one line multicast a direction (kernels/sk_tp2_reader.cpp)
         self.D = shape[2]
         self.KT = self.D // _TILE
         self.NTC = shape[3] // _TILE
@@ -348,10 +351,20 @@ class DenseChainTP:
                 g, pos = divmod(col, self.tp)
                 me, _, _ = self._node(r, col)
                 peers = []
-                for q in range(self.tp):
-                    if q != pos:
-                        _, chip, mesh = self._node(r, g * self.tp + q)
-                        peers += [chip, mesh, int(q > pos)]
+                if self.mcast:
+                    for nb_col, n_targets in ((col + 1, self.tp - 1 - pos), (col - 1, pos)):
+                        if n_targets == 0:
+                            peers += [0] * 7
+                            continue
+                        nb, chip, mesh = self._node(r, nb_col)
+                        hops = [0, 0, 0, 0]
+                        hops[ttnn.get_eth_forwarding_direction(me, nb)] = n_targets
+                        peers += [1, chip, mesh] + hops
+                else:
+                    for q in range(self.tp):
+                        if q != pos:
+                            _, chip, mesh = self._node(r, g * self.tp + q)
+                            peers += [chip, mesh, int(q > pos)]
                 rd, wr, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
                 for i in range(self.n_cores):
                     cx, cy = i % self.gx, i // self.gx
@@ -371,7 +384,7 @@ class DenseChainTP:
                     cm[cx][cy] = [len(units)]
                 kernels = [
                     ttnn.KernelDescriptor(
-                        kernel_source=f"{_KERNELS}/sk_tp_reader.cpp",
+                        kernel_source=f"{_KERNELS}/{'sk_tp2_reader' if self.mcast else 'sk_tp_reader'}.cpp",
                         core_ranges=self.cores,
                         compile_time_args=[cb_x, cb_w, cb_hdr, self.KT, self.NTC, self.BLK, self.RING, self.n_cores]
                         + [self.X_SENDERS, X_TILE, W_TILE, self.LAYERS, int(self.col_contig), self.tp, self.NTC]
