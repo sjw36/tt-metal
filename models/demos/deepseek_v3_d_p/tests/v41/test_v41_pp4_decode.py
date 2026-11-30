@@ -118,6 +118,10 @@ DUMP = os.environ.get("V41_PP4_DEC_DUMP")
 TEXT_REPEAT = os.environ.get("V41_PP4_TEXT_REPEAT", "0") == "1"
 TEXT_BASE = 150000  # tokens of the text taken as the repeated unit (it has ~180K)
 PROMPTS = os.environ.get("V41_PP4_PROMPTS", "same")
+# 1 = free-running greedy decode (the microbatch schedule only): from step 1 every user is
+# fed its own previous argmax instead of its text's next token, so two runs show where a stream diverges after a
+# differing argmax; book_top1 is then the share of steps whose argmax is the text's token
+FREE = os.environ.get("V41_PP4_FREE", "0") == "1"
 assert PROMPTS in ("same", "distinct"), f"V41_PP4_PROMPTS must be same or distinct, not {PROMPTS!r}"
 STRIDE = int(os.environ.get("V41_PP4_STRIDE", 1024))
 NDIST = (int(os.environ.get("V41_PP4_DISTINCT", 0)) or 2 * USERS) if PROMPTS == "distinct" else 1
@@ -516,6 +520,8 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
     um = groups[0][0].users
 
     def tokens_at(m: int, t: int) -> dict:
+        if FREE and t > 0:  # free-running greedy: each user its own previous argmax (needs prep0=after_read)
+            return {slot: _top(outs[(t - 1, user(m, slot))]) for slot in range(2 * um)}
         return {slot: int(text[_off(user(m, slot)) + PROMPT + t]) for slot in range(2 * um)}
 
     # steps 0 .. WARM-1 serially, one microbatch after another (eager, eager, the capture)
