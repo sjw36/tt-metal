@@ -111,20 +111,24 @@ class _V41Site(TtMHCWrap):
         if "split" in SK_MHC and int(x.shape[-2]) == 32 and self.tp_factor > 1 and not x.memory_config().is_sharded():
             T = x.shape[-2]
             outs = tuple(ttnn.reshape(t, [1, 1, T, t.shape[-1]]) for t in sk_split_for(self)(x))
-            if os.environ.get("V41_SK_MHC_CHECK") == "1" and not getattr(self, "_sk_checked", False):
-                # the first call only: an eager step, before any capture
-                self._sk_checked = True
+            n_check = int(os.environ.get("V41_SK_MHC_CHECK", "0") or 0)
+            if getattr(self, "_sk_checked", 0) < n_check:
+                # the first n_check calls: eager steps, before any capture
+                self._sk_checked = getattr(self, "_sk_checked", 0) + 1
                 ref = super().split(x)
                 from loguru import logger
 
-                words = []
-                for a_t, b_t in zip(ref, outs):
-                    for da, db in zip(ttnn.get_device_tensors(a_t), ttnn.get_device_tensors(b_t)):
-                        ta, tb = ttnn.to_torch(da).float(), ttnn.to_torch(db).float()
+                words, where = [], []
+                for k, (a_t, b_t) in enumerate(zip(ref, outs)):
+                    for c, (da, db) in enumerate(zip(ttnn.get_device_tensors(a_t), ttnn.get_device_tensors(b_t))):
+                        ta, tb = ttnn.to_torch(da).float().reshape(32, -1), ttnn.to_torch(db).float().reshape(32, -1)
                         words.append((int((ta != tb).sum()), float((ta - tb).abs().max())))
+                        for r, j in (ta != tb).nonzero().tolist()[:3]:
+                            where.append((k, c, r, j, float(ta[r, j]), float(tb[r, j])))
                 logger.info(
                     f"V41_SK_MHC_CHECK site {id(self)} x {tuple(x.shape)} {x.memory_config()} dtype {x.dtype}: "
-                    f"pre/post/comb words differ, max abs, per chip: {words}"
+                    f"call {self._sk_checked}: pre/post/comb words differ, max abs, per chip: {words}; first (out, chip, "
+                    f"row, col, ref, sk): {where[:6]}"
                 )
             return outs
         return super().split(x)
