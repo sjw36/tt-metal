@@ -102,13 +102,16 @@ def test_sk_split(mesh_device, device_params):
 
         return f
 
-    # traced against eager on the same input (eager calls in the model are bit-identical, the traced decode
-    # is not): each path captured for `calls` calls, replayed, every call's outputs against the path's eager outputs
+    # traced against eager (eager calls in the model are bit-identical, the traced decode is not): each path
+    # captured for `calls` calls, each on its own input (a stale operand from the previous call then shows), replayed,
+    # every call's outputs against the path's eager outputs on the same input
+    xs = [streams(200 + i) for i in range(calls)]
+
     def traced_vs_eager(fn, name):
-        eager = [chips(t) for t in fn(x)]
+        eager = [[chips(t) for t in fn(xi)] for xi in xs]
         ttnn.synchronize_device(sub)
         tid = ttnn.begin_trace_capture(sub, cq_id=0)
-        outs = [fn(x) for _ in range(calls)]
+        outs = [fn(xi) for xi in xs]
         ttnn.end_trace_capture(sub, tid, cq_id=0)
         bad = []
         for rep in range(3):
@@ -117,9 +120,9 @@ def test_sk_split(mesh_device, device_params):
             for i, o in enumerate(outs):
                 for k, t in enumerate(o):
                     got = chips(t)
-                    w = sum(int((p != q).sum()) for p, q in zip(got, eager[k]))
+                    w = sum(int((p != q).sum()) for p, q in zip(got, eager[i][k]))
                     if w:
-                        bad.append([rep, i, k, w, max(float((p - q).abs().max()) for p, q in zip(got, eager[k]))])
+                        bad.append([rep, i, k, w, max(float((p - q).abs().max()) for p, q in zip(got, eager[i][k]))])
         ttnn.release_trace(sub, tid)
         for o in outs:
             for t in o:
