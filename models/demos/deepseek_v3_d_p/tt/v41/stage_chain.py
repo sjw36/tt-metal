@@ -305,7 +305,7 @@ class DenseChainTP:
         self.noc = [noc(i % self.gx, i // self.gx) for i in range(self.n_cores)]
         c00, c11 = self.noc[0], self.noc[-1]
         self.rect = [c00.x, c00.y, c11.x, c11.y]
-        self.X_SENDERS = min(self.gy, self.KT)
+        self.X_SENDERS = min(self.gy, self.KT, self.NTC)  # the row's readers are cores that own a column
         self.units = [[j for j in range(self.NTC) if j % self.n_cores == i] for i in range(self.n_cores)]
         assert all(self.units[i] for i in range(self.X_SENDERS)), "every row sender owns a column"
         stripe, extra = divmod(self.KT, self.X_SENDERS)
