@@ -76,7 +76,7 @@ def test_sk_out(mesh_device, device_params):
         ttnn.deallocate(out)
         return y
 
-    sk = SkOut(wo_a, wo_b, sub, wob_late=1, fidelity="hifi4", timers=True)
+    sk = SkOut(wo_a, wo_b, sub, wob_late=1, fidelity="hifi4", timers=True)  # form
     sk_early = SkOut(wo_a, wo_b, sub, wob_late=0, fidelity="hifi4")
     sk_h2 = SkOut(wo_a, wo_b, sub, wob_late=1, fidelity="hifi2")
     sk_h2e = SkOut(wo_a, wo_b, sub, wob_late=0, fidelity="hifi2")

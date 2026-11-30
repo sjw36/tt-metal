@@ -330,7 +330,7 @@ class SkOut:
         modes = {"early": 0, "row": 1, "balanced": 2, "row_first": 3}
         self.links = int(os.environ.get("V41_SK_LINKS", 1) if links is None else links)
         assert self.links in (1, 2), self.links
-        mode = os.environ.get("V41_SK_WOB", "row") if wob_late is None else wob_late
+        mode = os.environ.get("V41_SK_WOB", "balanced") if wob_late is None else wob_late
         self.wob_late = modes[mode] if isinstance(mode, str) else int(mode)
         wa_mode = os.environ.get("V41_SK_WA", "start") if wa_late is None else wa_late
         self.wa_late = {"start": 0, "row": 1}[wa_mode] if isinstance(wa_mode, str) else int(wa_mode)
@@ -511,9 +511,22 @@ class SkOut:
         return c00.x, c00.y, c11.x, c11.y
 
 
+def _column_copy(w, mesh_device):
+    """A column-sharded DRAM copy of ``w`` (``decode_dense.column_memory_config``), made at build, before any
+    capture: a block of a column's K tiles is one request (111.9 us against 124.6 interleaved)."""
+    from models.demos.deepseek_v3_d_p.tt.v41.decode_dense import column_memory_config
+
+    mc = column_memory_config(mesh_device, int(w.padded_shape[-2]))
+    return ttnn.to_device(ttnn.from_device(w), mesh_device, memory_config=mc)
+
+
 def sk_out_for(attn) -> SkOut:
-    """The layer's :class:`SkOut`, built at its first decode call (before any capture)."""
+    """The layer's :class:`SkOut`, built at its first decode call (before any capture). ``V41_SK_OUT_COL`` (default
+    1): on column-sharded copies of ``wo_a`` / ``wo_b`` (20 MB a chip a layer more DRAM), else the layer's own."""
     sk = getattr(attn, "_sk_out", None)
     if sk is None:
-        sk = attn._sk_out = SkOut(attn.wo_a, attn.wo_b, attn.mesh_device, tp=attn.tp)
+        wa, wb = attn.wo_a, attn.wo_b
+        if os.environ.get("V41_SK_OUT_COL", "1") == "1":
+            wa, wb = _column_copy(wa, attn.mesh_device), _column_copy(wb, attn.mesh_device)
+        sk = attn._sk_out = SkOut(wa, wb, attn.mesh_device, tp=attn.tp)
     return sk
