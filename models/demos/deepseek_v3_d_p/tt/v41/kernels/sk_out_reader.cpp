@@ -1,0 +1,281 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// Reader of the attention's output chain (tt/v41/sk_attn.py SkOut). The class
+// docstring has the phases. Semaphores (program, on every core): GO (set by the chip hub, core 0: 2 = wo_b's row
+// multicast, 3 = the reduce-scatter's exchange done), XREADY (on a group hub: its row's senders), GGO (set by a
+// group hub: 1 = its group's row multicast), QR (on the chip hub: the QDQ'd wo_a tiles in), PARTS (on the chip
+// hub: the partials for other chips in its send area). The hub's send and receive areas hold TP - 1 slices of NF
+// tiles, a peer's slice at index q < pos ? q : q - 1 (q the peer's position; on the receiver, pos is its own).
+//
+// compile_time_args = [cb_x, cb_w, cb_xb, cb_sum, cb_scaler, cb_send, cb_recv, cb_hdr, G, KA, NA, KB, NB, NF, BLK,
+//                      RING, GRID_N, X_SENDERS, X_TILE, W_TILE, TP, PAYLOAD, WOB_LATE, cb_info,
+//                      TensorAccessorArgs(o, wo_a, wo_b)...]
+// runtime args      = [o, wo_a, wo_b addresses, is_hub, is_ghub, hub_nx, hub_ny, ghub_nx, ghub_ny, gr x0 y0 x1 y1
+//                      (the group's rows), x0 y0 x1 y1 (the grid), g, a_col (0xFFFF: none), x_sender, x_first,
+//                      x_count, my_pos, gsem_ready, gsem_rx, my_nx, my_ny, fin (0xFFFF: none), (chip, mesh, fwd) * TP,
+//                      n_b, j * n_b, fabric connection args (hub only)]
+
+#include <cstdint>
+
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
+#include "tt_metal/fabric/hw/inc/noc_addr.h"
+#include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
+
+constexpr uint32_t SEM_GO = 0, SEM_XREADY = 1, SEM_GGO = 2, SEM_QR = 3, SEM_PARTS = 4;
+constexpr uint32_t SK_NO_COL = 0xFFFF;
+
+void kernel_main() {
+    const uint32_t o_addr = get_arg_val<uint32_t>(0);
+    const uint32_t wa_addr = get_arg_val<uint32_t>(1);
+    const uint32_t wb_addr = get_arg_val<uint32_t>(2);
+    const uint32_t is_hub = get_arg_val<uint32_t>(3);
+    const uint32_t is_ghub = get_arg_val<uint32_t>(4);
+    const uint32_t hub_nx = get_arg_val<uint32_t>(5);
+    const uint32_t hub_ny = get_arg_val<uint32_t>(6);
+    const uint32_t ghub_nx = get_arg_val<uint32_t>(7);
+    const uint32_t ghub_ny = get_arg_val<uint32_t>(8);
+    const uint32_t rx0 = get_arg_val<uint32_t>(9), ry0 = get_arg_val<uint32_t>(10);
+    const uint32_t rx1 = get_arg_val<uint32_t>(11), ry1 = get_arg_val<uint32_t>(12);
+    const uint32_t gx0 = get_arg_val<uint32_t>(13), gy0 = get_arg_val<uint32_t>(14);
+    const uint32_t gx1 = get_arg_val<uint32_t>(15), gy1 = get_arg_val<uint32_t>(16);
+    const uint32_t g = get_arg_val<uint32_t>(17);
+    const uint32_t a_col = get_arg_val<uint32_t>(18);
+    const uint32_t x_sender = get_arg_val<uint32_t>(19);
+    const uint32_t x_first = get_arg_val<uint32_t>(20);
+    const uint32_t x_count = get_arg_val<uint32_t>(21);
+    const uint32_t my_pos = get_arg_val<uint32_t>(22);
+    const uint32_t gsem_ready_addr = get_arg_val<uint32_t>(23);
+    const uint32_t gsem_rx_addr = get_arg_val<uint32_t>(24);
+    const uint32_t my_nx = get_arg_val<uint32_t>(25);
+    const uint32_t my_ny = get_arg_val<uint32_t>(26);
+    const uint32_t fin = get_arg_val<uint32_t>(27);
+    constexpr uint32_t PEERS = 28;
+
+    constexpr uint32_t cb_x = get_compile_time_arg_val(0);
+    constexpr uint32_t cb_w = get_compile_time_arg_val(1);
+    constexpr uint32_t cb_xb = get_compile_time_arg_val(2);
+    constexpr uint32_t cb_sum = get_compile_time_arg_val(3);
+    constexpr uint32_t cb_scaler = get_compile_time_arg_val(4);
+    constexpr uint32_t cb_send = get_compile_time_arg_val(5);
+    constexpr uint32_t cb_recv = get_compile_time_arg_val(6);
+    constexpr uint32_t cb_hdr = get_compile_time_arg_val(7);
+    constexpr uint32_t G = get_compile_time_arg_val(8);
+    constexpr uint32_t KA = get_compile_time_arg_val(9);
+    constexpr uint32_t NA = get_compile_time_arg_val(10);
+    constexpr uint32_t KB = get_compile_time_arg_val(11);
+    constexpr uint32_t NB = get_compile_time_arg_val(12);
+    constexpr uint32_t NF = get_compile_time_arg_val(13);
+    constexpr uint32_t BLK = get_compile_time_arg_val(14);
+    constexpr uint32_t RING = get_compile_time_arg_val(15);
+    constexpr uint32_t GRID_N = get_compile_time_arg_val(16);
+    constexpr uint32_t X_SENDERS = get_compile_time_arg_val(17);
+    constexpr uint32_t X_TILE = get_compile_time_arg_val(18);
+    constexpr uint32_t W_TILE = get_compile_time_arg_val(19);
+    constexpr uint32_t TP = get_compile_time_arg_val(20);
+    constexpr uint32_t PAYLOAD = get_compile_time_arg_val(21);
+    constexpr uint32_t WOB_LATE = get_compile_time_arg_val(22);
+    constexpr uint32_t cb_info = get_compile_time_arg_val(23);
+    constexpr auto o_args = TensorAccessorArgs<24>();
+    constexpr auto wa_args = TensorAccessorArgs<o_args.next_compile_time_args_offset()>();
+    constexpr auto wb_args = TensorAccessorArgs<wa_args.next_compile_time_args_offset()>();
+    constexpr uint32_t NBA = KA / BLK, NBB = KB / BLK;
+    constexpr uint32_t GROUP_N = GRID_N / G;
+    static_assert(KA % BLK == 0 && KB % BLK == 0, "the blocks must tile K");
+    static_assert((NF * X_TILE) % PAYLOAD == 0, "a peer's slice must be whole packets");
+    constexpr uint32_t NB_ARG = PEERS + 3 * TP;
+    const uint32_t n_b = get_arg_val<uint32_t>(NB_ARG);
+
+    const auto o = TensorAccessor(o_args, o_addr, X_TILE);
+    const auto wa = TensorAccessor(wa_args, wa_addr, W_TILE);
+    const auto wb = TensorAccessor(wb_args, wb_addr, W_TILE);
+    DataflowBuffer xbuf(cb_x), wbuf(cb_w), xbb(cb_xb), sum(cb_sum), scal(cb_scaler);
+    volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_GO));
+    volatile tt_l1_ptr uint32_t* ggo = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_GGO));
+    auto sem_ptr = [](uint32_t id) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id)); };
+
+    // the row's stripe first
+    xbuf.reserve_back(KA);
+    const uint32_t x_l1 = xbuf.get_write_ptr();
+    if (x_sender) {
+        noc_async_read_set_trid(4);
+        for (uint32_t t = x_first; t < x_first + x_count; ++t) {
+            noc_async_read(o.get_noc_addr(g * KA + t), x_l1 + t * X_TILE, X_TILE);
+        }
+    }
+    // the weights: wo_a's column (owners) at once, wo_b's after the group row (WOB_LATE = 1) or at once (0)
+    wbuf.reserve_back(RING * BLK);
+    const uint32_t w_l1 = wbuf.get_write_ptr();
+    uint32_t slot = 0;
+    if (a_col != SK_NO_COL) {
+        noc_async_read_set_trid(1);
+        for (uint32_t b = 0; b < NBA; ++b, ++slot) {
+            for (uint32_t t = 0; t < BLK; ++t) {
+                noc_async_read(wa.get_noc_addr((g * KA + b * BLK + t) * NA + a_col), w_l1 + (slot * BLK + t) * W_TILE, W_TILE);
+            }
+        }
+    }
+    auto issue_wob = [&]() {
+        noc_async_read_set_trid(2);
+        for (uint32_t u = 0; u < n_b; ++u) {
+            const uint32_t j = get_arg_val<uint32_t>(NB_ARG + 1 + u);
+            for (uint32_t b = 0; b < NBB; ++b, ++slot) {
+                for (uint32_t t = 0; t < BLK; ++t) {
+                    noc_async_read(wb.get_noc_addr((b * BLK + t) * NB + j), w_l1 + (slot * BLK + t) * W_TILE, W_TILE);
+                }
+            }
+        }
+    };
+    if constexpr (WOB_LATE == 0) {
+        issue_wob();
+    }
+    {  // the QDQ reduce scaler (1.0 in each face's first row)
+        scal.reserve_back(1);
+        volatile tt_l1_ptr uint32_t* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scal.get_write_ptr());
+        for (uint32_t w = 0; w < X_TILE / 4; ++w) {
+            s[w] = (w % 128) < 8 ? 0x3F803F80u : 0u;
+        }
+        scal.push_back(1);
+    }
+
+    // phase 1: the group's row, gathered by the group hub and multicast in the group's rows
+    if (x_sender) {
+        noc_async_read_barrier_with_trid(4);
+        noc_async_write(x_l1 + x_first * X_TILE, get_noc_addr(ghub_nx, ghub_ny, x_l1 + x_first * X_TILE), x_count * X_TILE);
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(ghub_nx, ghub_ny, get_semaphore(SEM_XREADY)), 1);
+    }
+    if (is_ghub) {
+        noc_semaphore_wait_min(sem_ptr(SEM_XREADY), X_SENDERS);
+        noc_async_write_multicast(x_l1, get_noc_multicast_addr(rx0, ry0, rx1, ry1, x_l1), KA * X_TILE, GROUP_N - 1);
+        noc_async_write_barrier();
+        *ggo = 1;
+        noc_semaphore_set_multicast(get_semaphore(SEM_GGO), get_noc_multicast_addr(rx0, ry0, rx1, ry1, get_semaphore(SEM_GGO)), GROUP_N - 1);
+    }
+    noc_semaphore_wait_min(ggo, 1);
+    xbuf.push_back(KA);
+    if constexpr (WOB_LATE == 1) {
+        issue_wob();
+    }
+    if (a_col != SK_NO_COL) {
+        noc_async_read_barrier_with_trid(1);
+        wbuf.push_back(NBA * BLK);
+    }
+
+    // the hub: fabric opened, "ready" sent
+    FabricConnectionManager fabric;
+    volatile PACKET_HEADER_TYPE* hdr[2] = {nullptr, nullptr};
+    volatile PACKET_HEADER_TYPE* hdr_sem = nullptr;
+    volatile tt_l1_ptr uint32_t* gsem_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gsem_ready_addr);
+    volatile tt_l1_ptr uint32_t* gsem_rx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gsem_rx_addr);
+    auto send = [&](uint32_t q, uint32_t src, uint64_t dst_noc, uint32_t size, bool sem) {
+        const uint32_t chip = get_arg_val<uint32_t>(PEERS + 3 * q), mesh = get_arg_val<uint32_t>(PEERS + 3 * q + 1);
+        const bool fwd = get_arg_val<uint32_t>(PEERS + 3 * q + 2) != 0;
+        auto& conn = fwd ? fabric.get_forward_connection() : fabric.get_backward_connection();
+        volatile PACKET_HEADER_TYPE* h = sem ? hdr_sem : hdr[fwd ? 0 : 1];
+        fabric_set_unicast_route(h, chip, mesh);
+        if (sem) {
+            h->to_noc_unicast_atomic_inc(tt::tt_fabric::NocUnicastAtomicIncCommandHeader{dst_noc, 1});
+            conn.wait_for_empty_write_slot();
+            conn.send_payload_flush_blocking_from_address((uint32_t)h, sizeof(PACKET_HEADER_TYPE));
+        } else {
+            h->to_noc_unicast_write(tt::tt_fabric::NocUnicastCommandHeader{dst_noc}, size);
+            conn.wait_for_empty_write_slot();
+            conn.send_payload_without_header_non_blocking_from_address(src, size);
+            conn.send_payload_blocking_from_address((uint32_t)h, sizeof(PACKET_HEADER_TYPE));
+        }
+    };
+    uint32_t send_l1 = 0, recv_l1 = 0;
+    if (is_hub) {
+        DataflowBuffer sb(cb_send), rb(cb_recv);
+        send_l1 = sb.get_write_ptr();
+        recv_l1 = rb.get_write_ptr();
+        size_t arg_idx = NB_ARG + 1 + n_b;
+        fabric = FabricConnectionManager::build_from_args<
+            FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
+        DataflowBuffer hb(cb_hdr);
+        hb.reserve_back(3);
+        const uint32_t h0 = hb.get_write_ptr();
+        hb.push_back(3);
+        constexpr uint32_t HSZ = (sizeof(PACKET_HEADER_TYPE) + 63) & ~63u;
+        hdr[0] = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0);
+        hdr[1] = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + HSZ);
+        hdr_sem = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + 2 * HSZ);
+        fabric.open_finish();
+        const uint64_t peer_ready = safe_get_noc_addr(hub_nx, hub_ny, gsem_ready_addr, 0);
+        for (uint32_t q = 0; q < TP; ++q) {
+            if (q != my_pos) {
+                send(q, 0, peer_ready, 0, true);
+            }
+        }
+    }
+
+    // phase 2: wo_b's row (the QDQ'd wo_a tiles, written into the hub's cb_xb by the owners)
+    xbb.reserve_back(KB);
+    DataflowBuffer info(cb_info);
+    volatile tt_l1_ptr uint32_t* inf = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(info.get_write_ptr());
+    if (is_hub) {
+        inf[0] = send_l1;  // the hub's send and receive areas, multicast with the row
+        inf[1] = recv_l1;
+        noc_semaphore_wait_min(sem_ptr(SEM_QR), G * NA);
+        noc_async_write_multicast(info.get_write_ptr(), get_noc_multicast_addr(gx0, gy0, gx1, gy1, info.get_write_ptr()), 64, GRID_N - 1);
+        noc_async_write_multicast(xbb.get_write_ptr(), get_noc_multicast_addr(gx0, gy0, gx1, gy1, xbb.get_write_ptr()), KB * X_TILE, GRID_N - 1);
+        noc_async_write_barrier();
+        *go = 2;
+        noc_semaphore_set_multicast(get_semaphore(SEM_GO), get_noc_multicast_addr(gx0, gy0, gx1, gy1, get_semaphore(SEM_GO)), GRID_N - 1);
+    }
+    noc_semaphore_wait_min(go, 2);
+    xbb.push_back(KB);
+    noc_async_read_barrier_with_trid(2);
+    if (n_b) {
+        wbuf.push_back(n_b * NBB * BLK);
+    }
+
+    // phase 3: the reduce-scatter's exchange (the hub), then the final owners pull the peers' partials
+    if (is_hub) {
+        noc_semaphore_wait_min(sem_ptr(SEM_PARTS), (TP - 1) * NF);
+        noc_semaphore_wait_min(gsem_ready, TP - 1);
+        noc_semaphore_inc(get_noc_addr(my_nx, my_ny, gsem_ready_addr), (uint32_t)(0u - (TP - 1)));
+        for (uint32_t q = 0; q < TP; ++q) {
+            if (q == my_pos) {
+                continue;
+            }
+            const uint32_t src = send_l1 + (q < my_pos ? q : q - 1) * NF * X_TILE;
+            const uint32_t dst = recv_l1 + (my_pos < q ? my_pos : my_pos - 1) * NF * X_TILE;  // on chip q
+            for (uint32_t off = 0; off < NF * X_TILE; off += PAYLOAD) {
+                send(q, src + off, safe_get_noc_addr(hub_nx, hub_ny, dst + off, 0), PAYLOAD, false);
+            }
+            send(q, 0, safe_get_noc_addr(hub_nx, hub_ny, gsem_rx_addr, 0), 0, true);
+        }
+        noc_semaphore_wait_min(gsem_rx, TP - 1);
+        *go = 3;
+        noc_semaphore_set_multicast(get_semaphore(SEM_GO), get_noc_multicast_addr(gx0, gy0, gx1, gy1, get_semaphore(SEM_GO)), GRID_N - 1);
+    }
+    if (fin != SK_NO_COL) {
+        sum.reserve_back(TP);  // slot my_pos is written by this core's writer (its own partial)
+        noc_semaphore_wait_min(go, 3);
+        const uint32_t recv = inf[1];  // the chip hub's receive area (cb_info, multicast at GO = 2)
+        noc_async_read_set_trid(5);
+        for (uint32_t q = 0; q < TP; ++q) {
+            if (q != my_pos) {
+                const uint32_t idx = q < my_pos ? q : q - 1;
+                noc_async_read(get_noc_addr(hub_nx, hub_ny, recv + (idx * NF + fin) * X_TILE), sum.get_write_ptr() + q * X_TILE, X_TILE);
+            }
+        }
+        noc_async_read_barrier_with_trid(5);
+        noc_semaphore_wait_min(sem_ptr(SEM_PARTS), 1);  // this core's own partial is in slot my_pos (its writer's)
+        sum.push_back(TP);
+    }
+
+    if (is_hub) {
+        noc_semaphore_inc(get_noc_addr(my_nx, my_ny, gsem_rx_addr), (uint32_t)(0u - (TP - 1)));
+        fabric.close();
+    }
+    noc_async_read_set_trid(0);
+    noc_async_read_barrier();
+    noc_async_write_barrier();
+    noc_async_atomic_barrier();
+}
