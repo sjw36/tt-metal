@@ -227,16 +227,20 @@ void kernel_main() {
         }
     };
     uint32_t recv_l1 = 0;
-    if (is_hub) {
+    if (is_hub) {  // the receive buffer's address, multicast with the row
+        DataflowBuffer recv(cb_recv);
+        recv_l1 = recv.get_write_ptr();
+        info.reserve_back(1);
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(info.get_write_ptr()) = recv_l1;
+    }
+    // the hub's setup (statistics zeroed, fabric opened, "ready" sent), after the row's multicast: nothing needs it
+    // before GO = 2, and the row is on the critical path
+    auto hub_setup = [&]() {
         abuf.reserve_back(3);
         volatile tt_l1_ptr uint32_t* a = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(abuf.get_write_ptr());
         for (uint32_t w = 0; w < 3 * F_TILE / 4; ++w) {
             a[w] = 0;
         }
-        DataflowBuffer recv(cb_recv);
-        recv_l1 = recv.get_write_ptr();
-        info.reserve_back(1);
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(info.get_write_ptr()) = recv_l1;
         size_t arg_idx = NQ_ARG + 1 + n_q;
         fabric = FabricConnectionManager::build_from_args<
             FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
@@ -255,7 +259,7 @@ void kernel_main() {
                 send_dir(d, 0, peer_ready, 0, true);
             }
         }
-    }
+    };
 
     // phase 1: the row
     if (x_sender) {
@@ -271,6 +275,7 @@ void kernel_main() {
         noc_async_write_barrier();
         set_go(1);
         stamp();  // 1: the row multicast
+        hub_setup();
     }
     noc_semaphore_wait_min(go, 1);
     xbuf.push_back(KT);

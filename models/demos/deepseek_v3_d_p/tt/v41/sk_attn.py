@@ -84,7 +84,8 @@ class SkQKV:
             count = (stripe + (i < extra)) if i < self.X_SENDERS else 0
             self.x_parts.append((first, count))
             first += count
-        self.qunits = [[j for j in range(self.NQ) if j % self.n_cores == i] for i in range(self.n_cores)]
+        # wq_b's columns on every core but the hub (its NoC port serves the exchange while the others read)
+        self.qunits = [[]] + [[j for j in range(self.NQ) if j % (self.n_cores - 1) == i - 1] for i in range(1, self.n_cores)]
         self.uq_max = max(len(u) for u in self.qunits)
         self.RING = self.NBK + self.uq_max * self.NBB  # every block a core reads, issued at the start
         max_payload = int(ttnn.get_tt_fabric_max_payload_size_bytes())
