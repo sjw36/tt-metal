@@ -61,6 +61,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.moe import TtV41Moe
 from models.demos.deepseek_v3_d_p.tt.v41.moe_c1 import _SENTINEL as C1_ONEHOT_SENTINEL
 from models.demos.deepseek_v3_d_p.tt.v41.moe_c1 import C1Moe
 from models.demos.deepseek_v3_d_p.tt.v41.pool import RING, V41DecodePool, scatter_rows, to_bfp8_rows
+from models.demos.deepseek_v3_d_p.tt.v41.sk_attn import SK_ATTN, sk_qkv_for
 from models.demos.deepseek_v3_d_p.tt.v41.qdq import fp4_e4m3_qdq, fp8_qdq
 from models.demos.deepseek_v3_d_p.tt.v41.rope import RopeTables, cos_sin
 from models.demos.deepseek_v3_d_p.tt.v41.transformer import TtV41Transformer
@@ -1272,9 +1273,13 @@ class TtV41BatchDecoder(TtV41Decoder):
         rope_key = "ropec" if attn.ratio else "rope0"
         cos, sin = self.inputs[rope_key]
         xq = fp8_qdq(x)
-        qr = ttnn.rms_norm(attn.ccl.tp_all_reduce(attn._dense(xq, "wq_a")), weight=attn.q_norm, epsilon=attn.eps)
-        q = attn._dense(fp8_qdq(qr), "wq_b")  # [1, 1, ROWS, H/tp * head_dim]
-        kv = ttnn.rms_norm(attn.ccl.tp_all_reduce(attn._dense(xq, "wkv")), weight=attn.kv_norm, epsilon=attn.eps)
+        if "qkv" in SK_ATTN:
+            # the three lines below as one program a chip (tt/v41/sk_attn.py)
+            qr, kv, q = sk_qkv_for(attn)(xq)
+        else:
+            qr = ttnn.rms_norm(attn.ccl.tp_all_reduce(attn._dense(xq, "wq_a")), weight=attn.q_norm, epsilon=attn.eps)
+            q = attn._dense(fp8_qdq(qr), "wq_b")  # [1, 1, ROWS, H/tp * head_dim]
+            kv = ttnn.rms_norm(attn.ccl.tp_all_reduce(attn._dense(xq, "wkv")), weight=attn.kv_norm, epsilon=attn.eps)
         kv_format = pool.kv_format if attn.ratio else MlaKvCacheFormat.BF16_RM
         # the reference's QDQ values in bf16 rows, and the same values encoded in bfp8 rows (BFP8_ROWS)
         reference_values = kv_format in (MlaKvCacheFormat.BF16_RM, MlaKvCacheFormat.BFP8_ROWS)

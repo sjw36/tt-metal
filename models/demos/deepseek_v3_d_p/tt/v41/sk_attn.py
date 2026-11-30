@@ -1,0 +1,254 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""The attention's q / kv projection chain as ONE program a chip.
+
+``V41_SK_ATTN=qkv`` replaces, on the decode tile, the stage decoder's
+
+    qr = rms_norm(tp_all_reduce(xq @ wq_a), q_norm);  q = fp8_qdq(qr) @ wq_b;  kv = rms_norm(tp_all_reduce(xq @ wkv), kv_norm)
+
+(``xq = fp8_qdq(x)`` stays the model's op) with :class:`SkQKV`, one JIT ``generic_op`` program a chip over the stage's
+TP rows (``MeshProgramDescriptor``). Per chip, logical core 0 is the hub; cores 1 .. NP own one projection column
+each (``wq_a``'s 40 then ``wkv``'s 16); every core owns ``wq_b`` columns ``j % n_cores``:
+
+1. the row ``xq`` gathered by the first cores into the hub and multicast (``DenseChain``'s hand-off);
+2. each owner's dot product over the chip's K quarter (fp32 in DST, ``DecodeDense``'s order), packed bf16 (the
+   reference's partial is bf16 too) into the hub's receive buffer at [chip position][column];
+3. the all-reduce: the hub sends its chip's 56 partial tiles to the TP group's other hubs over the fabric (a
+   line multicast), waits for theirs, and each owner pulls its column's four partials and sums them in
+   a fixed order, ``(p0 + p1) + (p2 + p3)`` by chip position, fp32, packed bf16: every chip gets the same sum;
+4. the RMS norm: each owner's row sums of squares (``(y * y) @ ones``) written as one column of the hub's statistics
+   tiles; the hub's ``rsqrt(sum / W + eps)`` (fp32) multicast back; each owner ``y * r * gamma``, written to ``qr`` /
+   ``kv`` in DRAM;
+5. each ``qr`` owner's FP8 QDQ of its tile (``kernels/qdq_compute.cpp``'s code, group 32 = a tile row, so a tile is
+   local), gathered into the hub and multicast as ``wq_b``'s row;
+6. ``wq_b``'s columns (their weight blocks were read from the program's start, under steps 1 to 5), written to ``q``.
+
+Kernels ``kernels/sk_qkv_{reader,compute,writer}.cpp``. Not bit-identical to the reference: the products accumulate
+in fp32 over the whole K (``ttnn.linear`` in bf16 blocks), the all-reduce's order is fixed but not the
+reduce-scatter's, and the norm is computed here, not by ``ttnn.rms_norm``."""
+
+import os
+import struct
+
+import ttnn
+
+SK_ATTN = frozenset(p for p in os.environ.get("V41_SK_ATTN", "").split(",") if p)
+assert SK_ATTN <= {"qkv"}, SK_ATTN
+_KERNELS = "models/demos/deepseek_v3_d_p/tt/v41/kernels"
+_TILE = 32
+X_TILE, W_TILE, F_TILE = 2048, 1088, 4096  # bf16, bfp8, fp32 tiles
+NONE = 0xFFFF
+_GSEMS = {}  # mesh id -> (gsem_ready, gsem_rx): made once, before any capture, shared by every SkQKV of the mesh
+
+
+def _f32(v: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", v))[0]
+
+
+class SkQKV:
+    def __init__(self, wq_a, wkv, wq_b, q_norm, kv_norm, eps: float, mesh_device, tp: int = 4):
+        for w in (wq_a, wkv, wq_b):
+            assert w.dtype == ttnn.bfloat8_b and w.layout == ttnn.TILE_LAYOUT, (w.dtype, w.layout)
+            assert not w.memory_config().is_sharded() and w.memory_config().buffer_type == ttnn.BufferType.DRAM
+        sa, sk, sb = (tuple(int(d) for d in w.padded_shape) for w in (wq_a, wkv, wq_b))
+        assert sa[2] == sk[2], (sa, sk)
+        self.KT, self.NA, self.NK = sa[2] // _TILE, sa[3] // _TILE, sk[3] // _TILE
+        self.KB, self.NQ = sb[2] // _TILE, sb[3] // _TILE
+        assert self.KB == self.NA, (sb, sa)  # wq_b reads qr
+        self.NP = self.NA + self.NK
+        assert int(q_norm.padded_shape[-1]) == sa[3] and int(kv_norm.padded_shape[-1]) == sk[3]
+        self.ws, self.gs = (wq_a, wkv, wq_b), (q_norm, kv_norm)
+        self.eps, self.mesh, self.tp = eps, mesh_device, tp
+        self.rows, self.cols = tuple(mesh_device.shape)
+        assert self.cols == tp, (self.cols, tp)
+        self.BLK = max(b for b in (32, 20, 16, 10, 8, 5, 4, 2, 1) if self.KT % b == 0 and self.KB % b == 0)
+        self.NBK, self.NBB = self.KT // self.BLK, self.KB // self.BLK
+        grid = mesh_device.compute_with_storage_grid_size()
+        self.gx, self.gy = grid.x, grid.y
+        self.n_cores = self.gx * self.gy
+        assert self.n_cores > self.NP, (self.n_cores, self.NP)
+        self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(self.gx - 1, self.gy - 1))])
+        self.hub = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
+        noc = lambda x, y: mesh_device.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
+        self.noc = [noc(i % self.gx, i // self.gx) for i in range(self.n_cores)]
+        c00, c11 = self.noc[0], self.noc[-1]
+        self.rect = [c00.x, c00.y, c11.x, c11.y]
+        self.X_SENDERS = min(self.gy, self.KT)
+        stripe, extra = divmod(self.KT, self.X_SENDERS)
+        self.x_parts, first = [], 0
+        for i in range(self.n_cores):
+            count = (stripe + (i < extra)) if i < self.X_SENDERS else 0
+            self.x_parts.append((first, count))
+            first += count
+        self.qunits = [[j for j in range(self.NQ) if j % self.n_cores == i] for i in range(self.n_cores)]
+        self.uq_max = max(len(u) for u in self.qunits)
+        self.RING = self.NBK + self.uq_max * self.NBB  # every block a core reads, issued at the start
+        max_payload = int(ttnn.get_tt_fabric_max_payload_size_bytes())
+        part = self.NP * X_TILE
+        self.PAYLOAD = max(p for p in (4 * X_TILE, 2 * X_TILE, X_TILE) if p <= max_payload and part % p == 0)
+        key = id(mesh_device)
+        if key not in _GSEMS:
+            all_cores = ttnn.num_cores_to_corerangeset(self.n_cores, grid, row_wise=True)
+            _GSEMS[key] = (
+                ttnn.create_global_semaphore(mesh_device, all_cores, 0),
+                ttnn.create_global_semaphore(mesh_device, all_cores, 0),
+            )
+        self.gsem_ready, self.gsem_rx = _GSEMS[key]
+        self.compute = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, math_approx_mode=False
+        )
+
+    def _node(self, r, c):
+        n = self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
+        return n, int(n.chip_id), int(n.mesh_id)
+
+    def __call__(self, xq):
+        assert xq.dtype == ttnn.bfloat16 and xq.layout == ttnn.TILE_LAYOUT, (xq.dtype, xq.layout)
+        assert tuple(int(d) for d in xq.padded_shape) == (1, 1, _TILE, self.KT * _TILE), xq.padded_shape
+        assert not xq.memory_config().is_sharded()
+        alloc = lambda nt: ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, _TILE, nt * _TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
+        )
+        qr, kv, q = alloc(self.NA), alloc(self.NK), alloc(self.NQ)
+        wa, wk, wb = self.ws
+        gq, gk = self.gs
+        # all-core CBs first (so their addresses are the same on every core), the hub's last
+        cb_x, cb_w, cb_xb, cb_sum, cb_ones, cb_r, cb_g, cb_scaler, cb_a, cb_info = 0, 1, 2, 3, 4, 5, 6, 7, 8, 9
+        cb_t32, cb_z, cb_abs, cb_scale, cb_sbc, cb_nn = 10, 11, 12, 13, 14, 15
+        cb_part, cb_y, cb_stat, cb_n, cb_q8, cb_rout, cb_qo = 16, 17, 18, 19, 20, 21, 22
+        cb_recv, cb_hdr = 23, 24
+        gready = ttnn.get_global_semaphore_address(self.gsem_ready)
+        grx = ttnn.get_global_semaphore_address(self.gsem_rx)
+        h = self.noc[0]
+        ct_reader = (
+            [cb_x, cb_w, cb_xb, cb_sum, cb_ones, cb_r, cb_g, cb_scaler, cb_a, cb_info, cb_recv, cb_hdr, cb_rout]
+            + [self.KT, self.KB, self.NA, self.NK, self.NQ, self.BLK, self.RING, self.n_cores, self.X_SENDERS]
+            + [X_TILE, W_TILE, self.tp, self.NP, self.PAYLOAD]
+        )
+        for t in (xq, wa, wk, wb, gq, gk):
+            ct_reader += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        ct_writer = [cb_part, cb_stat, cb_n, cb_q8, cb_qo, cb_a, cb_xb, cb_info, X_TILE, self.NA, self.NP, self.tp]
+        for t in (qr, kv, q):
+            ct_writer += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        ct_compute = [cb_x, cb_w, cb_xb, cb_sum, cb_ones, cb_r, cb_g, cb_scaler, cb_a, cb_t32, cb_z, cb_abs]
+        ct_compute += [cb_scale, cb_sbc, cb_nn, cb_part, cb_y, cb_stat, cb_n, cb_q8, cb_rout, cb_qo]
+        ct_compute += [self.KT, self.KB, self.BLK, self.NA, _f32(self.eps), _f32(1.0 / (self.NA * _TILE))]
+        ct_compute += [_f32(1.0 / (self.NK * _TILE))]
+        addrs = [xq.buffer_address(), wa.buffer_address(), wk.buffer_address(), wb.buffer_address()]
+        addrs += [gq.buffer_address(), gk.buffer_address()]
+
+        def cb(index, fmt, pages, page, cores=None):
+            f = ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=page)
+            return ttnn.CBDescriptor(
+                total_size=pages * page, core_ranges=cores or self.cores, format_descriptors=[f]
+            )
+
+        bf, f32 = ttnn.bfloat16, ttnn.float32
+        cbs = [
+            cb(cb_x, bf, self.KT, X_TILE),
+            cb(cb_w, ttnn.bfloat8_b, self.RING * self.BLK, W_TILE),
+            cb(cb_xb, bf, self.KB, X_TILE),
+            cb(cb_sum, bf, self.tp, X_TILE),
+            cb(cb_ones, bf, 1, X_TILE),
+            cb(cb_r, f32, 2, F_TILE),
+            cb(cb_g, bf, 1, X_TILE),
+            cb(cb_scaler, bf, 1, X_TILE),
+            cb(cb_a, f32, 3, F_TILE),
+            cb(cb_info, ttnn.uint32, 1, 64),
+            cb(cb_t32, f32, 2, F_TILE),
+            cb(cb_z, f32, 1, F_TILE),
+            cb(cb_abs, bf, 1, X_TILE),
+            cb(cb_scale, bf, 1, X_TILE),
+            cb(cb_sbc, bf, 1, X_TILE),
+            cb(cb_nn, bf, 1, X_TILE),
+            cb(cb_part, bf, 1, X_TILE),
+            cb(cb_y, bf, 1, X_TILE),
+            cb(cb_stat, f32, 1, F_TILE),
+            cb(cb_n, bf, 1, X_TILE),
+            cb(cb_q8, bf, 1, X_TILE),
+            cb(cb_rout, f32, 2, F_TILE),
+            cb(cb_qo, bf, 2, X_TILE),
+            cb(cb_recv, bf, self.tp * self.NP, X_TILE, self.hub),
+            cb(cb_hdr, ttnn.uint32, 3, 256, self.hub),
+        ]
+        mpd = ttnn.MeshProgramDescriptor()
+        for r in range(self.rows):
+            for col in range(self.cols):
+                pos = col
+                me, _, _ = self._node(r, col)
+                peers = []
+                for nb_col, n_targets in ((col + 1, self.tp - 1 - pos), (col - 1, pos)):
+                    if n_targets == 0:
+                        peers += [0] * 7
+                        continue
+                    nb, chip, mesh = self._node(r, nb_col)
+                    hops = [0, 0, 0, 0]
+                    hops[ttnn.get_eth_forwarding_direction(me, nb)] = n_targets
+                    peers += [1, chip, mesh] + hops
+                rd, wr, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+                for i in range(self.n_cores):
+                    cx, cy = i % self.gx, i // self.gx
+                    p = i - 1 if 1 <= i <= self.NP else NONE
+                    x_first, x_count = self.x_parts[i]
+                    mn = self.noc[i]
+                    units = self.qunits[i]
+                    rd[cx][cy] = (
+                        addrs
+                        + [int(i == 0), h.x, h.y]
+                        + self.rect
+                        + [int(x_count > 0), x_first, x_count, p, pos, gready, grx, mn.x, mn.y]
+                        + peers
+                        + [len(units)]
+                        + units
+                    )
+                    wr[cx][cy] = [qr.buffer_address(), kv.buffer_address(), q.buffer_address(), h.x, h.y, p, pos]
+                    wr[cx][cy] += [len(units)] + units
+                    cm[cx][cy] = [int(i == 0), p, len(units)]
+                kernels = [
+                    ttnn.KernelDescriptor(
+                        kernel_source=f"{_KERNELS}/sk_qkv_reader.cpp",
+                        core_ranges=self.cores,
+                        compile_time_args=ct_reader,
+                        runtime_args=rd,
+                        config=ttnn.ReaderConfigDescriptor(),
+                    ),
+                    ttnn.KernelDescriptor(
+                        kernel_source=f"{_KERNELS}/sk_qkv_writer.cpp",
+                        core_ranges=self.cores,
+                        compile_time_args=ct_writer,
+                        runtime_args=wr,
+                        config=ttnn.WriterConfigDescriptor(),
+                    ),
+                    ttnn.KernelDescriptor(
+                        kernel_source=f"{_KERNELS}/sk_qkv_compute.cpp",
+                        core_ranges=self.cores,
+                        compile_time_args=ct_compute,
+                        runtime_args=cm,
+                        config=self.compute,
+                    ),
+                ]
+                sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=self.cores, initial_value=0) for s in range(5)]
+                prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
+                ref = prog.kernels[0].runtime_args[0][0]
+                for nb_col, has in ((col + 1, pos + 1 < self.tp), (col - 1, pos > 0)):
+                    ref.append(int(has))
+                    if has:
+                        nb, _, _ = self._node(r, nb_col)
+                        ref.extend(ttnn.setup_fabric_connection(me, nb, 0, prog, ttnn.CoreCoord(0, 0)))
+                coord = ttnn.MeshCoordinate(r, col)
+                mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+        ttnn.generic_op([xq, wa, wk, wb, gq, gk, qr, kv, q], mpd)
+        return qr, kv, q
+
+
+def sk_qkv_for(attn) -> SkQKV:
+    """The layer's :class:`SkQKV` (``attn`` a ``TtV41Attention``), built at its first decode call (an eager step,
+    before any capture: the global semaphores are made then)."""
+    sk = getattr(attn, "_sk_qkv", None)
+    if sk is None:
+        sk = attn._sk_qkv = SkQKV(
+            attn.wq_a, attn.wkv, attn.wq_b, attn.q_norm, attn.kv_norm, attn.eps, attn.mesh_device, tp=attn.tp
+        )
+    return sk
