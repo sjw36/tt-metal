@@ -351,7 +351,9 @@ def test_v41_pp4_decode(mesh_device, device_params):
         _drain(meshes)
         result["dram_after_join_bytes"] = [dram_bytes(m) for m in meshes]
         outs = {}  # (step, user) -> fp32 logits on the host; judged after the loop, off the timed path
-        dump_slots = sorted({0, USERS})
+        # V41_PP4_DEC_DUMP_SLOTS=all: every user's logits (the arms against
+        # the book's tokens at every position)
+        dump_slots = list(range(2 * USERS)) if os.environ.get("V41_PP4_DEC_DUMP_SLOTS") == "all" else sorted({0, USERS})
 
         def serial_step(g: list, tokens: dict) -> tuple[dict, dict]:
             """One token for ``tokens`` through the stages of ``g``, serially, each stage and boundary synchronized:
@@ -464,6 +466,7 @@ def test_v41_pp4_decode(mesh_device, device_params):
                     ),
                     "argmax": [[_top(outs[(t, u)]) for u in users] for t in range(STEPS)],
                     "targets": [int(text[PROMPT + t + 1]) for t in range(STEPS)],
+                    "book": [[int(text[_off(u) + PROMPT + t + 1]) for u in users] for t in range(STEPS)],
                     "sha": [[_sha(outs[(t, u)]) for u in users] for t in range(STEPS)],
                     # every slot's two largest logits at every step (so a flipped argmax's margin can be read without
                     # every slot's full logits)
