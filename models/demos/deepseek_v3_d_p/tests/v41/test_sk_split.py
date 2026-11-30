@@ -102,6 +102,35 @@ def test_sk_split(mesh_device, device_params):
 
         return f
 
+    # traced against eager on the same input (eager calls in the model are bit-identical, the traced decode
+    # is not): each path captured for `calls` calls, replayed, every call's outputs against the path's eager outputs
+    def traced_vs_eager(fn, name):
+        eager = [chips(t) for t in fn(x)]
+        ttnn.synchronize_device(sub)
+        tid = ttnn.begin_trace_capture(sub, cq_id=0)
+        outs = [fn(x) for _ in range(calls)]
+        ttnn.end_trace_capture(sub, tid, cq_id=0)
+        bad = []
+        for rep in range(3):
+            ttnn.execute_trace(sub, tid, cq_id=0, blocking=False)
+            ttnn.synchronize_device(sub)
+            for i, o in enumerate(outs):
+                for k, t in enumerate(o):
+                    got = chips(t)
+                    w = sum(int((p != q).sum()) for p, q in zip(got, eager[k]))
+                    if w:
+                        bad.append([rep, i, k, w, max(float((p - q).abs().max()) for p, q in zip(got, eager[k]))])
+        ttnn.release_trace(sub, tid)
+        for o in outs:
+            for t in o:
+                ttnn.deallocate(t)
+        result[f"traced_vs_eager_{name}"] = {"calls": calls, "replays": 3, "differing": len(bad), "first": bad[:8]}
+        logger.info(f"V41_SK_TRACED {name} {json.dumps(result[f'traced_vs_eager_{name}'])}")
+
+    traced_vs_eager(reference, "reference")
+    traced_vs_eager(sk, "sk_split")
+    traced_vs_eager(sk_sfpu, "sk_split_sfpu")
+
     for rep in range(2):
         result[f"reference_{rep}"] = _trace_us(sub, run(reference), calls, replays)
         result[f"sk_split_{rep}"] = _trace_us(sub, run(sk), calls, replays)
