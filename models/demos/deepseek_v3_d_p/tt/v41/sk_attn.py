@@ -128,10 +128,10 @@ class SkQKV:
             + [X_TILE, W_TILE, self.tp, self.NP, self.PAYLOAD]
         )
         for t in (xq, wa, wk, wb, gq, gk):
-            ct_reader += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+            ct_reader += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ct_writer = [cb_part, cb_stat, cb_n, cb_q8, cb_qo, cb_a, cb_xb, cb_info, X_TILE, self.NA, self.NP, self.tp]
         for t in (qr, kv, q):
-            ct_writer += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+            ct_writer += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ct_compute = [cb_x, cb_w, cb_xb, cb_sum, cb_ones, cb_r, cb_g, cb_scaler, cb_a, cb_t32, cb_z, cb_abs]
         ct_compute += [cb_scale, cb_sbc, cb_nn, cb_part, cb_y, cb_stat, cb_n, cb_q8, cb_rout, cb_qo]
         ct_compute += [self.KT, self.KB, self.BLK, self.NA, _f32(self.eps), _f32(1.0 / (self.NA * _TILE))]
