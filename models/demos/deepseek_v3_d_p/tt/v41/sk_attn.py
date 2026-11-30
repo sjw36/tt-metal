@@ -203,8 +203,9 @@ class SkQKV:
                         + [len(units)]
                         + units
                     )
-                    wr[cx][cy] = [qr.buffer_address(), kv.buffer_address(), q.buffer_address(), h.x, h.y, p, pos]
-                    wr[cx][cy] += [len(units)] + units
+                    wr[cx][cy] = [qr.buffer_address(), kv.buffer_address(), q.buffer_address(), h.x, h.y, p, pos] + [
+                        len(units)
+                    ] + units
                     cm[cx][cy] = [int(i == 0), p, len(units)]
                 kernels = [
                     ttnn.KernelDescriptor(
