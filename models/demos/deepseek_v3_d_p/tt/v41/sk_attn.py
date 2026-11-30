@@ -100,7 +100,11 @@ class SkQKV:
             )
         self.gsem_ready, self.gsem_rx = _GSEMS[key]
         # wq_b's reads issued after the chip's projection products (V41_SK_WQB=late) or at the start (early)
-        self.wqb_late = (os.environ.get("V41_SK_WQB", "late") == "late") if wqb_late is None else wqb_late
+        # when wq_b's reads are issued (V41_SK_WQB): early (0, the start), late (1, after the chip's projection
+        # products), after (2, after the exchange; default)
+        modes = {"early": 0, "late": 1, "after": 2}
+        mode = os.environ.get("V41_SK_WQB", "after") if wqb_late is None else wqb_late
+        self.wqb_late = modes[mode] if isinstance(mode, str) else int(mode)
         self.timer = None
         if timers:  # the hub's phase timestamps (sk_qkv_reader.cpp), one DRAM page a chip
             import torch

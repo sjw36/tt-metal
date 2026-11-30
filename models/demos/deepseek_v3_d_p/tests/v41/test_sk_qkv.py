@@ -94,6 +94,7 @@ def test_sk_qkv(mesh_device, device_params):
     sk = SkQKV(wq_a, wkv, wq_b, q_norm, kv_norm, EPS, sub, wqb_late=False, timers=True, fidelity="hifi4")
     sk_late = SkQKV(wq_a, wkv, wq_b, q_norm, kv_norm, EPS, sub, wqb_late=True, timers=True, fidelity="hifi4")
     sk_h2 = SkQKV(wq_a, wkv, wq_b, q_norm, kv_norm, EPS, sub, wqb_late=False, fidelity="hifi2")
+    sk_after = SkQKV(wq_a, wkv, wq_b, q_norm, kv_norm, EPS, sub, wqb_late=2, timers=True, fidelity="hifi4")
     result.update({"payload": sk.PAYLOAD, "ring_blocks": sk.RING, "blk": sk.BLK, "x_senders": sk.X_SENDERS})
     xq = fp8_qdq(x)
     ref = [_per_chip(t) for t in reference(xq)]
@@ -152,8 +153,8 @@ def test_sk_qkv(mesh_device, device_params):
     for i, name in enumerate(("qr", "kv")):
         result[f"{name}_sk_hifi2_vs_host"] = _cmp([h2[i][0]], [host[name]])
     # the late form: the same values (only when wq_b's reads are issued changes)
-    late = [_per_chip(t) for t in sk_late(xq)]
-    eq = [torch.equal(a, b) for g, h in zip(got, late) for a, b in zip(g, h)]
+    late = [_per_chip(t) for t in sk_late(xq)] + [_per_chip(t) for t in sk_after(xq)]
+    eq = [torch.equal(a, b) for g, h in zip(got + got, late) for a, b in zip(g, h)]
     result["late_vs_early"] = f"{sum(eq)}/{len(eq)} chip outputs bit-identical"
     if not all(eq):
         failures.append("the late form differs from the early one")
@@ -162,6 +163,7 @@ def test_sk_qkv(mesh_device, device_params):
         ("sk_qkv_us", sk_fn(sk)),
         ("sk_qkv_late_us", sk_fn(sk_late)),
         ("sk_qkv_hifi2_us", sk_fn(sk_h2)),
+        ("sk_qkv_after_us", sk_fn(sk_after)),
     )
     for rep in (1, 2):
         for name, fn in arms:
@@ -169,10 +171,11 @@ def test_sk_qkv(mesh_device, device_params):
     med = lambda n: [result[f"{n}_{r}"]["median"] for r in (1, 2)]
     result["saved_us"] = round(min(med("reference_us")) - max(med("sk_qkv_us")), 1)
     result["saved_late_us"] = round(min(med("reference_us")) - max(med("sk_qkv_late_us")), 1)
+    result["saved_after_us"] = round(min(med("reference_us")) - max(med("sk_qkv_after_us")), 1)
     # the hub's phase timestamps, cycles from the hub reader's start, every chip: the last traced call of each form
     # (an eager call's cross-chip launch skew inflates the exchange)
     names = ["row_mcast", "partials_in", "exchange_done", "stats_in", "r_mcast", "qr_in", "wqb_row_mcast", "hub_wqb_in"]
-    for label, m in (("early", sk), ("late", sk_late)):
+    for label, m in (("early", sk), ("late", sk_late), ("after", sk_after)):
         chips = []
         for d in ttnn.get_device_tensors(m.timer):
             v = ttnn.to_torch(d).flatten().to(torch.int64) & 0xFFFFFFFF

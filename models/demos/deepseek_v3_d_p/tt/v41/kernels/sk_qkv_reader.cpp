@@ -15,8 +15,8 @@
 //               the statistics to its compute; multicasts the compute's two r tiles into every core's cb_r, GO = 4;
 //               at QR = NA multicasts wq_b's row (cb_xb, written by the owners), GO = 5; with TIMER_ADDR, writes
 //               its phase timestamps (get_timestamp_32b at the start and after each step) to that DRAM page;
-//   WQB_LATE:   every core issues its wq_b reads at GO >= 2 (after the chip's projection products) instead of at
-//               the start, so they do not queue ahead of the projection's reads;
+//   WQB_LATE:   when every core issues its wq_b reads: 0 at the start, 1 at GO >= 2 (after the chip's projection
+//               products), 2 at GO >= 3 (after the exchange, which is NoC-bound under the reads);
 //   owner p:    after GO >= 1 pushes the row, its weight blocks and its gamma tile; after GO >= 3 pulls recv[q][p]
 //               for q = 0 .. TP - 1 into cb_sum; after GO >= 4 pushes cb_r; then, like every core, after GO >= 5
 //               pushes cb_xb and its wq_b blocks.
@@ -93,7 +93,7 @@ void kernel_main() {
     constexpr uint32_t TP = get_compile_time_arg_val(24);
     constexpr uint32_t NP = get_compile_time_arg_val(25);
     constexpr uint32_t PAYLOAD = get_compile_time_arg_val(26);
-    constexpr uint32_t WQB_LATE = get_compile_time_arg_val(27);  // 1: wq_b's reads issued at GO >= 2, not at the start
+    constexpr uint32_t WQB_LATE = get_compile_time_arg_val(27);  // wq_b's reads issued at: 0 the start, 1 GO >= 2, 2 GO >= 3
     constexpr uint32_t TIMER_ADDR = get_compile_time_arg_val(28);  // 0: none; else a DRAM page (bank 0) for the hub's timestamps
     constexpr auto x_args = TensorAccessorArgs<29>();
     constexpr auto wa_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
@@ -173,7 +173,7 @@ void kernel_main() {
             }
         }
     };
-    if constexpr (!WQB_LATE) {
+    if constexpr (WQB_LATE == 0) {
         issue_wqb();
     }
     if (owner) {  // gamma: the norm weight's tile of this column (row 0 holds it)
@@ -292,7 +292,7 @@ void kernel_main() {
         set_go(2);  // this chip's projection products are done: wq_b's reads may start
         stamp();    // 2: the partials in
     }
-    if constexpr (WQB_LATE) {
+    if constexpr (WQB_LATE == 1) {
         noc_semaphore_wait_min(go, 2);
         issue_wqb();
     }
@@ -317,6 +317,12 @@ void kernel_main() {
         set_go(3);
         stamp();  // 3: the exchange done
     }
+    if constexpr (WQB_LATE == 2) {  // after the exchange (it is NoC-bound under the reads)
+        noc_semaphore_wait_min(go, 3);
+        if (!owner) {
+            issue_wqb();
+        }
+    }
     if (owner) {
         sum.reserve_back(TP);
         noc_semaphore_wait_min(go, 3);
@@ -328,6 +334,9 @@ void kernel_main() {
         }
         noc_async_read_barrier_with_trid(5);
         sum.push_back(TP);
+        if constexpr (WQB_LATE == 2) {  // an owner's after its partials' pull, so the pull is not queued behind them
+            issue_wqb();
+        }
     }
 
     // phase 3: the norm's statistics (hub), r back to the owners
