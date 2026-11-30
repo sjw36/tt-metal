@@ -412,6 +412,10 @@ def test_v41_pp4_decode(mesh_device, device_params):
             result["book_top1"] = round(hits / STEPS, 4)
         else:
             run_microbatches(groups, pipe, meshes, text, user, outs, result)
+            if os.environ.get("V41_SK_TRACECHECK", "0") == "1":
+                from models.demos.deepseek_v3_d_p.tt.v41 import sk_check
+
+                result["sk_tracecheck"] = sk_check.report()
 
         sl = groups[0]
         if CHECK:

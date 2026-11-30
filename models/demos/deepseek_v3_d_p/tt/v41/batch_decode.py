@@ -61,6 +61,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.moe import TtV41Moe
 from models.demos.deepseek_v3_d_p.tt.v41.moe_c1 import _SENTINEL as C1_ONEHOT_SENTINEL
 from models.demos.deepseek_v3_d_p.tt.v41.moe_c1 import C1Moe
 from models.demos.deepseek_v3_d_p.tt.v41.pool import RING, V41DecodePool, scatter_rows, to_bfp8_rows
+from models.demos.deepseek_v3_d_p.tt.v41 import sk_check
 from models.demos.deepseek_v3_d_p.tt.v41.sk_attn import SK_ATTN, sk_out_for, sk_qkv_for
 from models.demos.deepseek_v3_d_p.tt.v41.qdq import fp4_e4m3_qdq, fp8_qdq
 from models.demos.deepseek_v3_d_p.tt.v41.rope import RopeTables, cos_sin
@@ -160,7 +161,7 @@ def _o_proj(attn, out):
     (``tt/v41/sk_attn.py`` SkOut)."""
     mc = out.memory_config()
     if "o" in SK_ATTN and int(out.shape[-2]) == 32 and not mc.is_sharded() and mc.buffer_type == ttnn.BufferType.DRAM:
-        return sk_out_for(attn)(out)
+        return sk_check.run(attn, "o", sk_out_for(attn), [out])
     return attn._o_proj(out)
 
 
@@ -1285,7 +1286,7 @@ class TtV41BatchDecoder(TtV41Decoder):
         xq = fp8_qdq(x)
         if "qkv" in SK_ATTN:
             # the three lines below as one program a chip (tt/v41/sk_attn.py)
-            qr, kv, q = sk_qkv_for(attn)(xq)
+            qr, kv, q = sk_check.run(attn, "qkv", sk_qkv_for(attn), [xq])
         else:
             qr = ttnn.rms_norm(attn.ccl.tp_all_reduce(attn._dense(xq, "wq_a")), weight=attn.q_norm, epsilon=attn.eps)
             q = attn._dense(fp8_qdq(qr), "wq_b")  # [1, 1, ROWS, H/tp * head_dim]

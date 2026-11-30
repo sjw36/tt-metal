@@ -25,9 +25,11 @@ from models.common.lightweightmodule import LightweightModule
 from models.demos.deepseek_v3_d_p.reference.mhc.mhc_reference import MHCConfig
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import TtMHCWrap
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
+from models.demos.deepseek_v3_d_p.tt.v41 import sk_check
 from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import SK_MHC, sk_split_for
 
 SUBLAYER_DTYPE = ttnn.bfloat16
+_CHECK_SAVED = [0]  # V41_SK_MHC_CHECK_DIR: differing calls saved
 
 
 def mhc_config(config) -> MHCConfig:
@@ -110,7 +112,9 @@ class _V41Site(TtMHCWrap):
         (``tt/v41/sk_mhc.py`` SkSplit)."""
         if "split" in SK_MHC and int(x.shape[-2]) == 32 and self.tp_factor > 1 and not x.memory_config().is_sharded():
             T = x.shape[-2]
-            outs = tuple(ttnn.reshape(t, [1, 1, T, t.shape[-1]]) for t in sk_split_for(self)(x))
+            sk_fn = lambda x_: tuple(ttnn.reshape(t, [1, 1, T, t.shape[-1]]) for t in sk_split_for(self)(x_))
+            ref_fn = lambda x_: super(_V41Site, self).split(x_)
+            outs = sk_check.run(self, "split", sk_fn, [x], ref=ref_fn)
             n_check = int(os.environ.get("V41_SK_MHC_CHECK", "0") or 0)
             if getattr(self, "_sk_checked", 0) < n_check:
                 # the first n_check calls: eager steps, before any capture
@@ -125,6 +129,32 @@ class _V41Site(TtMHCWrap):
                         words.append((int((ta != tb).sum()), float((ta - tb).abs().max())))
                         for r, j in (ta != tb).nonzero().tolist()[:3]:
                             where.append((k, c, r, j, float(ta[r, j]), float(tb[r, j])))
+                n_diff = sum(w for w, _ in words)
+                ckdir = os.environ.get("V41_SK_MHC_CHECK_DIR", "")
+                if n_diff and ckdir and _CHECK_SAVED[0] < 4:
+                    # the differing call's input, kept for the probe; both paths re-run once on it
+                    _CHECK_SAVED[0] += 1
+                    sk2, ref2 = sk_fn(x), super().split(x)
+                    same = lambda u, v: [
+                        int((ttnn.to_torch(a).float() != ttnn.to_torch(b).float()).sum())
+                        for ut, vt in zip(u, v)
+                        for a, b in zip(ttnn.get_device_tensors(ut), ttnn.get_device_tensors(vt))
+                    ]
+                    logger.info(
+                        f"V41_SK_MHC_CHECK site {id(self)} call {self._sk_checked}: re-run, words differing sk/sk2 "
+                        f"{same(outs, sk2)} ref/ref2 {same(ref, ref2)} ref2/sk2 {same(ref2, sk2)}"
+                    )
+                    dev = lambda t_: [ttnn.to_torch(d) for d in ttnn.get_device_tensors(t_)]
+                    torch.save(
+                        {
+                            "site": id(self), "call": self._sk_checked, "x": dev(x), "fn_T": dev(self.fn_T),
+                            "consts": dev(self.consts), "ref": [dev(t_) for t_ in ref],
+                            "sk": [dev(t_) for t_ in outs], "sk2": [dev(t_) for t_ in sk2],
+                            "ref2": [dev(t_) for t_ in ref2], "chips": list(self.device.get_device_ids()),
+                            "site_index": getattr(getattr(self, "_sk_tc_split", None), "index", None),
+                        },
+                        f"{ckdir}/skcheck-{_CHECK_SAVED[0]}.pt",
+                    )
                 logger.info(
                     f"V41_SK_MHC_CHECK site {id(self)} x {tuple(x.shape)} {x.memory_config()} dtype {x.dtype}: "
                     f"call {self._sk_checked}: pre/post/comb words differ, max abs, per chip: {words}; first (out, chip, "
