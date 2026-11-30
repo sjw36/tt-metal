@@ -83,7 +83,13 @@ void kernel_main() {
             conn.wait_for_empty_write_slot();
             conn.send_payload_flush_blocking_from_address((uint32_t)h, sizeof(PACKET_HEADER_TYPE));
         } else {
-            h->to_noc_unicast_write(tt::tt_fabric::NocUnicastCommandHeader{dst_noc}, size);
+            // the payload and the peer's rx increment in ONE packet, the increment after the write has landed
+            // (flush): a separate atomic-increment packet can overtake the write at the receiver, which then sums
+            // a torn tile (a few users' rows off at random steps in the model, never in the probe)
+            h->to_noc_fused_unicast_write_atomic_inc(
+                tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                    dst_noc, safe_get_noc_addr(my_nx, my_ny, gsem_rx_addr, 0), 1, true},
+                size);
             conn.wait_for_empty_write_slot();
             conn.send_payload_without_header_non_blocking_from_address(src, size);
             conn.send_payload_flush_blocking_from_address((uint32_t)h, sizeof(PACKET_HEADER_TYPE));
@@ -149,8 +155,7 @@ void kernel_main() {
             noc_semaphore_wait_min(gsem_ready, TP - 1);
             noc_semaphore_inc(get_noc_addr(my_nx, my_ny, gsem_ready_addr), (uint32_t)(0u - (TP - 1)));
             for (uint32_t p = 0; p < TP - 1; ++p) {
-                send(p, mine, safe_get_noc_addr(my_nx, my_ny, mine, 0), F_TILE, false);
-                send(p, 0, safe_get_noc_addr(my_nx, my_ny, gsem_rx_addr, 0), 0, true);
+                send(p, mine, safe_get_noc_addr(my_nx, my_ny, mine, 0), F_TILE, false);  // with the rx increment
             }
             noc_semaphore_wait_min(gsem_rx, TP - 1);
             noc_semaphore_inc(get_noc_addr(my_nx, my_ny, gsem_rx_addr), (uint32_t)(0u - (TP - 1)));
