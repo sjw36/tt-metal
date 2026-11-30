@@ -110,7 +110,23 @@ class _V41Site(TtMHCWrap):
         (``tt/v41/sk_mhc.py`` SkSplit)."""
         if "split" in SK_MHC and int(x.shape[-2]) == 32 and self.tp_factor > 1 and not x.memory_config().is_sharded():
             T = x.shape[-2]
-            return tuple(ttnn.reshape(t, [1, 1, T, t.shape[-1]]) for t in sk_split_for(self)(x))
+            outs = tuple(ttnn.reshape(t, [1, 1, T, t.shape[-1]]) for t in sk_split_for(self)(x))
+            if os.environ.get("V41_SK_MHC_CHECK") == "1" and not getattr(self, "_sk_checked", False):
+                # the first call only: an eager step, before any capture
+                self._sk_checked = True
+                ref = super().split(x)
+                from loguru import logger
+
+                words = []
+                for a_t, b_t in zip(ref, outs):
+                    for da, db in zip(ttnn.get_device_tensors(a_t), ttnn.get_device_tensors(b_t)):
+                        ta, tb = ttnn.to_torch(da).float(), ttnn.to_torch(db).float()
+                        words.append((int((ta != tb).sum()), float((ta - tb).abs().max())))
+                logger.info(
+                    f"V41_SK_MHC_CHECK site {id(self)} x {tuple(x.shape)} {x.memory_config()} dtype {x.dtype}: "
+                    f"pre/post/comb words differ, max abs, per chip: {words}"
+                )
+            return outs
         return super().split(x)
 
     def project(self, x):
