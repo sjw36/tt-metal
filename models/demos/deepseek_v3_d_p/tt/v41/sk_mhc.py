@@ -24,7 +24,7 @@ import struct
 import ttnn
 
 SK_MHC = frozenset(p for p in os.environ.get("V41_SK_MHC", "").split(",") if p)
-assert SK_MHC <= {"split"}, SK_MHC
+assert SK_MHC <= {"split", "sfpu"}, SK_MHC
 _KERNELS = "models/demos/deepseek_v3_d_p/tt/v41/kernels"
 _SINKHORN_WRITER = (
     "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/mhc_split_sinkhorn/device/kernels/dataflow/"
@@ -40,7 +40,7 @@ def _f32(v: float) -> int:
 
 
 class SkSplit:
-    def __init__(self, site, timers: bool = False):
+    def __init__(self, site, timers: bool = False, sfpu=None):
         self.site, self.mesh = site, site.device
         self.rows, self.tp = tuple(self.mesh.shape)
         assert site.tp_factor == self.tp and site.tp_axis == 1, (site.tp_factor, site.tp_axis)
@@ -68,6 +68,8 @@ class SkSplit:
                 ttnn.create_global_semaphore(self.mesh, self.hub, 0),
             )
         self.gsem_ready, self.gsem_rx = _GSEMS[key]
+        # the Sinkhorn on the SFPU (mhc_sinkhorn_sfpu.h; V41_SK_MHC=split,sfpu) or in its matmul form (bit-identical)
+        self.sfpu = ("sfpu" in SK_MHC) if sfpu is None else bool(sfpu)
         self.timer = None
         if timers:
             import torch
@@ -100,6 +102,7 @@ class SkSplit:
         cb_p, cb_s, cb_t, cb_r, cb_r2, cb_coef, cb_mixes, cb_consts = 8, 9, 10, 11, 12, 13, 14, 15
         cb_out = 16  # mhc.py's _CB_OUT: the projection's partial
         cb_pre, cb_post, cb_comb, cb_ma, cb_mb, cb_rs, cb_recip, cb_tmp, cb_hdr = 17, 18, 19, 20, 21, 22, 23, 24, 25
+        cb_log, cb_skin, cb_skout = 26, 27, 28
         page = lambda i, fmt=ttnn.float32, size=F_TILE: ttnn.CBFormatDescriptor(
             buffer_index=i, data_format=fmt, page_size=size
         )
@@ -130,6 +133,9 @@ class SkSplit:
             cb(cb_rs, 2),
             cb(cb_recip, 2),
             cb(cb_tmp, 2),
+            cb(cb_log, 1),
+            cb(cb_skin, 1),
+            cb(cb_skout, 1),
             ttnn.CBDescriptor(total_size=3 * 256, core_ranges=self.cores, format_descriptors=[page(cb_hdr, ttnn.uint32, 256)]),
         ]
         acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
@@ -153,7 +159,9 @@ class SkSplit:
         hub_compute.unpack_to_dest_mode = hmodes
         hub_ct = [cb_p, cb_s, cb_t, cb_r, cb_r2, cb_coef, cb_mixes, cb_consts, cb_pre, cb_post, cb_comb]
         hub_ct += [cb_ma, cb_mb, cb_rs, cb_recip, cb_tmp, self.S, self.tp, site.iters, _f32(site.eps)]
-        rd_ct = [cb_p, cb_s, cb_t, cb_r, cb_coef, cb_consts, cb_hdr, self.S, self.tp, site.mix_hc] + acc(consts)
+        hub_ct += [int(self.sfpu), cb_log, cb_skin, cb_skout]
+        rd_ct = [cb_p, cb_s, cb_t, cb_r, cb_coef, cb_consts, cb_hdr, self.S, self.tp, site.mix_hc]
+        rd_ct += [int(self.sfpu), cb_comb, cb_log, cb_skin, cb_skout] + acc(consts)
         gready = ttnn.get_global_semaphore_address(self.gsem_ready)
         grx = ttnn.get_global_semaphore_address(self.gsem_rx)
         timer = self.timer.buffer_address() if self.timer is not None else 0

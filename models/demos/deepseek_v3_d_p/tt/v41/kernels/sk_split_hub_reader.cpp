@@ -13,7 +13,8 @@
 //    16 x 16 faces), as mhc_mix_reader.cpp builds a coefficient for the rsqrt mix.
 // The global counters (ready, rx) are given back at the end, so every launch starts them at 0.
 //
-// compile_time_args = [cb_p, cb_s, cb_t, cb_r, cb_coef, cb_consts, cb_hdr, S, TP, MIX_COL, TensorAccessorArgs(consts)]
+// compile_time_args = [cb_p, cb_s, cb_t, cb_r, cb_coef, cb_consts, cb_hdr, S, TP, MIX_COL, SFPU, cb_comb, cb_log,
+//                      cb_skin, cb_skout, TensorAccessorArgs(consts)]
 // runtime args      = [consts_addr, sem_p_id, my_pos, gsem_ready_addr, gsem_rx_addr, my_noc_x, my_noc_y, timer_addr,
 //                      (chip, mesh, fwd) for each of the TP - 1 peers, then the fabric connections]
 
@@ -45,7 +46,12 @@ void kernel_main() {
     constexpr uint32_t S = get_compile_time_arg_val(7);
     constexpr uint32_t TP = get_compile_time_arg_val(8);
     constexpr uint32_t MIX_COL = get_compile_time_arg_val(9);
-    constexpr auto consts_args = TensorAccessorArgs<10>();
+    constexpr bool SFPU_SINKHORN = get_compile_time_arg_val(10) != 0;
+    constexpr uint32_t cb_comb = get_compile_time_arg_val(11);
+    constexpr uint32_t cb_log = get_compile_time_arg_val(12);
+    constexpr uint32_t cb_skin = get_compile_time_arg_val(13);
+    constexpr uint32_t cb_skout = get_compile_time_arg_val(14);
+    constexpr auto consts_args = TensorAccessorArgs<15>();
     constexpr uint32_t F_TILE = 4096;
     constexpr uint32_t NCONST = 8;
     constexpr uint32_t ARGS_END = PEERS + 3 * (TP - 1);
@@ -175,6 +181,56 @@ void kernel_main() {
         rb.pop_front(1);
     }
     stamp(3);
+
+    // 5. with the SFPU Sinkhorn: mhc_sinkhorn_permute.h's two permutes (token rows <-> the SFPU layout), unchanged but
+    //    for the CB ids
+    if constexpr (SFPU_SINKHORN) {
+        constexpr uint32_t N_ELEM = 16, T = 32;
+        auto row_base = [](uint32_t e, uint32_t tb) { return e + ((tb >> 1) << 9) + ((tb & 1) << 7); };
+        auto sk_base = [](uint32_t e, uint32_t tb) { return ((e >> 3) << 8) + (((e & 7) >> 1) << 6) + (e & 1) + (tb << 4); };
+        {
+            DataflowBuffer lb(cb_log), ib(cb_skin);
+            ib.reserve_back(1);
+            volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ib.get_write_ptr());
+            for (uint32_t i = 0; i < F_TILE / 4; ++i) {
+                z[i] = 0;
+            }
+            lb.wait_front(1);
+            volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lb.get_read_ptr());
+            for (uint32_t e = 0; e < N_ELEM; ++e) {
+                for (uint32_t tb = 0; tb < T / 8; ++tb) {
+                    volatile tt_l1_ptr uint32_t* s = src + row_base(e, tb);
+                    volatile tt_l1_ptr uint32_t* d = z + sk_base(e, tb);
+                    for (uint32_t k = 0; k < 8; ++k) {
+                        d[2 * k] = s[16 * k];
+                    }
+                }
+            }
+            lb.pop_front(1);
+            ib.push_back(1);
+        }
+        {
+            DataflowBuffer ob(cb_skout), cbb(cb_comb);
+            cbb.reserve_back(1);
+            volatile tt_l1_ptr uint32_t* d0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbb.get_write_ptr());
+            for (uint32_t i = 0; i < F_TILE / 4; ++i) {
+                d0[i] = 0;
+            }
+            ob.wait_front(1);
+            volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ob.get_read_ptr());
+            for (uint32_t e = 0; e < N_ELEM; ++e) {
+                for (uint32_t tb = 0; tb < T / 8; ++tb) {
+                    volatile tt_l1_ptr uint32_t* s = src + sk_base(e, tb);
+                    volatile tt_l1_ptr uint32_t* d = d0 + row_base(e, tb);
+                    for (uint32_t k = 0; k < 8; ++k) {
+                        d[16 * k] = s[2 * k];
+                    }
+                }
+            }
+            ob.pop_front(1);
+            cbb.push_back(1);
+        }
+    }
 
     if constexpr (TP > 1) {
         fabric.close();

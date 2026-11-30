@@ -43,7 +43,8 @@ def test_sk_split(mesh_device, device_params):
     base, scale = torch.randn(mix) * 0.1, torch.tensor([1.0, 1.0, 1.0])
     site = _V41Site(sub, cfg, fn, base, scale, tp_axis=1, topology=per_axis_topology()[1])
     reference = lambda x: TtMHCWrap.split(site, x)  # the baseline's path (fused_rms_project, then the library op)
-    sk = SkSplit(site)
+    sk = SkSplit(site, sfpu=False)
+    sk_sfpu = SkSplit(site, sfpu=True)
     width = cfg.n * cfg.dim // tp
     result = {"mesh": [sp, tp], "K": sk.K, "splits": sk.S, "trials": []}
 
@@ -66,8 +67,9 @@ def test_sk_split(mesh_device, device_params):
         x = streams(trial)
         ref = reference(x)
         out = sk(x)
+        out_sfpu = sk_sfpu(x)
         entry = {"trial": trial}
-        for name, a, b in zip(("pre", "post", "comb"), ref, out):
+        for name, a, b, c in zip(("pre", "post", "comb"), ref, out, out_sfpu):
             ra, rb = chips(a), chips(b)
             w = rb[0].shape[1]
             ra = [t[:, :w] for t in ra]
@@ -77,7 +79,13 @@ def test_sk_split(mesh_device, device_params):
                 "max_ref": max(float(p.abs().max()) for p in ra),
                 "tp_same": all(torch.equal(rb[r * tp], rb[r * tp + c]) for r in range(sp) for c in range(tp)),
             }
-            for t in (a, b):
+            rc = chips(c)
+            entry[name + "_sfpu"] = {
+                "words_differ": sum(int((p != q).sum()) for p, q in zip(ra, rc)),
+                "max_abs": max(float((p - q).abs().max()) for p, q in zip(ra, rc)),
+                "tp_same": all(torch.equal(rc[r * tp], rc[r * tp + j]) for r in range(sp) for j in range(tp)),
+            }
+            for t in (a, b, c):
                 ttnn.deallocate(t)
         ttnn.deallocate(x)
         result["trials"].append(entry)
@@ -97,6 +105,7 @@ def test_sk_split(mesh_device, device_params):
     for rep in range(2):
         result[f"reference_{rep}"] = _trace_us(sub, run(reference), calls, replays)
         result[f"sk_split_{rep}"] = _trace_us(sub, run(sk), calls, replays)
+        result[f"sk_split_sfpu_{rep}"] = _trace_us(sub, run(sk_sfpu), calls, replays)
     logger.info(f"V41_SK_RESULT {json.dumps(result)}")
     out = os.environ.get("V41_SK_OUT")
     if out:

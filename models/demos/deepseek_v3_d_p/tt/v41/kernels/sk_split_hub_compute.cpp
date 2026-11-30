@@ -30,6 +30,7 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/dataflow/circular_buffer.h"
+#include "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/mhc_split_sinkhorn/device/kernels/compute/mhc_sinkhorn_sfpu.h"
 
 namespace {
 constexpr uint32_t CB_P = get_compile_time_arg_val(0);
@@ -50,6 +51,10 @@ constexpr uint32_t CB_RECIP = get_compile_time_arg_val(14);
 constexpr uint32_t CB_TMP = get_compile_time_arg_val(15);
 constexpr uint32_t S = get_compile_time_arg_val(16);
 constexpr uint32_t TP = get_compile_time_arg_val(17);
+constexpr bool SFPU_SINKHORN = get_compile_time_arg_val(20) != 0;
+constexpr uint32_t CB_LOG = get_compile_time_arg_val(21);
+constexpr uint32_t CB_SKIN = get_compile_time_arg_val(22);
+constexpr uint32_t CB_SKOUT = get_compile_time_arg_val(23);
 
 // mhc_split_sinkhorn_compute.cpp's constant tiles
 constexpr uint32_t SEL_PRE = 0, SEL_POST = 1, SEL_COMB = 2;
@@ -220,17 +225,22 @@ void kernel_main() {
     CircularBuffer cb_consts(CB_CONSTS), cb_mixes(CB_MIXES);
     cb_consts.wait_front(8);
     cb_mixes.wait_front(1);
-    mm(CB_MIXES, SEL_COMB, CB_TMP);
-    add_bias(CB_TMP, BASE_COMB, CB_MA);
-    unary(CB_MA, OP_EXP, 0, CB_MB);                   // m = exp(logits)  -> MB
-    normalize(CB_MB, RB, false, 0, CB_MA);            // row softmax (no eps) -> MA
-    unary(CB_MA, OP_ADD_EPS, eps_bits, CB_MB);        // m = softmax + eps -> MB
-    normalize(CB_MB, CB_COL, true, eps_bits, CB_MA);  // first column norm -> MA
-    for (uint32_t i = 1; i < iters; ++i) {
-        normalize(CB_MA, RB, true, eps_bits, CB_MB);      // row -> MB
-        normalize(CB_MB, CB_COL, true, eps_bits, CB_MA);  // col -> MA
+    if constexpr (SFPU_SINKHORN) {
+        mm(CB_MIXES, SEL_COMB, CB_TMP);
+        add_bias(CB_TMP, BASE_COMB, CB_LOG);
+    } else {
+        mm(CB_MIXES, SEL_COMB, CB_TMP);
+        add_bias(CB_TMP, BASE_COMB, CB_MA);
+        unary(CB_MA, OP_EXP, 0, CB_MB);                   // m = exp(logits)  -> MB
+        normalize(CB_MB, RB, false, 0, CB_MA);            // row softmax (no eps) -> MA
+        unary(CB_MA, OP_ADD_EPS, eps_bits, CB_MB);        // m = softmax + eps -> MB
+        normalize(CB_MB, CB_COL, true, eps_bits, CB_MA);  // first column norm -> MA
+        for (uint32_t i = 1; i < iters; ++i) {
+            normalize(CB_MA, RB, true, eps_bits, CB_MB);      // row -> MB
+            normalize(CB_MB, CB_COL, true, eps_bits, CB_MA);  // col -> MA
+        }
+        unary(CB_MA, OP_COPY, 0, CB_COMB);  // comb out = m
     }
-    unary(CB_MA, OP_COPY, 0, CB_COMB);  // comb out = m
     mm(CB_MIXES, SEL_PRE, CB_TMP);
     add_bias(CB_TMP, BASE_PRE, CB_MA);
     unary(CB_MA, OP_SIGMOID, 0, CB_MB);
@@ -240,5 +250,28 @@ void kernel_main() {
     unary(CB_MA, OP_SIGMOID, 0, CB_MB);
     unary(CB_MB, OP_MUL2, TWO_BITS, CB_POST);
     cb_mixes.pop_front(1);
+    if constexpr (SFPU_SINKHORN) {
+        // mhc_split_sinkhorn_compute.cpp's SFPU branch, unchanged: the reader has permuted the logits into CB_SKIN
+        CircularBuffer cb_skin(CB_SKIN), cb_skout(CB_SKOUT);
+        cb_skin.wait_front(1);
+        reconfig_data_format_srca(CB_SKIN);
+        copy_tile_to_dst_init_short(CB_SKIN);
+        tile_regs_acquire();
+        copy_tile(CB_SKIN, 0, 0);
+        unary_min_tile_init();
+        unary_min_tile(0, 0x42a00000u);  // min(x, 80.0f), as the matmul form
+        exp_tile_init();
+        exp_tile(0);
+        recip_tile_init();  // vConstFloatPrgm0 = 2.0 for sfpu_reciprocal_iter
+        MATH((_llk_math_eltwise_unary_sfpu_params_(
+            ckernel::sfpu::mhc_sinkhorn_sfpu, 0, VectorMode::None, iters, eps_bits)));
+        tile_regs_commit();
+        tile_regs_wait();
+        cb_skout.reserve_back(1);
+        pack_tile(0, CB_SKOUT);
+        cb_skout.push_back(1);
+        tile_regs_release();
+        cb_skin.pop_front(1);
+    }
     cb_consts.pop_front(8);
 }
