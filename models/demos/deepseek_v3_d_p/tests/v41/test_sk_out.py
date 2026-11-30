@@ -76,31 +76,41 @@ def test_sk_out(mesh_device, device_params):
         ttnn.deallocate(out)
         return y
 
-    sk = SkOut(wo_a, wo_b, sub, wob_late=1)
-    sk_early = SkOut(wo_a, wo_b, sub, wob_late=0)
+    sk = SkOut(wo_a, wo_b, sub, wob_late=1, fidelity="hifi4")
+    sk_early = SkOut(wo_a, wo_b, sub, wob_late=0, fidelity="hifi4")
+    sk_h2 = SkOut(wo_a, wo_b, sub, wob_late=1, fidelity="hifi2")
+    sk_h2e = SkOut(wo_a, wo_b, sub, wob_late=0, fidelity="hifi2")
     result.update({"payload": sk.PAYLOAD, "ring_blocks": sk.RING, "blk": sk.BLK, "per_group": sk.per_group})
     ref = _per_chip(reference())
     got = _per_chip(sk(o))
     got_e = _per_chip(sk_early(o))
     failures = []
     result["y"] = _cmp(got, ref)
-    eq = [torch.equal(a, b) for a, b in zip(got, got_e)]
-    result["early_vs_row"] = f"{sum(eq)}/{len(eq)} chips bit-identical"
+    eq = [torch.equal(a, b) for a, b in zip(got + got + got, got_e + _per_chip(sk_h2(o)) + _per_chip(sk_h2e(o)))]
+    result["forms_vs_hifi4_row"] = f"{sum(eq)}/{len(eq)} chip outputs bit-identical (early, HiFi2 row, HiFi2 early)"
     if not all(eq):
-        failures.append("the two read orders differ")
+        failures.append("the forms differ")
     if result["y"]["pcc"] < 0.999:
         failures.append(f"y: PCC {result['y']['pcc']}")
 
     def sk_fn(m):
         return lambda: m(o)
 
-    arms = (("reference_us", reference), ("sk_out_us", sk_fn(sk)), ("sk_out_early_us", sk_fn(sk_early)))
+    arms = (
+        ("reference_us", reference),
+        ("sk_out_us", sk_fn(sk)),
+        ("sk_out_early_us", sk_fn(sk_early)),
+        ("sk_out_hifi2_us", sk_fn(sk_h2)),
+        ("sk_out_hifi2_early_us", sk_fn(sk_h2e)),
+    )
     for rep in (1, 2):
         for name, fn in arms:
             result[f"{name}_{rep}"] = _trace_us(sub, fn, calls, replays)
     med = lambda n: [result[f"{n}_{r}"]["median"] for r in (1, 2)]
     result["saved_us"] = round(min(med("reference_us")) - max(med("sk_out_us")), 1)
     result["saved_early_us"] = round(min(med("reference_us")) - max(med("sk_out_early_us")), 1)
+    result["saved_hifi2_us"] = round(min(med("reference_us")) - max(med("sk_out_hifi2_us")), 1)
+    result["saved_hifi2_early_us"] = round(min(med("reference_us")) - max(med("sk_out_hifi2_early_us")), 1)
     logger.info(f"V41_SK_RESULT {json.dumps(result)}")
     out = os.environ.get("V41_SK_OUT")
     if out:
