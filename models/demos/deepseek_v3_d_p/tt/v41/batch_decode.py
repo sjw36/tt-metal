@@ -154,7 +154,6 @@ def _fusable(layer: int, window, compressed) -> bool:
     return ok
 
 
-@dataclass
 
 def _o_proj(attn, out):
     """``attn._o_proj(out)``; with ``V41_SK_ATTN=...,o`` on the decode tile, one program a chip
@@ -164,6 +163,8 @@ def _o_proj(attn, out):
         return sk_out_for(attn)(out)
     return attn._o_proj(out)
 
+
+@dataclass
 class _User:
     position: int  # the position the next token goes to
     engram_history: torch.Tensor | None = None
