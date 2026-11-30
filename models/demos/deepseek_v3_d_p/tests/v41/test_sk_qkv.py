@@ -91,7 +91,9 @@ def test_sk_qkv(mesh_device, device_params):
         kv = ttnn.rms_norm(ccl.tp_all_reduce(dense(xq, wkv, 5)), weight=kv_norm, epsilon=EPS)
         return qr, kv, q
 
-    sk = SkQKV(wq_a, wkv, wq_b, q_norm, kv_norm, EPS, sub)
+    sk = SkQKV(wq_a, wkv, wq_b, q_norm, kv_norm, EPS, sub, wqb_late=False, timers=True, fidelity="hifi4")
+    sk_late = SkQKV(wq_a, wkv, wq_b, q_norm, kv_norm, EPS, sub, wqb_late=True, timers=True, fidelity="hifi4")
+    sk_h2 = SkQKV(wq_a, wkv, wq_b, q_norm, kv_norm, EPS, sub, wqb_late=False, fidelity="hifi2")
     result.update({"payload": sk.PAYLOAD, "ring_blocks": sk.RING, "blk": sk.BLK, "x_senders": sk.X_SENDERS})
     xq = fp8_qdq(x)
     ref = [_per_chip(t) for t in reference(xq)]
@@ -110,12 +112,12 @@ def test_sk_qkv(mesh_device, device_params):
     eq = [torch.equal(a, b) for a, b in zip(got[2], q_own)]
     result["q_vs_decode_dense_on_own_qr"] = f"{sum(eq)}/{len(eq)} chips bit-identical"
     result["q_vs_decode_dense_on_own_qr_stats"] = _cmp(got[2], q_own)
-    if not all(eq):
-        failures.append("q is not DecodeDense(wq_b)(fp8_qdq(qr)) on the program's own qr")
     # a host check of the norm on the program's own all-reduce (fp32 statistics; the program's y is not an output)
     for name in ("qr", "kv"):
         if result[name]["pcc"] < 0.999:
             failures.append(f"{name}: PCC {result[name]['pcc']}")
+    # the HiFi4 form's q against DecodeDense at HiFi2 on the same qr: bit-identical means HiFi4 changes nothing in the
+    # bf16 x bfp8 products (recorded, not a failure)
 
     def ref_fn():
         qr, kv, q = reference(xq)
@@ -123,19 +125,62 @@ def test_sk_qkv(mesh_device, device_params):
         ttnn.deallocate(kv)
         return q
 
-    def sk_fn():
-        qr, kv, q = sk(xq)
-        ttnn.deallocate(qr)
-        ttnn.deallocate(kv)
-        return q
+    def sk_fn(m):
+        def fn():
+            qr, kv, q = m(xq)
+            ttnn.deallocate(qr)
+            ttnn.deallocate(kv)
+            return q
 
-    for name, fn in (("reference_us", ref_fn), ("sk_qkv_us", sk_fn), ("reference_us_2", ref_fn), ("sk_qkv_us_2", sk_fn)):
-        result[name] = _trace_us(sub, fn, calls, replays)
-    result["saved_us"] = round(
-        min(result["reference_us"]["median"], result["reference_us_2"]["median"])
-        - max(result["sk_qkv_us"]["median"], result["sk_qkv_us_2"]["median"]),
-        1,
+        return fn
+
+    # an fp32 host truth for qr and kv on TP row 0 (the device's xq and dequantized bfp8 weights, fp32 sums and norm):
+    # how far each device path is from it
+    xs, was, wks = _per_chip(xq), _per_chip(wq_a), _per_chip(wkv)
+    gq, gk = (_per_chip(g)[0][0] for g in (q_norm, kv_norm))
+    host = {}
+    for name, ws_, g in (("qr", was, gq), ("kv", wks, gk)):
+        y = sum(xs[c].double() @ ws_[c].double() for c in range(tp))
+        host[name] = (y * torch.rsqrt(y.pow(2).mean(-1, keepdim=True) + EPS) * g.double()).float()
+    for i, name in enumerate(("qr", "kv")):
+        result[f"{name}_ref_vs_host"] = _cmp([ref[i][0]], [host[name]])
+        result[f"{name}_sk_vs_host"] = _cmp([got[i][0]], [host[name]])
+    # the HiFi2 form: its closeness to the reference, beside the HiFi4 form's above
+    h2 = [_per_chip(t) for t in sk_h2(xq)]
+    for name, g, r in zip(("qr", "kv", "q"), h2, ref):
+        result[f"{name}_hifi2"] = _cmp(g, r)
+    for i, name in enumerate(("qr", "kv")):
+        result[f"{name}_sk_hifi2_vs_host"] = _cmp([h2[i][0]], [host[name]])
+    # the late form: the same values (only when wq_b's reads are issued changes)
+    late = [_per_chip(t) for t in sk_late(xq)]
+    eq = [torch.equal(a, b) for g, h in zip(got, late) for a, b in zip(g, h)]
+    result["late_vs_early"] = f"{sum(eq)}/{len(eq)} chip outputs bit-identical"
+    if not all(eq):
+        failures.append("the late form differs from the early one")
+    arms = (
+        ("reference_us", ref_fn),
+        ("sk_qkv_us", sk_fn(sk)),
+        ("sk_qkv_late_us", sk_fn(sk_late)),
+        ("sk_qkv_hifi2_us", sk_fn(sk_h2)),
     )
+    for rep in (1, 2):
+        for name, fn in arms:
+            result[f"{name}_{rep}"] = _trace_us(sub, fn, calls, replays)
+    med = lambda n: [result[f"{n}_{r}"]["median"] for r in (1, 2)]
+    result["saved_us"] = round(min(med("reference_us")) - max(med("sk_qkv_us")), 1)
+    result["saved_late_us"] = round(min(med("reference_us")) - max(med("sk_qkv_late_us")), 1)
+    # the hub's phase timestamps of one untraced call a form, cycles from the program's start, every chip
+    names = ["row_mcast", "partials_in", "exchange_done", "stats_in", "r_mcast", "qr_in", "wqb_row_mcast", "hub_wqb_in"]
+    for label, m in (("early", sk), ("late", sk_late)):
+        for t in m(xq):
+            ttnn.deallocate(t)
+        ttnn.synchronize_device(sub)
+        chips = []
+        for d in ttnn.get_device_tensors(m.timer):
+            v = ttnn.to_torch(d).flatten().to(torch.int64) & 0xFFFFFFFF
+            ts = v[4:13].tolist()
+            chips.append([(ts[i + 1] - ts[0]) & 0xFFFFFFFF for i in range(len(names))])
+        result[f"hub_cycles_{label}"] = {n: [c[i] for c in chips] for i, n in enumerate(names)}
     logger.info(f"V41_SK_RESULT {json.dumps(result)}")
     out = os.environ.get("V41_SK_OUT")
     if out:

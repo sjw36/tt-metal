@@ -10,17 +10,20 @@
 //   x senders:  read a stripe of the row into the hub's x buffer, increment the hub's XREADY;
 //   hub:        zeroes the statistics tiles, writes its receive buffer's address into cb_info, opens the fabric and
 //               sends "ready"; at XREADY = X_SENDERS multicasts the row and cb_info, GO = 1; at PARTS = NP (this
-//               chip's partials in recv[pos]) sends recv[pos] to the TP group's other hubs (line multicast a
-//               direction, then a semaphore increment the same way), waits for theirs, GO = 2; at STATS = NP hands
-//               the statistics to its compute; multicasts the compute's two r tiles into every core's cb_r, GO = 3;
-//               at QR = NA multicasts wq_b's row (cb_xb, written by the owners), GO = 4;
-//   owner p:    after GO >= 1 pushes the row, its weight blocks and its gamma tile; after GO >= 2 pulls recv[q][p]
-//               for q = 0 .. TP - 1 into cb_sum; after GO >= 3 pushes cb_r; then, like every core, after GO >= 4
+//               chip's partials in recv[pos]) GO = 2, sends recv[pos] to the TP group's other hubs (line multicast a
+//               direction, then a semaphore increment the same way), waits for theirs, GO = 3; at STATS = NP hands
+//               the statistics to its compute; multicasts the compute's two r tiles into every core's cb_r, GO = 4;
+//               at QR = NA multicasts wq_b's row (cb_xb, written by the owners), GO = 5; with TIMER_ADDR, writes
+//               its phase timestamps (get_timestamp_32b at the start and after each step) to that DRAM page;
+//   WQB_LATE:   every core issues its wq_b reads at GO >= 2 (after the chip's projection products) instead of at
+//               the start, so they do not queue ahead of the projection's reads;
+//   owner p:    after GO >= 1 pushes the row, its weight blocks and its gamma tile; after GO >= 3 pulls recv[q][p]
+//               for q = 0 .. TP - 1 into cb_sum; after GO >= 4 pushes cb_r; then, like every core, after GO >= 5
 //               pushes cb_xb and its wq_b blocks.
 //
 // compile_time_args = [cb_x, cb_w, cb_xb, cb_sum, cb_ones, cb_r, cb_g, cb_scaler, cb_a, cb_info, cb_recv, cb_hdr,
 //                      cb_rout, KT, KB, NA, NK, NQ, BLK, RING, GRID_N, X_SENDERS, X_TILE, W_TILE, TP, NP, PAYLOAD,
-//                      TensorAccessorArgs(x, wa, wk, wb, gq, gk)...]
+//                      WQB_LATE, TIMER_ADDR, TensorAccessorArgs(x, wa, wk, wb, gq, gk)...]
 // runtime args      = [x, wa, wk, wb, gq, gk addresses, is_hub, hub_nx, hub_ny, gx0, gy0, gx1, gy1, x_sender, x_first,
 //                      x_count, p (0xFFFF: none), my_pos, gsem_ready, gsem_rx, my_nx, my_ny, (has, chip, mesh, e, w,
 //                      n, s) forward and backward, n_q, j * n_q, fabric connection args (hub only)]
@@ -90,7 +93,9 @@ void kernel_main() {
     constexpr uint32_t TP = get_compile_time_arg_val(24);
     constexpr uint32_t NP = get_compile_time_arg_val(25);
     constexpr uint32_t PAYLOAD = get_compile_time_arg_val(26);
-    constexpr auto x_args = TensorAccessorArgs<27>();
+    constexpr uint32_t WQB_LATE = get_compile_time_arg_val(27);  // 1: wq_b's reads issued at GO >= 2, not at the start
+    constexpr uint32_t TIMER_ADDR = get_compile_time_arg_val(28);  // 0: none; else a DRAM page (bank 0) for the hub's timestamps
+    constexpr auto x_args = TensorAccessorArgs<29>();
     constexpr auto wa_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto wk_args = TensorAccessorArgs<wa_args.next_compile_time_args_offset()>();
     constexpr auto wb_args = TensorAccessorArgs<wk_args.next_compile_time_args_offset()>();
@@ -103,6 +108,16 @@ void kernel_main() {
     static_assert(NA + NK == NP, "the projection columns");
 
     const bool owner = p != SK_NO_COL;
+    uint32_t ts[12] = {0};
+    uint32_t nts = 0;
+    auto stamp = [&]() {
+        if constexpr (TIMER_ADDR != 0) {
+            if (is_hub && nts < 12) {
+                ts[nts++] = get_timestamp_32b();
+            }
+        }
+    };
+    stamp();  // 0: start
     const auto x = TensorAccessor(x_args, x_addr, X_TILE);
     const auto wa = TensorAccessor(wa_args, wa_addr, W_TILE);
     const auto wk = TensorAccessor(wk_args, wk_addr, W_TILE);
@@ -137,17 +152,20 @@ void kernel_main() {
             }
         }
     }
-    noc_async_read_set_trid(2);
-    const uint32_t q_slot0 = slot;
-    for (uint32_t u = 0; u < n_q; ++u) {
-        const uint32_t j = get_arg_val<uint32_t>(NQ_ARG + 1 + u);
-        for (uint32_t b = 0; b < NBB; ++b, ++slot) {
-            for (uint32_t t = 0; t < BLK; ++t) {
-                noc_async_read(wb.get_noc_addr((b * BLK + t) * NQ + j), w_l1 + (slot * BLK + t) * W_TILE, W_TILE);
+    auto issue_wqb = [&]() {
+        noc_async_read_set_trid(2);
+        for (uint32_t u = 0; u < n_q; ++u) {
+            const uint32_t j = get_arg_val<uint32_t>(NQ_ARG + 1 + u);
+            for (uint32_t b = 0; b < NBB; ++b, ++slot) {
+                for (uint32_t t = 0; t < BLK; ++t) {
+                    noc_async_read(wb.get_noc_addr((b * BLK + t) * NQ + j), w_l1 + (slot * BLK + t) * W_TILE, W_TILE);
+                }
             }
         }
+    };
+    if constexpr (!WQB_LATE) {
+        issue_wqb();
     }
-    (void)q_slot0;
     if (owner) {  // gamma: the norm weight's tile of this column (row 0 holds it)
         noc_async_read_set_trid(3);
         gbuf.reserve_back(1);
@@ -248,6 +266,7 @@ void kernel_main() {
         mcast(info.get_write_ptr(), 64);
         noc_async_write_barrier();
         set_go(1);
+        stamp();  // 1: the row multicast
     }
     noc_semaphore_wait_min(go, 1);
     xbuf.push_back(KT);
@@ -261,6 +280,14 @@ void kernel_main() {
     // phase 2: the all-reduce
     if (is_hub) {
         noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_PARTS)), NP);
+        set_go(2);  // this chip's projection products are done: wq_b's reads may start
+        stamp();    // 2: the partials in
+    }
+    if constexpr (WQB_LATE) {
+        noc_semaphore_wait_min(go, 2);
+        issue_wqb();
+    }
+    if (is_hub) {
         noc_semaphore_wait_min(gsem_ready, TP - 1);
         noc_semaphore_inc(get_noc_addr(my_nx, my_ny, gsem_ready_addr), (uint32_t)(0u - (TP - 1)));
         const uint32_t part = recv_l1 + my_pos * NP * X_TILE;
@@ -278,11 +305,12 @@ void kernel_main() {
             }
         }
         noc_semaphore_wait_min(gsem_rx, TP - 1);
-        set_go(2);
+        set_go(3);
+        stamp();  // 3: the exchange done
     }
     if (owner) {
         sum.reserve_back(TP);
-        noc_semaphore_wait_min(go, 2);
+        noc_semaphore_wait_min(go, 3);
         const uint32_t recv = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(info.get_write_ptr());
         const uint32_t dst = sum.get_write_ptr();
         noc_async_read_set_trid(5);
@@ -296,6 +324,7 @@ void kernel_main() {
     // phase 3: the norm's statistics (hub), r back to the owners
     if (is_hub) {
         noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_STATS)), NP);
+        stamp();  // 4: the statistics in
         abuf.push_back(3);
         DataflowBuffer rout(cb_rout);
         rout.wait_front(2);
@@ -305,12 +334,13 @@ void kernel_main() {
             2 * F_TILE,
             GRID_N - 1);
         noc_async_write_barrier();
-        set_go(3);
+        set_go(4);
+        stamp();  // 5: r multicast
         rout.pop_front(2);
     }
     if (owner) {
         rbuf.reserve_back(2);
-        noc_semaphore_wait_min(go, 3);
+        noc_semaphore_wait_min(go, 4);
         rbuf.push_back(2);
     }
 
@@ -318,15 +348,28 @@ void kernel_main() {
     xbb.reserve_back(KB);
     if (is_hub) {
         noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_QR)), NA);
+        stamp();  // 6: the QDQ'd qr in
         mcast(xbb.get_write_ptr(), KB * X_TILE);
         noc_async_write_barrier();
-        set_go(4);
+        set_go(5);
+        stamp();  // 7: wq_b's row multicast
     }
-    noc_semaphore_wait_min(go, 4);
+    noc_semaphore_wait_min(go, 5);
     xbb.push_back(KB);
     noc_async_read_barrier_with_trid(2);
     if (n_q) {
         wbuf.push_back(n_q * NBB * BLK);
+    }
+    stamp();  // 8: the hub's wq_b blocks in
+    if constexpr (TIMER_ADDR != 0) {
+        if (is_hub) {
+            volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(info.get_write_ptr());
+            for (uint32_t i = 0; i < 12; ++i) {
+                t[4 + i] = ts[i];
+            }
+            noc_async_write(info.get_write_ptr(), get_noc_addr_from_bank_id<true>(0, TIMER_ADDR), 64);
+            noc_async_write_barrier();
+        }
     }
 
     if (is_hub) {

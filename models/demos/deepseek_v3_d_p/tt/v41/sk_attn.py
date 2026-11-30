@@ -48,7 +48,9 @@ def _f32(v: float) -> int:
 
 
 class SkQKV:
-    def __init__(self, wq_a, wkv, wq_b, q_norm, kv_norm, eps: float, mesh_device, tp: int = 4):
+    def __init__(
+        self, wq_a, wkv, wq_b, q_norm, kv_norm, eps: float, mesh_device, tp: int = 4, wqb_late=None, timers=False, fidelity=None
+    ):
         for w in (wq_a, wkv, wq_b):
             assert w.dtype == ttnn.bfloat8_b and w.layout == ttnn.TILE_LAYOUT, (w.dtype, w.layout)
             assert not w.memory_config().is_sharded() and w.memory_config().buffer_type == ttnn.BufferType.DRAM
@@ -96,9 +98,25 @@ class SkQKV:
                 ttnn.create_global_semaphore(mesh_device, all_cores, 0),
             )
         self.gsem_ready, self.gsem_rx = _GSEMS[key]
-        self.compute = ttnn.ComputeConfigDescriptor(
-            math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, math_approx_mode=False
-        )
+        # wq_b's reads issued after the chip's projection products (V41_SK_WQB=late) or at the start (early)
+        self.wqb_late = (os.environ.get("V41_SK_WQB", "late") == "late") if wqb_late is None else wqb_late
+        self.timer = None
+        if timers:  # the hub's phase timestamps (sk_qkv_reader.cpp), one DRAM page a chip
+            import torch
+
+            self.timer = ttnn.from_torch(
+                torch.zeros(1, 1, 1, 16, dtype=torch.int32),
+                device=mesh_device,
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+            )
+        # one fidelity for the whole compute kernel: HiFi2 is DecodeDense's for the bf16 x bfp8 products, but it
+        # truncates the norm's fp32 operands; HiFi4 by default (V41_SK_FIDELITY)
+        self.fidelity = fidelity or os.environ.get("V41_SK_FIDELITY", "hifi4")
+        math = {"hifi2": ttnn.MathFidelity.HiFi2, "hifi4": ttnn.MathFidelity.HiFi4}[self.fidelity]
+        self.compute = ttnn.ComputeConfigDescriptor(math_fidelity=math, fp32_dest_acc_en=True, math_approx_mode=False)
 
     def _node(self, r, c):
         n = self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
@@ -125,7 +143,8 @@ class SkQKV:
         ct_reader = (
             [cb_x, cb_w, cb_xb, cb_sum, cb_ones, cb_r, cb_g, cb_scaler, cb_a, cb_info, cb_recv, cb_hdr, cb_rout]
             + [self.KT, self.KB, self.NA, self.NK, self.NQ, self.BLK, self.RING, self.n_cores, self.X_SENDERS]
-            + [X_TILE, W_TILE, self.tp, self.NP, self.PAYLOAD]
+            + [X_TILE, W_TILE, self.tp, self.NP, self.PAYLOAD, int(self.wqb_late)]
+            + [self.timer.buffer_address() if self.timer is not None else 0]
         )
         for t in (xq, wa, wk, wb, gq, gk):
             ct_reader += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
