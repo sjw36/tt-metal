@@ -434,3 +434,88 @@ class DenseChainTP:
                 mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
         ttnn.generic_op([x, *self.ws, y], mpd)
         return y
+
+
+class OverlapChain(DenseChain):
+    """The weight-overlap probe: :class:`DenseChain` on column-sharded weights with a phase that
+    reads no weights before each layer's products (``phase_r`` tile matmuls of a scratch tile, never packed) and
+    ``pre`` of each core's weight blocks of the layer read BEFORE the row is waited on, i.e. while the phase and the
+    hand-off run (``kernels/sk_ovl_{reader,compute}.cpp``, the writer ``sk_chain_writer.cpp``). ``pre`` = 0 reads
+    nothing ahead; ``pre`` = ``blocks_a_core`` reads a core's whole share of a product ahead. ``noread`` reads no
+    weights at all (the phase's and the hand-offs' time alone; a wrong output). The phase writes nothing, so the
+    output is the products' and bit-identical to :class:`DenseChain`'s whatever ``phase_r`` and ``pre``."""
+
+    def __init__(self, ws, device, phase_r=0, pre=0, noread=False, fidelity=ttnn.MathFidelity.HiFi2):
+        super().__init__(ws, device, fidelity=fidelity)
+        assert self.col_contig, "the probe reads column-sharded weights (one request a block)"
+        self.NB = self.KT // self.BLK
+        self.blocks_a_core = max(len(u) for u in self.units) * self.NB
+        assert 0 <= pre <= self.blocks_a_core, (pre, self.blocks_a_core)
+        self.phase_r, self.pre, self.noread = phase_r, pre, noread
+        self.RING_O = max(3, pre + 2)
+
+    def __call__(self, x):
+        assert x.dtype == ttnn.bfloat16 and x.layout == ttnn.TILE_LAYOUT, (x.dtype, x.layout)
+        assert tuple(int(d) for d in x.padded_shape) == (1, 1, _TILE, self.D), x.padded_shape
+        y = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, _TILE, self.D]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG
+        )
+        cb_x, cb_w, cb_s, cb_out = 0, 1, 2, 16
+        sem_xgo, sem_xready, sem_cnt = 0, 1, 2
+        rd, wr, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        c0 = self.noc[0]
+        waddrs = [w.buffer_address() for w in self.ws]
+        for i in range(self.n_cores):
+            cx, cy = i % self.gx, i // self.gx
+            units = self.units[i]
+            x_first, x_count = self.x_parts[i]
+            rd[cx][cy] = (
+                [x.buffer_address(), int(i == 0), c0.x, c0.y]
+                + self.rect
+                + [sem_xgo, sem_xready, sem_cnt, int(x_count > 0), x_first, x_count, len(units)]
+                + waddrs
+                + units
+            )
+            wr[cx][cy] = [y.buffer_address(), c0.x, c0.y, sem_cnt, len(units)] + units
+            cm[cx][cy] = [len(units)]
+        kernels = [
+            ttnn.KernelDescriptor(
+                kernel_source=f"{_KERNELS}/sk_ovl_reader.cpp",
+                core_ranges=self.cores,
+                compile_time_args=[cb_x, cb_w, cb_s, self.KT, self.NT, self.BLK, self.RING_O, self.n_cores]
+                + [self.X_SENDERS, X_TILE, W_TILE, self.L, int(self.noread), self.pre]
+                + ttnn.TensorAccessorArgs(x).get_compile_time_args()
+                + ttnn.TensorAccessorArgs(self.ws[0]).get_compile_time_args(),
+                runtime_args=rd,
+                config=ttnn.ReaderConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=f"{_KERNELS}/sk_chain_writer.cpp",
+                core_ranges=self.cores,
+                compile_time_args=[cb_x, cb_out, X_TILE, self.KT, self.L]
+                + ttnn.TensorAccessorArgs(y).get_compile_time_args(),
+                runtime_args=wr,
+                config=ttnn.WriterConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=f"{_KERNELS}/sk_ovl_compute.cpp",
+                core_ranges=self.cores,
+                compile_time_args=[cb_x, cb_w, cb_out, self.KT, self.BLK, self.L, cb_s, self.phase_r],
+                runtime_args=cm,
+                config=self.compute,
+            ),
+        ]
+
+        def cb(index, fmt, pages, page):
+            f = ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=page)
+            return ttnn.CBDescriptor(total_size=pages * page, core_ranges=self.cores, format_descriptors=[f])
+
+        cbs = [
+            cb(cb_x, ttnn.bfloat16, 2 * self.KT, X_TILE),
+            cb(cb_w, ttnn.bfloat8_b, self.RING_O * self.BLK, W_TILE),
+            cb(cb_s, ttnn.bfloat16, 1, X_TILE),
+            cb(cb_out, ttnn.bfloat16, 2, X_TILE),
+        ]
+        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=self.cores, initial_value=0) for i in range(3)]
+        ttnn.generic_op([x, *self.ws, y], ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs))
+        return y
