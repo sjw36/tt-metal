@@ -295,7 +295,9 @@ class SkOut:
        sends each peer its 40 tiles (fabric unicast), the final owners pull the three received partials and sum
        ``(p0 + p1) + (p2 + p3)`` by chip position in fp32, written bf16 to the output."""
 
-    def __init__(self, wo_a, wo_b, mesh_device, tp: int = 4, wob_late=None, fidelity=None, timers=False):
+    def __init__(
+        self, wo_a, wo_b, mesh_device, tp: int = 4, wob_late=None, fidelity=None, timers=False, wa_late=None
+    ):
         for w in (wo_a, wo_b):
             assert w.dtype == ttnn.bfloat8_b and w.layout == ttnn.TILE_LAYOUT, (w.dtype, w.layout)
             assert not w.memory_config().is_sharded() and w.memory_config().buffer_type == ttnn.BufferType.DRAM
@@ -320,7 +322,23 @@ class SkOut:
         noc = lambda x, y: mesh_device.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
         self.noc = [noc(i % self.gx, i // self.gx) for i in range(self.n_cores)]
         self.X_SENDERS = min(self.gx, self.KA)
-        self.bunits = [[]] + [[j for j in range(self.NB) if j % (self.n_cores - 1) == i - 1] for i in range(1, self.n_cores)]
+        modes = {"early": 0, "row": 1, "balanced": 2}
+        mode = os.environ.get("V41_SK_WOB", "row") if wob_late is None else wob_late
+        self.wob_late = modes[mode] if isinstance(mode, str) else int(mode)
+        wa_mode = os.environ.get("V41_SK_WA", "start") if wa_late is None else wa_late
+        self.wa_late = {"start": 0, "row": 1}[wa_mode] if isinstance(wa_mode, str) else int(wa_mode)
+        if self.wob_late == 2:
+            # wo_b's columns on the cores with no wo_a column first, two each, then one each on the owners;
+            # a core's two columns are more than NF apart, so at most one is a final column of this chip
+            owner = lambda i: 1 <= i % self.per_group <= self.NA
+            free = [i for i in range(1, self.n_cores) if not owner(i)]
+            order = free + free + [i for i in range(1, self.n_cores) if owner(i)] * 2
+            assert len(free) > self.NF and len(order) >= self.NB, (len(free), self.NF, len(order))
+            self.bunits = [[] for _ in range(self.n_cores)]
+            for j in range(self.NB):
+                self.bunits[order[j]].append(j)
+        else:
+            self.bunits = [[]] + [[j for j in range(self.NB) if j % (self.n_cores - 1) == i - 1] for i in range(1, self.n_cores)]
         self.ub_max = max(len(u) for u in self.bunits)
         self.RING = self.NBA + self.ub_max * self.NBB
         max_payload = int(ttnn.get_tt_fabric_max_payload_size_bytes())
@@ -334,9 +352,6 @@ class SkOut:
                 ttnn.create_global_semaphore(mesh_device, all_cores, 0),
             )
         self.gsem_ready, self.gsem_rx = _GSEMS[key]
-        modes = {"early": 0, "row": 1}
-        mode = os.environ.get("V41_SK_WOB", "row") if wob_late is None else wob_late
-        self.wob_late = modes[mode] if isinstance(mode, str) else int(mode)
         self.fidelity = fidelity or os.environ.get("V41_SK_FIDELITY", "hifi4")
         math = {"hifi2": ttnn.MathFidelity.HiFi2, "hifi4": ttnn.MathFidelity.HiFi4}[self.fidelity]
         self.compute = ttnn.ComputeConfigDescriptor(math_fidelity=math, fp32_dest_acc_en=True, math_approx_mode=False)
@@ -374,6 +389,7 @@ class SkOut:
         ct_reader += [self.G, self.KA, self.NA, self.KB, self.NB, self.NF, self.BLK, self.RING, self.n_cores]
         ct_reader += [self.X_SENDERS, X_TILE, W_TILE, self.tp, self.PAYLOAD, self.wob_late, cb_info]
         ct_reader += [self.timer.buffer_address() if self.timer is not None else 0, self.noc[1].x, self.noc[1].y]
+        ct_reader += [self.wa_late]
         for t in (o, wa, wb):
             ct_reader += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ct_writer = [cb_a8, cb_bo, cb_y, cb_xb, cb_sum, cb_info, X_TILE, self.NA, self.NF, self.tp]

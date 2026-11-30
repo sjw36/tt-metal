@@ -11,7 +11,7 @@
 //
 // compile_time_args = [cb_x, cb_w, cb_xb, cb_sum, cb_scaler, cb_send, cb_recv, cb_hdr, G, KA, NA, KB, NB, NF, BLK,
 //                      RING, GRID_N, X_SENDERS, X_TILE, W_TILE, TP, PAYLOAD, WOB_LATE, cb_info, TIMER_ADDR,
-//                      PROBE_NX, PROBE_NY,
+//                      PROBE_NX, PROBE_NY, WA_LATE,
 //                      TensorAccessorArgs(o, wo_a, wo_b)...]
 // runtime args      = [o, wo_a, wo_b addresses, is_hub, is_ghub, hub_nx, hub_ny, ghub_nx, ghub_ny, gr x0 y0 x1 y1
 //                      (the group's rows), x0 y0 x1 y1 (the grid), g, a_col (0xFFFF: none), x_sender, x_first,
@@ -83,7 +83,9 @@ void kernel_main() {
     // 0: none; else a DRAM page (bank 0): the hub's timestamps at bytes 16.., the probe core's at 80..
     constexpr uint32_t TIMER_ADDR = get_compile_time_arg_val(24);
     constexpr uint32_t PROBE_NX = get_compile_time_arg_val(25), PROBE_NY = get_compile_time_arg_val(26);
-    constexpr auto o_args = TensorAccessorArgs<27>();
+    // 1: wo_a's reads issued once the group's row is in (the row's reads not queued behind 8.9 MB of weights)
+    constexpr uint32_t WA_LATE = get_compile_time_arg_val(27);
+    constexpr auto o_args = TensorAccessorArgs<28>();
     constexpr auto wa_args = TensorAccessorArgs<o_args.next_compile_time_args_offset()>();
     constexpr auto wb_args = TensorAccessorArgs<wa_args.next_compile_time_args_offset()>();
     constexpr uint32_t NBA = KA / BLK, NBB = KB / BLK;
@@ -122,20 +124,22 @@ void kernel_main() {
             noc_async_read(o.get_noc_addr(g * KA + t), x_l1 + t * X_TILE, X_TILE);
         }
     }
-    // the weights: wo_a's column (owners) at once, wo_b's after the group row (WOB_LATE = 1) or at once (0)
+    // the weights. wo_a's column (owners): at once, or after the group's row (WA_LATE). wo_b's columns: at once
+    // (WOB_LATE = 0), after the group's row (1), or balanced (2: the cores with no wo_a column at once, the owners
+    // once their column is in). Ring slots are fixed: wo_a's blocks first, then wo_b's, whatever the issue order.
     wbuf.reserve_back(RING * BLK);
     const uint32_t w_l1 = wbuf.get_write_ptr();
-    uint32_t slot = 0;
-    if (a_col != SK_NO_COL) {
+    auto issue_wa = [&]() {
         noc_async_read_set_trid(1);
-        for (uint32_t b = 0; b < NBA; ++b, ++slot) {
+        for (uint32_t b = 0; b < NBA; ++b) {
             for (uint32_t t = 0; t < BLK; ++t) {
-                noc_async_read(wa.get_noc_addr((g * KA + b * BLK + t) * NA + a_col), w_l1 + (slot * BLK + t) * W_TILE, W_TILE);
+                noc_async_read(wa.get_noc_addr((g * KA + b * BLK + t) * NA + a_col), w_l1 + (b * BLK + t) * W_TILE, W_TILE);
             }
         }
-    }
+    };
     auto issue_wob = [&]() {
         noc_async_read_set_trid(2);
+        uint32_t slot = a_col != SK_NO_COL ? NBA : 0;
         for (uint32_t u = 0; u < n_b; ++u) {
             const uint32_t j = get_arg_val<uint32_t>(NB_ARG + 1 + u);
             for (uint32_t b = 0; b < NBB; ++b, ++slot) {
@@ -145,8 +149,18 @@ void kernel_main() {
             }
         }
     };
+    if constexpr (WA_LATE == 0) {
+        if (a_col != SK_NO_COL) {
+            issue_wa();
+        }
+    }
     if constexpr (WOB_LATE == 0) {
         issue_wob();
+    }
+    if constexpr (WOB_LATE == 2) {
+        if (a_col == SK_NO_COL) {
+            issue_wob();
+        }
     }
     {  // the QDQ reduce scaler (1.0 in each face's first row)
         scal.reserve_back(1);
@@ -174,12 +188,20 @@ void kernel_main() {
     noc_semaphore_wait_min(ggo, 1);
     stamp();  // the group's row in
     xbuf.push_back(KA);
+    if constexpr (WA_LATE == 1) {
+        if (a_col != SK_NO_COL) {
+            issue_wa();
+        }
+    }
     if constexpr (WOB_LATE == 1) {
         issue_wob();
     }
     if (a_col != SK_NO_COL) {
         noc_async_read_barrier_with_trid(1);
         wbuf.push_back(NBA * BLK);
+        if constexpr (WOB_LATE == 2) {
+            issue_wob();
+        }
     }
     stamp();  // wo_a's column in (owners)
 
