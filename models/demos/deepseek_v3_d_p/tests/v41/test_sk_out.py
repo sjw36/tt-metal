@@ -82,18 +82,23 @@ def test_sk_out(mesh_device, device_params):
     sk_h2e = SkOut(wo_a, wo_b, sub, wob_late=0, fidelity="hifi2")
     sk_bal = SkOut(wo_a, wo_b, sub, wob_late=2, fidelity="hifi4", timers=True)
     sk_bal_wa = SkOut(wo_a, wo_b, sub, wob_late=2, fidelity="hifi4", timers=True, wa_late=1)
-    sk_row_wa = SkOut(wo_a, wo_b, sub, wob_late=1, fidelity="hifi4", timers=True, wa_late=1)
+    from models.demos.deepseek_v3_d_p.tt.v41.decode_dense import column_memory_config
+
+    wa_col = ttnn.to_device(ttnn.from_device(wo_a), sub, memory_config=column_memory_config(sub, IN_PER_GROUP))
+    wb_col = ttnn.to_device(ttnn.from_device(wo_b), sub, memory_config=column_memory_config(sub, GROUPS * RANK // tp))
+    sk_row_wa = SkOut(wa_col, wb_col, sub, wob_late=2, fidelity="hifi4", timers=True, wa_late=1)  # column-sharded
+    sk_col = SkOut(wa_col, wb_col, sub, wob_late=2, fidelity="hifi4", timers=True)
     result.update({"payload": sk.PAYLOAD, "ring_blocks": sk.RING, "blk": sk.BLK, "per_group": sk.per_group})
     ref = _per_chip(reference())
     got = _per_chip(sk(o))
     got_e = _per_chip(sk_early(o))
     failures = []
     result["y"] = _cmp(got, ref)
-    got_b = _per_chip(sk_bal(o)) + _per_chip(sk_bal_wa(o)) + _per_chip(sk_row_wa(o))
-    eq = [torch.equal(a, b) for a, b in zip(got * 6, got_e + got_b + _per_chip(sk_h2(o)) + _per_chip(sk_h2e(o)))]
+    got_b = _per_chip(sk_bal(o)) + _per_chip(sk_bal_wa(o)) + _per_chip(sk_row_wa(o)) + _per_chip(sk_col(o))
+    eq = [torch.equal(a, b) for a, b in zip(got * 7, got_e + got_b + _per_chip(sk_h2(o)) + _per_chip(sk_h2e(o)))]
     result["forms_vs_hifi4_row"] = f"{sum(eq)}/{len(eq)} chip outputs bit-identical (early, HiFi2 row, HiFi2 early)"
-    result["hifi4_forms_vs_row"] = f"{sum(eq[: 4 * len(got)])}/{4 * len(got)} (early, balanced, balanced wa-late, row wa-late)"
-    if not all(eq[: 4 * len(got)]):  # the HiFi4 forms must agree; HiFi2 truncates the bf16 input
+    result["hifi4_forms_vs_row"] = f"{sum(eq[: 5 * len(got)])}/{5 * len(got)} (early, balanced, balanced wa-late, col wa-late, col)"
+    if not all(eq[: 5 * len(got)]):  # the HiFi4 forms must agree; HiFi2 truncates the bf16 input
         failures.append("the HiFi4 forms differ")
     if result["y"]["pcc"] < 0.999:
         failures.append(f"y: PCC {result['y']['pcc']}")
@@ -109,7 +114,8 @@ def test_sk_out(mesh_device, device_params):
         ("sk_out_hifi2_early_us", sk_fn(sk_h2e)),
         ("sk_out_balanced_us", sk_fn(sk_bal)),
         ("sk_out_balanced_wa_late_us", sk_fn(sk_bal_wa)),
-        ("sk_out_row_wa_late_us", sk_fn(sk_row_wa)),
+        ("sk_out_col_wa_late_us", sk_fn(sk_row_wa)),
+        ("sk_out_col_us", sk_fn(sk_col)),
     )
     for rep in (1, 2):
         for name, fn in arms:
@@ -122,9 +128,9 @@ def test_sk_out(mesh_device, device_params):
     # the hub's and core 1's phase timestamps, cycles from each one's start, every chip: the last traced call
     hub_names = ["group_row", "wa_in", "fabric_open", "qr_in", "wob_row", "wob_in", "parts_in", "ready", "exchange_done", "end"]
     probe_names = ["group_row", "wa_in", "after_fabric", "wob_row", "wob_in", "end"]
-    for n in ("balanced", "balanced_wa_late", "row_wa_late"):
+    for n in ("balanced", "balanced_wa_late", "col_wa_late", "col"):
         result[f"saved_{n}_us"] = round(min(med("reference_us")) - max(med(f"sk_out_{n}_us")), 1)
-    for label, m in (("row", sk), ("balanced", sk_bal), ("balanced_wa_late", sk_bal_wa), ("row_wa_late", sk_row_wa)):
+    for label, m in (("row", sk), ("balanced", sk_bal), ("balanced_wa_late", sk_bal_wa), ("col_wa_late", sk_row_wa), ("col", sk_col)):
         hub, prb = [], []
         for d in ttnn.get_device_tensors(m.timer):
             v = (ttnn.to_torch(d).flatten().to(torch.int64) & 0xFFFFFFFF).tolist()

@@ -61,7 +61,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.moe import TtV41Moe
 from models.demos.deepseek_v3_d_p.tt.v41.moe_c1 import _SENTINEL as C1_ONEHOT_SENTINEL
 from models.demos.deepseek_v3_d_p.tt.v41.moe_c1 import C1Moe
 from models.demos.deepseek_v3_d_p.tt.v41.pool import RING, V41DecodePool, scatter_rows, to_bfp8_rows
-from models.demos.deepseek_v3_d_p.tt.v41.sk_attn import SK_ATTN, sk_qkv_for
+from models.demos.deepseek_v3_d_p.tt.v41.sk_attn import SK_ATTN, sk_out_for, sk_qkv_for
 from models.demos.deepseek_v3_d_p.tt.v41.qdq import fp4_e4m3_qdq, fp8_qdq
 from models.demos.deepseek_v3_d_p.tt.v41.rope import RopeTables, cos_sin
 from models.demos.deepseek_v3_d_p.tt.v41.transformer import TtV41Transformer
@@ -155,6 +155,15 @@ def _fusable(layer: int, window, compressed) -> bool:
 
 
 @dataclass
+
+def _o_proj(attn, out):
+    """``attn._o_proj(out)``; with ``V41_SK_ATTN=...,o`` on the decode tile, one program a chip
+    (``tt/v41/sk_attn.py`` SkOut)."""
+    mc = out.memory_config()
+    if "o" in SK_ATTN and int(out.shape[-2]) == 32 and not mc.is_sharded() and mc.buffer_type == ttnn.BufferType.DRAM:
+        return sk_out_for(attn)(out)
+    return attn._o_proj(out)
+
 class _User:
     position: int  # the position the next token goes to
     engram_history: torch.Tensor | None = None
@@ -1363,7 +1372,7 @@ class TtV41BatchDecoder(TtV41Decoder):
                 attn.rope_dim,
                 heads=attn.local_heads,
             )
-            return attn._o_proj(out)
+            return _o_proj(attn, out)
         q = attn.ccl.tp_all_gather(q, dim=3)
         out = ttnn.transformer.sparse_sdpa(
             q_heads(q, cos, sin, attn.trans_mat, attn.heads, attn.rope_dim),
@@ -1378,7 +1387,7 @@ class TtV41BatchDecoder(TtV41Decoder):
         out = o_heads(out, cos, self._neg(rope_key, sin), attn.trans_mat, attn.o_groups, attn.rope_dim)
         if self.tp > 1:
             out = ttnn.mesh_partition(out, dim=1, cluster_axis=TP_AXIS)
-        return attn._o_proj(out)
+        return _o_proj(attn, out)
 
     def _neg(self, key: str, sin):
         """``-sin`` for ``o_heads``' inverse RoPE: one ``ttnn.neg`` a step per RoPE table under

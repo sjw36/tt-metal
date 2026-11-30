@@ -298,9 +298,13 @@ class SkOut:
     def __init__(
         self, wo_a, wo_b, mesh_device, tp: int = 4, wob_late=None, fidelity=None, timers=False, wa_late=None
     ):
-        for w in (wo_a, wo_b):
+        from models.demos.deepseek_v3_d_p.tt.v41.decode_dense import is_column_sharded
+
+        for w in (wo_a, wo_b):  # DRAM-interleaved, or column-sharded (a block one request)
             assert w.dtype == ttnn.bfloat8_b and w.layout == ttnn.TILE_LAYOUT, (w.dtype, w.layout)
-            assert not w.memory_config().is_sharded() and w.memory_config().buffer_type == ttnn.BufferType.DRAM
+            assert w.memory_config().buffer_type == ttnn.BufferType.DRAM
+            assert not w.memory_config().is_sharded() or is_column_sharded(w), w.memory_config()
+        self.col = [int(is_column_sharded(w)) for w in (wo_a, wo_b)]
         sa, sb = (tuple(int(d) for d in w.padded_shape) for w in (wo_a, wo_b))
         self.G, self.KA, self.NA = sa[1], sa[2] // _TILE, sa[3] // _TILE
         self.KB, self.NB = sb[2] // _TILE, sb[3] // _TILE
@@ -389,7 +393,7 @@ class SkOut:
         ct_reader += [self.G, self.KA, self.NA, self.KB, self.NB, self.NF, self.BLK, self.RING, self.n_cores]
         ct_reader += [self.X_SENDERS, X_TILE, W_TILE, self.tp, self.PAYLOAD, self.wob_late, cb_info]
         ct_reader += [self.timer.buffer_address() if self.timer is not None else 0, self.noc[1].x, self.noc[1].y]
-        ct_reader += [self.wa_late]
+        ct_reader += [self.wa_late] + self.col
         for t in (o, wa, wb):
             ct_reader += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ct_writer = [cb_a8, cb_bo, cb_y, cb_xb, cb_sum, cb_info, X_TILE, self.NA, self.NF, self.tp]

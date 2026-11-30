@@ -11,7 +11,7 @@
 //
 // compile_time_args = [cb_x, cb_w, cb_xb, cb_sum, cb_scaler, cb_send, cb_recv, cb_hdr, G, KA, NA, KB, NB, NF, BLK,
 //                      RING, GRID_N, X_SENDERS, X_TILE, W_TILE, TP, PAYLOAD, WOB_LATE, cb_info, TIMER_ADDR,
-//                      PROBE_NX, PROBE_NY, WA_LATE,
+//                      PROBE_NX, PROBE_NY, WA_LATE, COL_A, COL_B,
 //                      TensorAccessorArgs(o, wo_a, wo_b)...]
 // runtime args      = [o, wo_a, wo_b addresses, is_hub, is_ghub, hub_nx, hub_ny, ghub_nx, ghub_ny, gr x0 y0 x1 y1
 //                      (the group's rows), x0 y0 x1 y1 (the grid), g, a_col (0xFFFF: none), x_sender, x_first,
@@ -85,7 +85,10 @@ void kernel_main() {
     constexpr uint32_t PROBE_NX = get_compile_time_arg_val(25), PROBE_NY = get_compile_time_arg_val(26);
     // 1: wo_a's reads issued once the group's row is in (the row's reads not queued behind 8.9 MB of weights)
     constexpr uint32_t WA_LATE = get_compile_time_arg_val(27);
-    constexpr auto o_args = TensorAccessorArgs<28>();
+    // 1: the weight is column-sharded (decode_dense.column_memory_config): a block of a column's K tiles is one
+    // contiguous request
+    constexpr uint32_t COL_A = get_compile_time_arg_val(28), COL_B = get_compile_time_arg_val(29);
+    constexpr auto o_args = TensorAccessorArgs<30>();
     constexpr auto wa_args = TensorAccessorArgs<o_args.next_compile_time_args_offset()>();
     constexpr auto wb_args = TensorAccessorArgs<wa_args.next_compile_time_args_offset()>();
     constexpr uint32_t NBA = KA / BLK, NBB = KB / BLK;
@@ -132,8 +135,12 @@ void kernel_main() {
     auto issue_wa = [&]() {
         noc_async_read_set_trid(1);
         for (uint32_t b = 0; b < NBA; ++b) {
-            for (uint32_t t = 0; t < BLK; ++t) {
-                noc_async_read(wa.get_noc_addr((g * KA + b * BLK + t) * NA + a_col), w_l1 + (b * BLK + t) * W_TILE, W_TILE);
+            if constexpr (COL_A) {
+                noc_async_read(wa.get_noc_addr((g * KA + b * BLK) * NA + a_col), w_l1 + b * BLK * W_TILE, BLK * W_TILE);
+            } else {
+                for (uint32_t t = 0; t < BLK; ++t) {
+                    noc_async_read(wa.get_noc_addr((g * KA + b * BLK + t) * NA + a_col), w_l1 + (b * BLK + t) * W_TILE, W_TILE);
+                }
             }
         }
     };
@@ -143,8 +150,12 @@ void kernel_main() {
         for (uint32_t u = 0; u < n_b; ++u) {
             const uint32_t j = get_arg_val<uint32_t>(NB_ARG + 1 + u);
             for (uint32_t b = 0; b < NBB; ++b, ++slot) {
-                for (uint32_t t = 0; t < BLK; ++t) {
-                    noc_async_read(wb.get_noc_addr((b * BLK + t) * NB + j), w_l1 + (slot * BLK + t) * W_TILE, W_TILE);
+                if constexpr (COL_B) {
+                    noc_async_read(wb.get_noc_addr(b * BLK * NB + j), w_l1 + slot * BLK * W_TILE, BLK * W_TILE);
+                } else {
+                    for (uint32_t t = 0; t < BLK; ++t) {
+                        noc_async_read(wb.get_noc_addr((b * BLK + t) * NB + j), w_l1 + (slot * BLK + t) * W_TILE, W_TILE);
+                    }
                 }
             }
         }
