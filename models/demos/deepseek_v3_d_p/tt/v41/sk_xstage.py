@@ -146,7 +146,7 @@ class XStageCarry:
                 ref.append(0)
                 coord = ttnn.MeshCoordinate(r, c)
                 mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
-        return ttnn.generic_op([self.status_r], mpd)
+        return ttnn.generic_op([self.dst, self.status_r], mpd)
 
     # --- host checks --------------------------------------------------------------------------------------------
     def fill(self, seed: int) -> torch.Tensor:
