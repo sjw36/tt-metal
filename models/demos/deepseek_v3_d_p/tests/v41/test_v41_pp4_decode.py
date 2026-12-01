@@ -105,7 +105,7 @@ from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import (
     release_stages,
     save_json,
 )
-from models.demos.deepseek_v3_d_p.tests.v41.pp4_decode import READ, READ_AT, StageDecoder
+from models.demos.deepseek_v3_d_p.tests.v41.pp4_decode import LAUNCH, READ, READ_AT, StageDecoder
 from models.demos.deepseek_v3_d_p.tests.v41.pp4_pipeline import PP4Pipeline
 from models.demos.deepseek_v3_d_p.tests.v41.test_v41_trace import TRACE_REGION
 from models.demos.deepseek_v3_d_p.tests.v41.weight_cache import weight_cache_dir
@@ -592,6 +592,9 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
     m, t = work(0, 0)
     groups[m][0].prepare(tokens_at(m, t))
     ticks, emerged = [], {}
+    ahead = set()  # V41_PP4_LAUNCH=ahead: the stages whose step of this tick the last tick launched
+    if LAUNCH == "ahead":
+        assert TICK == "queued", "V41_PP4_LAUNCH=ahead needs V41_PP4_TICK=queued"
     start = time.perf_counter()
     for k in range(n_ticks):
         k0 = time.perf_counter()
@@ -603,8 +606,11 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
                 late.append(s)
         launch = [None] * STAGES
         for s, (m, t) in busy.items():
+            if s in ahead:
+                continue
             groups[m][s].launch()
             launch[s] = round(time.perf_counter() - k0, 4)
+        ahead_now, ahead = sorted(ahead), set()
         carry, carries0, carries_s = [None] * (STAGES - 1), time.perf_counter(), None
         carry_parts = [None] * (STAGES - 1)  # V41_DECODE_INPUT_TIMING=1: each boundary's pairs and copies, ms
 
@@ -655,6 +661,13 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
                     outs[(t, user(m, slot))] = lg
                 emerged[(m, t)] = time.perf_counter() - start
         read = round(time.perf_counter() - k0, 4)
+        # V41_PP4_LAUNCH=ahead: the next tick's steps of stages 1 to 3, staged above, launched now
+        if LAUNCH == "ahead":
+            for s in range(1, STAGES):
+                nxt = work(k + 1, s)
+                if nxt is not None and groups[nxt[0]][s].prepared is not None:
+                    groups[nxt[0]][s].launch()
+                    ahead.add(s)
         # stage 0's next microbatch is the one stage 3 just finished: its token is known only now (served, it is
         # the logits' sample), so its inputs are staged after the read
         nxt = work(k + 1, 0)
@@ -686,6 +699,7 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
             "k": k,
             "busy": [list(busy[s]) if s in busy else None for s in range(STAGES)],
             "launch_s": launch,
+            "launched_ahead": ahead_now,
             "prepare_next_s": prep,
             "done_s": done,
             "read_s": read,

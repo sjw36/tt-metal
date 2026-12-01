@@ -100,6 +100,14 @@ assert READ in ("logits", "argmax"), f"V41_PP4_READ must be logits or argmax, no
 # not issued after the stage drained and is not queued behind what the caller enqueues on the stage after the step.
 # The same ops on the same data either way; ``decode()`` (the serial schedule) is unchanged.
 READ_AT = os.environ.get("V41_PP4_READ_AT", "finish")
+# V41_PP4_LAUNCH=tick (default) | ahead: with ``ahead`` the queued tick
+# launches stages 1 to 3 of the next tick as soon as this tick's read is in, before stage 0's inputs are staged (and,
+# served, before vLLM's work between calls); stage 0 is launched at its tick as before. Each stage's command queue
+# receives the same commands in the same order as with ``tick`` (its step, its carries, the next inputs' writes, its
+# next step): only the host's moment of enqueueing a step moves, earlier, so the device never waits on stage 0's
+# staging for stages 1 to 3.
+LAUNCH = os.environ.get("V41_PP4_LAUNCH", "tick")
+assert LAUNCH in ("tick", "ahead"), f"V41_PP4_LAUNCH must be tick or ahead, not {LAUNCH!r}"
 assert READ_AT in ("finish", "launch"), f"V41_PP4_READ_AT must be finish or launch, not {READ_AT!r}"
 # V41_PP4_STAGE_MASKS: ``read`` builds a
 # stage step's per-ratio index masks lazily, the first time an index source reads one (``bd._LazyMasks``); ``all``

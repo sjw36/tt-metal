@@ -87,6 +87,7 @@ class DecodeGroups:
         self.records: list = []
         self.log_every = log_every
         self.last_end = None
+        self.ahead: set = set()  # V41_PP4_LAUNCH=ahead: the stages whose step of the next tick is already launched
         self.counts = {"ticks": 0, "flush": 0, "full": 0}
         self.profile_window = None
         if PROFILE_TICKS:
@@ -140,12 +141,10 @@ class DecodeGroups:
                 busy[s] = self.at[s]
         t1 = time.perf_counter()
         for s in sorted(busy):
-            dec = self.groups[busy[s].group][s]
-            if dec.prepared is None:  # every stage past 0 is staged a tick ahead; this is the fallback
-                dec.prepare(busy[s].tokens, self._sampling(s, busy[s]))
-            dec.launch()
-            if s == STAGES - 1 and pp4_decode.READ_AT != "launch":
-                dec._issue_read(dec.captures[dec.prepared_variant].logits)  # the prepared step's variant
+            if s in self.ahead:  # launched by the last tick (V41_PP4_LAUNCH=ahead)
+                continue
+            self._launch(s, busy[s])
+        self.ahead = set()
         t2 = time.perf_counter()
         for b in reversed(range(STAGES - 1)):
             if b in busy:
@@ -170,6 +169,12 @@ class DecodeGroups:
                 self.out[left.seq] = got
                 self.inflight.pop(left.group, None)
         t5 = time.perf_counter()
+        if pp4_decode.LAUNCH == "ahead":  # the next tick's steps of stages 1 to 3, staged above, launched now
+            for s in range(1, STAGES):
+                if self.at[s] is not None and self.groups[self.at[s].group][s].prepared is not None:
+                    self._launch(s, self.at[s])
+                    self.ahead.add(s)
+            t5 = time.perf_counter()
         self.last_end = t5
         kind = "full" if len(busy) == STAGES else ("flush" if m is None else "part")
         self.counts["ticks"] += 1
@@ -199,6 +204,14 @@ class DecodeGroups:
         if self.log_every and len(self.records) >= self.log_every:
             self.summary()
         return ticket
+
+    def _launch(self, s: int, ticket: Ticket) -> None:
+        dec = self.groups[ticket.group][s]
+        if dec.prepared is None:  # every stage past 0 is staged a tick ahead; this is the fallback
+            dec.prepare(ticket.tokens, self._sampling(s, ticket))
+        dec.launch()
+        if s == STAGES - 1 and pp4_decode.READ_AT != "launch":
+            dec._issue_read(dec.captures[dec.prepared_variant].logits)  # the prepared step's variant
 
     def summary(self) -> None:
         rs, self.records = self.records, []
