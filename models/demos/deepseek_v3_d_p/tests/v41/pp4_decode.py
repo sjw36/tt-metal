@@ -379,11 +379,13 @@ class StageDecoder(TtV41BatchDecoder):
                 if layer in model.engram:
                     x = model.engram[layer](x, self.inputs["engram"][layer])
                 attn_norm, ffn_norm = self.decode_norms.get(layer, (block.attn_norm, block.ffn_norm))
+                if "norm" in bd.SK_MHC:  # V41_SK_MHC=...,norm hook here too
+                    block.residual._sk_norms = (attn_norm, ffn_norm)
                 x, pre = block.residual(
                     x,
                     pre,
-                    attention=lambda h, a=block.attn, n=attn_norm: self._attention(a, n(h), masks, selection),
-                    ffn=lambda h, m=moe, n=ffn_norm: self._ffn(m, n(h)),
+                    attention=lambda h, a=block.attn, n=attn_norm: self._attention(a, bd._sk_n(n, h), masks, selection),
+                    ffn=lambda h, m=moe, n=ffn_norm: self._ffn(m, bd._sk_n(n, h)),
                 )
                 if on_block is not None:
                     on_block(layer, x)
