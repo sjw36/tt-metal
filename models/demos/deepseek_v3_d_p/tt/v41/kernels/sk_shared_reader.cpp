@@ -54,6 +54,8 @@ void kernel_main() {
     constexpr auto wg_args = TensorAccessorArgs<xg_args.next_compile_time_args_offset()>();
     constexpr auto wu_args = TensorAccessorArgs<wg_args.next_compile_time_args_offset()>();
     constexpr auto wd_args = TensorAccessorArgs<wu_args.next_compile_time_args_offset()>();
+    // 1: no fabric (a probe of the rest: the x hub multicasts its receive area as it is), V41_SK_SHARED_FAKEX
+    constexpr uint32_t FAKEX = get_compile_time_arg_val(wd_args.next_compile_time_args_offset());
     constexpr uint32_t X_TILE = 2048;
     static_assert(TP == 4, "four quarters");
     (void)NT_DOWN;
@@ -133,7 +135,22 @@ void kernel_main() {
         }
     }
 
-    if (is_xhub) {  // the quarters to and from the TP peers, then quarter q multicast to row q
+    if (is_xhub && FAKEX) {
+        const uint32_t recv_l1 = DataflowBuffer(cb_xrecv).get_write_ptr();
+        noc_semaphore_wait_min(sem(SEM_SXH), GXS);
+        *sem(SEM_ONE) = 1;
+        for (uint32_t q = 0; q < TP; ++q) {
+            if (q == my_pos) {
+                continue;
+            }
+            const uint32_t y = get_arg_val<uint32_t>(H + 2 + q);
+            noc_async_write_multicast(recv_l1 + q * XQ * X_TILE, get_noc_multicast_addr(rx0, y, rx1, y, sx_l1), XQ * X_TILE, GXS);
+            noc_async_write_barrier();
+            noc_semaphore_set_multicast(get_semaphore(SEM_ONE), get_noc_multicast_addr(rx0, y, rx1, y, get_semaphore(SEM_SX)), GXS);
+        }
+        noc_async_write_barrier();
+    }
+    if (is_xhub && !FAKEX) {  // the quarters to and from the TP peers, then quarter q multicast to row q
         const uint32_t gready_addr = get_arg_val<uint32_t>(H), grx_addr = get_arg_val<uint32_t>(H + 1);
         constexpr uint32_t ROWY = H + 2;
         constexpr uint32_t PEERS = H + 2 + TP;

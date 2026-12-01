@@ -503,6 +503,7 @@ class SkTopk:
             self.gsem_xready, self.gsem_xrx = _GSEMS[key]
             self.pending_xq = None
             self.out = None
+            self.fakex = os.environ.get("V41_SK_SHARED_FAKEX", "0") == "1"  # a probe without the x exchange
         noc = lambda i: self.mesh.worker_core_from_logical_core(ttnn.CoreCoord(i % self.gx, i // self.gx))
         self.noc = [noc(i) for i in range(self.n)]
         self.calls = 0
@@ -643,6 +644,7 @@ class SkTopk:
         ct_rd += [self.HT]
         for t in (xq, xg, self.wg, self.wu, self.wd):
             ct_rd += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_rd += [int(self.fakex)]
         ct_wr = [cb_sp, cb_sacto, cb_sact, cb_sout, cb_srecv, NI, gx, nc]
         ct_wr += list(ttnn.TensorAccessorArgs(sp).get_compile_time_args())
         ct_cm = [cb_sx, cb_sw, cb_sp, cb_srecv, cb_sgu, cb_sacto, cb_sact, cb_sdw, cb_sout, NI, XQ]
@@ -887,7 +889,7 @@ class SkTopk:
                 if self.shared is not None:
                     self._shared_program(kl, cbs2, sems2, xq, xg, sp, r, c)
                 prog = ttnn.ProgramDescriptor(kernels=kl, semaphores=sems2, cbs=cbs2)
-                if self.shared is not None:  # the x hub's fabric connections, link 1 (the gate hub has link 0)
+                if self.shared is not None and not self.fakex:  # the x hub's fabric connections, link 1 (the gate hub's: 0)
                     xl = self._xhub_logical()
                     xref = prog.kernels[3].runtime_args[xl.x][xl.y]
                     for nb_col, has in ((c + 1, c + 1 < self.TP), (c - 1, c > 0)):
