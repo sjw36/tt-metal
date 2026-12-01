@@ -100,6 +100,28 @@ assert READ_AT in ("finish", "launch"), f"V41_PP4_READ_AT must be finish or laun
 # (the default) builds every ratio's mask the stage's pool holds, as before. The declared V41_DECODE_STAGE_MASKS=read
 # is read by ``DecodeStep._forward`` only, never by this stage decoder's ``_forward``.
 STAGE_MASKS = os.environ.get("V41_PP4_STAGE_MASKS", "all")
+# count each layer's device operations and programs on a decoder's first step
+SK_COUNT = os.environ.get("V41_SK_COUNT", "0") == "1"
+
+
+def _sk_count_line(stage, layer, graph) -> str:
+    import collections
+    import json
+
+    ops = collections.Counter()
+    programs = 0
+    for node in graph:
+        kind = node.get("node_type")
+        if kind == "function_start":
+            name = str(node.get("params", {}).get("name", ""))
+            if name.endswith("Operation"):
+                ops[name.split("::")[-1]] += 1
+        elif kind == "circular_buffer_deallocate_all":
+            programs += 1
+    return (
+        f"V41_SK_COUNT stage {stage} layer {layer}: device operations {sum(ops.values())} programs {programs} "
+        f"{json.dumps(dict(sorted(ops.items())))}"
+    )
 assert STAGE_MASKS in ("all", "read"), f"V41_PP4_STAGE_MASKS must be all or read, not {STAGE_MASKS!r}"
 
 
@@ -375,7 +397,10 @@ class StageDecoder(TtV41BatchDecoder):
                 selection["candidates"] = self.candidates_in
         self.stepping = True
         try:
+            counting = SK_COUNT and not getattr(self, "_sk_counted", False)
             for layer, block, moe in zip(model.layers, model.blocks, self.moes):
+                if counting:
+                    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
                 if layer in model.engram:
                     x = model.engram[layer](x, self.inputs["engram"][layer])
                 attn_norm, ffn_norm = self.decode_norms.get(layer, (block.attn_norm, block.ffn_norm))
@@ -389,6 +414,12 @@ class StageDecoder(TtV41BatchDecoder):
                 )
                 if on_block is not None:
                     on_block(layer, x)
+                if counting:
+                    from loguru import logger
+
+                    logger.info(_sk_count_line(getattr(self, "stage", "?"), layer, ttnn.graph.end_graph_capture()))
+            if counting:
+                self._sk_counted = True
         finally:
             self.stepping = False
         if not self.is_last:
