@@ -27,7 +27,7 @@ from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import TtMHCWrap
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_check
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_post
-from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import SK_MHC, prenormed, sk_split_for
+from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import SK_MHC, prenormed, register_qdq, sk_split_for
 
 SUBLAYER_DTYPE = ttnn.bfloat16
 _CHECK_SAVED = [0]  # V41_SK_MHC_CHECK_DIR: differing calls saved
@@ -170,8 +170,27 @@ class _V41Site(TtMHCWrap):
     def split_norm(self, x, pre_prev, norm):
         """``split(x)`` and ``norm(collapse(x, pre_prev))`` as one program a chip (``V41_SK_MHC=split,norm``):
         ``(pre, post, comb, h)``, h the sublayer's normed bf16 input."""
-        T = x.shape[-2]
-        sk_fn = lambda x_, p_: tuple(ttnn.reshape(t, [1, 1, T, t.shape[-1]]) for t in sk_split_for(self, norm)(x_, p_))
+        def sk_fn(x_, p_):
+            outs = sk_split_for(self, norm)(x_, p_)
+            res = tuple(ttnn.reshape(t, [1, 1, t.shape[-2], t.shape[-1]]) for t in outs)
+            if len(res) == 5:  # h's FP8 QDQ, kept for the sublayer's fp8_qdq(h)
+                register_qdq(res[3], res[4])
+                n_check = int(os.environ.get("V41_SK_QDQ_CHECK", "0") or 0)
+                if self.__dict__.get("_sk_qdq_checked", 0) < n_check:  # eager calls only (a host read)
+                    from loguru import logger
+
+                    from models.demos.deepseek_v3_d_p.tt.v41.qdq import fp8_qdq
+
+                    self._sk_qdq_checked = self.__dict__.get("_sk_qdq_checked", 0) + 1
+                    ref = fp8_qdq(ttnn.slice(res[3], [0, 0, 0, 0], [1, 1, 32, int(res[3].shape[-1])]))
+                    bad = 0
+                    for a, b in zip(ttnn.get_device_tensors(res[4]), ttnn.get_device_tensors(ref)):
+                        ta, tb = ttnn.to_torch(a).reshape(-1, a.shape[-1])[:32], ttnn.to_torch(b).reshape(-1, b.shape[-1])
+                        bad += int((ta.view(-1).view(torch.int16) != tb.view(-1).view(torch.int16)).sum())
+                    logger.info(f"V41_SK_QDQ check site {id(self)} rows {int(res[3].shape[-2])}: words differing {bad}")
+                    ttnn.deallocate(ref)
+            return res[:4]
+
         ref_fn = lambda x_, p_: tuple(super(_V41Site, self).split(x_)) + (norm(self.collapse(x_, p_)),)
         return sk_check.run(self, "splitnorm", sk_fn, [x, pre_prev], ref=ref_fn)
 
@@ -195,6 +214,7 @@ class TtV41HyperConnections(LightweightModule):
         topology = per_axis_topology()[1]  # the TP axis (tp_axis=1) of the opened fabric
         self.attn_site = _V41Site(mesh_device, cfg, *hc_attn, tp_axis=1, topology=topology)
         self.ffn_site = _V41Site(mesh_device, cfg, *hc_ffn, tp_axis=1, topology=topology)
+        self.ffn_site._sk_ffn = True  # the FFN site's split writes the MoE's 64-row tile (V41_SK_MHC=qdq)
 
     def forward(self, x, pre_mix, attention, ffn):
         """(streams, incoming pre_mix) -> (streams, pre_mix for the next block).

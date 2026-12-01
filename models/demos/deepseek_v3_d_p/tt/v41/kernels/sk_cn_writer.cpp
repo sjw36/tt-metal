@@ -34,6 +34,10 @@ void kernel_main() {
     constexpr uint32_t cb_o = get_compile_time_arg_val(3);
     constexpr uint32_t NU = get_compile_time_arg_val(4);
     constexpr auto out_args = TensorAccessorArgs<5>();
+    // V41_SK_MHC=...,qdq: the FP8 QDQ'd tiles (cb_q) to the second output, same columns; runtime arg 10
+    constexpr uint32_t QDQ = get_compile_time_arg_val(out_args.next_compile_time_args_offset());
+    constexpr uint32_t cb_q = get_compile_time_arg_val(out_args.next_compile_time_args_offset() + 1);
+    constexpr auto q_args = TensorAccessorArgs<out_args.next_compile_time_args_offset() + 2>();
     constexpr uint32_t F_TILE = 4096, B_TILE = 2048;
 
     // 1. the partial, to the head (cb_np2's slots sit at the same L1 address on every core of the program)
@@ -67,6 +71,16 @@ void kernel_main() {
             noc_async_write(src + b * B_TILE, s_out.get_noc_addr(col0 + b), B_TILE);
         }
         noc_async_write_barrier();
+        if constexpr (QDQ) {  // cb_o stays until the compute has read it for the QDQ
+            const auto s_q = TensorAccessor(q_args, get_arg_val<uint32_t>(10), B_TILE);
+            DataflowBuffer qb(cb_q);
+            for (uint32_t b = 0; b < NU; ++b) {
+                qb.wait_front(1);
+                noc_async_write(qb.get_read_ptr(), s_q.get_noc_addr(col0 + b), B_TILE);
+                noc_async_write_barrier();
+                qb.pop_front(1);
+            }
+        }
         ob.pop_front(NU);
     }
     noc_async_atomic_barrier();

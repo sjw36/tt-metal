@@ -63,7 +63,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.moe_c1 import C1Moe
 from models.demos.deepseek_v3_d_p.tt.v41.pool import RING, V41DecodePool, scatter_rows, to_bfp8_rows
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_post
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_check
-from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import SK_MHC, take_prenormed
+from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import SK_MHC, take_prenormed, take_qdq
 from models.demos.deepseek_v3_d_p.tt.v41.sk_attn import SK_ATTN, sk_out_for, sk_qkv_for
 from models.demos.deepseek_v3_d_p.tt.v41.qdq import fp4_e4m3_qdq, fp8_qdq
 from models.demos.deepseek_v3_d_p.tt.v41.rope import RopeTables, cos_sin
@@ -1286,7 +1286,8 @@ class TtV41BatchDecoder(TtV41Decoder):
 
     def _ffn(self, moe: TtV41Moe, h):
         """The decode MoE on the tile repeated to MOE_ROWS rows, the slots' rows real -> ROWS rows."""
-        x = h if MOE_ROWS == ROWS else ttnn.concat([h] * (MOE_ROWS // ROWS), dim=2)
+        # the FFN site's split already wrote the 64-row tile (rows 32 on never read)
+        x = h if MOE_ROWS == ROWS or int(h.shape[-2]) == MOE_ROWS else ttnn.concat([h] * (MOE_ROWS // ROWS), dim=2)
         if self.padding_config is None:
             out = moe(x)
         else:
@@ -1301,7 +1302,8 @@ class TtV41BatchDecoder(TtV41Decoder):
         layer, pool, cfg = attn.layer, self.pool, self.config
         rope_key = "ropec" if attn.ratio else "rope0"
         cos, sin = self.inputs[rope_key]
-        xq = fp8_qdq(x)
+        xq = take_qdq(x)  # the split's norm cores wrote it (V41_SK_MHC=...,qdq)
+        xq = fp8_qdq(x) if xq is None else xq
         if "qkv" in SK_ATTN:
             # the three lines below as one program a chip (tt/v41/sk_attn.py)
             qr, kv, q = sk_check.run(attn, "qkv", sk_qkv_for(attn), [xq])

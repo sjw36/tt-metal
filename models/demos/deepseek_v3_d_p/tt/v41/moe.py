@@ -54,6 +54,14 @@ from models.demos.deepseek_v3_d_p.tt.v41.expert_placement import expert_order
 from models.demos.deepseek_v3_d_p.tt.v41.qdq import fp8_qdq
 
 
+def _expert_qdq(x):
+    """``fp8_qdq(x)``, or the one the FFN site's split already wrote for ``x``."""
+    from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import take_qdq
+
+    q = take_qdq(x)
+    return fp8_qdq(x) if q is None else q
+
+
 class TtV41Moe(LightweightModule):
     def __init__(
         self,
@@ -152,7 +160,7 @@ class TtV41Moe(LightweightModule):
                 padding_side="right",
                 actual_start=0,
                 padding_config=padding_config,
-                expert_x=ttnn.squeeze(fp8_qdq(x), dim=0),
+                expert_x=ttnn.squeeze(_expert_qdq(x), dim=0),
             )
         finally:
             if image_mask is not None:

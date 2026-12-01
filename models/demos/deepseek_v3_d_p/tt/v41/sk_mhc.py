@@ -24,7 +24,8 @@ import struct
 import ttnn
 
 SK_MHC = frozenset(p for p in os.environ.get("V41_SK_MHC", "").split(",") if p)
-assert SK_MHC <= {"split", "sfpu", "norm", "post"}, SK_MHC  # post
+assert SK_MHC <= {"split", "sfpu", "norm", "post", "qdq"}, SK_MHC
+assert "qdq" not in SK_MHC or "norm" in SK_MHC, "V41_SK_MHC=qdq is the norm cores' epilogue"
 _KERNELS = "models/demos/deepseek_v3_d_p/tt/v41/kernels"
 _SINKHORN_WRITER = (
     "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/mhc_split_sinkhorn/device/kernels/dataflow/"
@@ -40,7 +41,7 @@ def _f32(v: float) -> int:
 
 
 class SkSplit:
-    def __init__(self, site, timers: bool = False, sfpu=None, norm=None):
+    def __init__(self, site, timers: bool = False, sfpu=None, norm=None, qdq=False, out_rows=32):
         """``norm``: ``(gamma, eps)``, the sublayer norm's full-width weight (a torch vector of n_tp * C) and epsilon;
         then the program also collapses the streams with the previous site's ``pre`` and norms the result:
         ``__call__(x, pre_prev)`` returns ``(pre, post, comb, h)``."""
@@ -59,6 +60,11 @@ class SkSplit:
         self.S = min(self.NB, self.gx * self.gy - 1)  # fused_project's splits at one tile row, the hub beside them
         self.n_cores = self.S + 1
         self.norm = norm
+        # the norm cores also write the FP8 QDQ of h (``qdq``); ``out_rows`` 64 at the FFN site of the
+        # 64-row MoE tile: h (and its QDQ) allocated with 64 rows, tile row 0 written (the only one read: the
+        # router's gate and expert-input phases), so the decoder's concat of h to 64 rows goes
+        self.qdq, self.out_rows = qdq, out_rows
+        assert out_rows in (32, 64) and (norm is not None or not qdq), (out_rows, qdq)
         self.C = self.K // site.n  # a stream's width a chip
         self.NU = 2  # column tiles a collapse core
         self.NCN = (self.C // 32) // self.NU if norm is not None else 0
@@ -137,8 +143,14 @@ class SkSplit:
             assert pre_prev is not None and pre_prev.dtype == ttnn.float32 and not pre_prev.memory_config().is_sharded()
             gamma = self._gamma()
             h_out = ttnn.allocate_tensor_on_device(
-                ttnn.Shape([32, self.C]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
+                ttnn.Shape([self.out_rows, self.C]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
             )
+            q_out = None
+            if self.qdq:
+                q_out = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape([self.out_rows, self.C]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh,
+                    ttnn.DRAM_MEMORY_CONFIG,
+                )
         fn_T, consts = site.fn_T, site.consts
         # CBs on every core of the program (the same L1 addresses everywhere: the split cores write the hub's cb_p)
         cb_x, cb_xsq, cb_w, cb_const, cb_mix, cb_hi, cb_lo = 0, 1, 2, 3, 4, 5, 6  # mhc.py's projection
@@ -184,6 +196,14 @@ class SkSplit:
         # the norm part: the collapse cores reuse the projection's CBs (same pages) and add three bf16 ones
         cb_h, cb_nsb, cb_o = 29, 30, 31
         B_TILE = 2048
+        cb_scaler, cb_abs, cb_scale, cb_sbc, cb_q = 32, 33, 34, 35, 36  # the QDQ epilogue
+        if NORM and self.qdq:
+            for i in (cb_scaler, cb_abs, cb_scale, cb_sbc, cb_q):
+                cbs.append(
+                    ttnn.CBDescriptor(
+                        total_size=2 * B_TILE, core_ranges=self.cores, format_descriptors=[page(i, ttnn.bfloat16, B_TILE)]
+                    )
+                )
         if NORM:
             for i, pages in ((cb_h, self.NU), (cb_nsb, 1), (cb_o, self.NU)):
                 cbs.append(
@@ -232,7 +252,10 @@ class SkSplit:
             cn_rd_ct += acc(x) + acc(pre_prev) + acc(gamma) + acc(self.E)
             cn_cp_ct = [cb_x, cb_w, cb_h, cb_out, cb_const, cb_mix, cb_p, cb_nsb, cb_lo, cb_t, cb_o, n, self.NU, self.NCN]
             cn_cp_ct += [_f32(1.0 / (self.C * self.tp)), _f32(self.norm[1])]
+            cn_cp_ct += [int(self.qdq), cb_scaler, cb_abs, cb_scale, cb_sbc, cb_q]
             cn_wr_ct = [cb_mix, cb_p, cb_nsb, cb_o, self.NU] + acc(h_out)
+            cn_wr_ct += [int(self.qdq), cb_q] + acc(q_out if q_out is not None else h_out)
+            cn_rd_ct += [int(self.qdq), cb_scaler]
             head = cn_noc[0]
         gready = ttnn.get_global_semaphore_address(self.gsem_ready)
         grx = ttnn.get_global_semaphore_address(self.gsem_rx)
@@ -309,6 +332,7 @@ class SkSplit:
                         cr[c.x][c.y] = [x.buffer_address(), pre_prev.buffer_address(), gamma.buffer_address(), col0, int(j == 0), 0, 1,
                                         self.E.buffer_address(), j, 2] + cn_xy
                         cw[c.x][c.y] = [h_out.buffer_address(), col0, j, head.x, head.y, h.x, h.y, int(j == 0), 0, 1]
+                        cw[c.x][c.y] = list(cw[c.x][c.y]) + ([q_out.buffer_address()] if q_out is not None else [])
                         cc[c.x][c.y] = [int(j == 0)]
                     kernels += [
                         ttnn.KernelDescriptor(
@@ -347,7 +371,9 @@ class SkSplit:
                 coord = ttnn.MeshCoordinate(r, col)
                 mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
         if NORM:
-            ttnn.generic_op([x, fn_T, consts, pre, post, comb, pre_prev, gamma, h_out], mpd)
+            ttnn.generic_op([x, fn_T, consts, pre, post, comb, pre_prev, gamma, h_out] + ([q_out] if q_out is not None else []), mpd)
+            if q_out is not None:
+                return pre, post, comb, h_out, q_out
             return pre, post, comb, h_out
         ttnn.generic_op([x, fn_T, consts, pre, post, comb], mpd)
         return pre, post, comb
@@ -359,12 +385,21 @@ def sk_split_for(site, norm=None) -> SkSplit:
     key = "_sk_split" if norm is None else "_sk_split_norm"
     sk = getattr(site, key, None)
     if sk is None:
-        sk = SkSplit(site, norm=None if norm is None else decode_norm_params(norm, site))
+        qdq = norm is not None and "qdq" in SK_MHC
+        rows = 32
+        if qdq and getattr(site, "_sk_ffn", False):  # the FFN site writes the MoE's 64-row tile
+            from models.demos.deepseek_v3_d_p.tt.v41.decode import MOE_ROWS
+            from models.demos.deepseek_v3_d_p.tt.v41.sk_moe import SK_MOE
+
+            # only where nothing reads rows 32 on: the router's gate fold and its expert-input phase
+            rows = MOE_ROWS if {"gate", "shared"} <= SK_MOE else 32
+        sk = SkSplit(site, norm=None if norm is None else decode_norm_params(norm, site), qdq=qdq, out_rows=rows)
         setattr(site, key, sk)
         if norm is not None:
             from loguru import logger
 
-            logger.info(f"SkSplit with the collapse and the norm: site {id(site)}, {sk.NCN} collapse cores")
+            extra = f", the FP8 QDQ out, {rows} rows" if qdq else ""
+            logger.info(f"SkSplit with the collapse and the norm: site {id(site)}, {sk.NCN} collapse cores{extra}")
     return sk
 
 
@@ -386,6 +421,21 @@ def decode_norm_params(norm, site):
         assert chips[0].numel() >= width, (chips[0].numel(), width)
         g = torch.cat([c[:width] for c in chips[:tp]])
     return g, float(n.epsilon)
+
+
+QDQ_OF = {}  # id(h) -> (h, the FP8 QDQ of h) the norm cores wrote, taken once by the consumer
+
+
+def register_qdq(h, q) -> None:
+    QDQ_OF[id(h)] = (h, q)
+
+
+def take_qdq(h):
+    """The FP8 QDQ of ``h`` written by the split's norm cores, or None."""
+    entry = QDQ_OF.pop(id(h), None)
+    if entry is None or entry[0] is not h:
+        return None
+    return entry[1]
 
 
 PRENORMED = set()  # ids of SkSplit-normed tensors the sublayer's own norm passes through

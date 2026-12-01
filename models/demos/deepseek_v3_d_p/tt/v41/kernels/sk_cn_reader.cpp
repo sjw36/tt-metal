@@ -52,6 +52,18 @@ void kernel_main() {
     constexpr auto pre_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto g_args = TensorAccessorArgs<pre_args.next_compile_time_args_offset()>();
     constexpr auto e_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
+    // V41_SK_MHC=...,qdq: the QDQ's reduce scaler (1.0 in each face's first row), sk_out_reader.cpp's
+    constexpr uint32_t QDQ = get_compile_time_arg_val(e_args.next_compile_time_args_offset());
+    constexpr uint32_t cb_scaler = get_compile_time_arg_val(e_args.next_compile_time_args_offset() + 1);
+    if constexpr (QDQ) {
+        DataflowBuffer scal(cb_scaler);
+        scal.reserve_back(1);
+        volatile tt_l1_ptr uint32_t* sw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scal.get_write_ptr());
+        for (uint32_t w = 0; w < 2048 / 4; ++w) {
+            sw[w] = (w % 128) < 8 ? 0x3F803F80u : 0u;
+        }
+        scal.push_back(1);
+    }
     constexpr uint32_t F_TILE = 4096;
     constexpr uint32_t ONE = 0x3F800000u;
 
