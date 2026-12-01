@@ -131,6 +131,12 @@ PROMPTS = os.environ.get("V41_PP4_PROMPTS", "same")
 # differing argmax; book_top1 is then the share of steps whose argmax is the text's token
 FREE = os.environ.get("V41_PP4_FREE", "0") == "1"
 assert PROMPTS in ("same", "distinct"), f"V41_PP4_PROMPTS must be same or distinct, not {PROMPTS!r}"
+# V41_PP4_LIVE=<users> (comma-separated, the serial driver's numbering; the
+# microbatch schedule only): only those users are fed a token at every step; every other slot is joined but idle (no
+# token, as the served generator's idle slots: zero token and position, inactive), so a live row's logits can be
+# compared with the same user's in a full batch. Unset: every user live, as before
+LIVE = os.environ.get("V41_PP4_LIVE", "")
+LIVE = sorted({int(x) for x in LIVE.split(",") if x.strip()}) if LIVE.strip() else None
 STRIDE = int(os.environ.get("V41_PP4_STRIDE", 1024))
 NDIST = (int(os.environ.get("V41_PP4_DISTINCT", 0)) or 2 * USERS) if PROMPTS == "distinct" else 1
 assert 1 <= NDIST <= 2 * USERS, (NDIST, USERS)
@@ -363,6 +369,10 @@ def test_v41_pp4_decode(mesh_device, device_params):
         # V41_PP4_DEC_DUMP_SLOTS=all: every user's logits (the arms against
         # the book's tokens at every position)
         dump_slots = list(range(2 * USERS)) if os.environ.get("V41_PP4_DEC_DUMP_SLOTS") == "all" else sorted({0, USERS})
+        if LIVE is not None:  # only the live users have logits
+            assert SCHEDULE == "microbatch" and all(0 <= u < 2 * USERS for u in LIVE), (SCHEDULE, LIVE)
+            dump_slots = [u for u in dump_slots if u in LIVE] or LIVE[:1]
+            result["live"] = LIVE
 
         def serial_step(g: list, tokens: dict) -> tuple[dict, dict]:
             """One token for ``tokens`` through the stages of ``g``, serially, each stage and boundary synchronized:
@@ -460,7 +470,9 @@ def test_v41_pp4_decode(mesh_device, device_params):
         # every user's argmax at every step, under either read (so an argmax-read run compares to a logits one)
         result["read"] = READ
         result["read_at"] = READ_AT
-        result["argmax"] = [[_top(outs[(t, u)]) for u in range(2 * USERS)] for t in range(STEPS)]
+        result["argmax"] = [
+            [_top(outs[(t, u)]) if (t, u) in outs else -1 for u in range(2 * USERS)] for t in range(STEPS)
+        ]  # -1: an idle user (V41_PP4_LIVE)
         if TRACE:
             result["trace_bytes"] = [
                 [dec.captures["full"].controller.trace_bytes() if dec.captures.get("full") else None for dec in g]
@@ -469,7 +481,7 @@ def test_v41_pp4_decode(mesh_device, device_params):
         if DUMP:
             assert READ == "logits", "V41_PP4_DEC_DUMP holds logits: V41_PP4_READ=logits"
             users = sorted({u for (_, u) in outs})
-            assert users == list(range(2 * USERS)), users
+            assert users == (LIVE if LIVE is not None else list(range(2 * USERS))), users
             os.makedirs(os.path.dirname(DUMP) or ".", exist_ok=True)
             torch.save(
                 {
@@ -490,6 +502,7 @@ def test_v41_pp4_decode(mesh_device, device_params):
                     "crossing": pipe.crossing,
                     "schedule": SCHEDULE,
                     "pool_kv_format": os.environ.get("TT_V41_POOL_KV_FORMAT", ""),
+                    "users": users,  # the users argmax / book / sha / top2 are listed for (the live ones)
                 },
                 DUMP,
             )
@@ -535,10 +548,14 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
     Fills ``outs`` and the result's records and medians."""
     um = groups[0][0].users
 
+    # V41_PP4_LIVE: a group's live slots; every group keeps at least one
+    live = {m: [s for s in range(2 * um) if LIVE is None or user(m, s) in LIVE] for m in range(len(groups))}
+    assert all(live.values()), f"V41_PP4_LIVE {LIVE}: every microbatch needs a live user ({live})"
+
     def tokens_at(m: int, t: int) -> dict:
         if FREE and t > 0:  # free-running greedy: each user its own previous argmax (needs prep0=after_read)
-            return {slot: _top(outs[(t - 1, user(m, slot))]) for slot in range(2 * um)}
-        return {slot: int(text[_off(user(m, slot)) + PROMPT + t]) for slot in range(2 * um)}
+            return {slot: _top(outs[(t - 1, user(m, slot))]) for slot in live[m]}
+        return {slot: int(text[_off(user(m, slot)) + PROMPT + t]) for slot in live[m]}
 
     # steps 0 .. WARM-1 serially, one microbatch after another (eager, eager, the capture)
     warm = []
@@ -749,7 +766,7 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
     result["intervals"] = len(intervals)
     first, last = (MICRO - 1, max(4, WARM + 1) - 1), max(emerged, key=lambda mt: emerged[mt])
     span = emerged[last] - emerged[first]
-    tokens = sum(1 for mt in emerged if emerged[mt] > emerged[first]) * 2 * um
+    tokens = sum(len(live[mt[0]]) for mt in emerged if emerged[mt] > emerged[first])
     result["aggregate_tokens_s"] = round(tokens / span, 2)
     hits = [_top(outs[(t, u)]) == int(text[_off(u) + PROMPT + t + 1]) for (t, u) in outs]
     result["book_top1"] = round(sum(hits) / len(hits), 4)
