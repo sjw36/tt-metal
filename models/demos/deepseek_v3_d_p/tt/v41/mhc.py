@@ -26,7 +26,7 @@ from models.demos.deepseek_v3_d_p.reference.mhc.mhc_reference import MHCConfig
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import TtMHCWrap
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_check
-from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import SK_MHC, sk_split_for
+from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import SK_MHC, prenormed, sk_split_for
 
 SUBLAYER_DTYPE = ttnn.bfloat16
 _CHECK_SAVED = [0]  # V41_SK_MHC_CHECK_DIR: differing calls saved
@@ -163,6 +163,17 @@ class _V41Site(TtMHCWrap):
             return outs
         return super().split(x)
 
+    def sk_norm_ok(self, x) -> bool:
+        return "norm" in SK_MHC and int(x.shape[-2]) == 32 and self.tp_factor > 1 and not x.memory_config().is_sharded()
+
+    def split_norm(self, x, pre_prev, norm):
+        """``split(x)`` and ``norm(collapse(x, pre_prev))`` as one program a chip (``V41_SK_MHC=split,norm``):
+        ``(pre, post, comb, h)``, h the sublayer's normed bf16 input."""
+        T = x.shape[-2]
+        sk_fn = lambda x_, p_: tuple(ttnn.reshape(t, [1, 1, T, t.shape[-1]]) for t in sk_split_for(self, norm)(x_, p_))
+        ref_fn = lambda x_, p_: tuple(super(_V41Site, self).split(x_)) + (norm(self.collapse(x_, p_)),)
+        return sk_check.run(self, "splitnorm", sk_fn, [x, pre_prev], ref=ref_fn)
+
     def project(self, x):
         tp_sum = self._tp_sum if self.tp_factor > 1 else None
         return fused_rms_project(x, self.fn_T, self.mix_hc, self.norm_eps, self.tp_factor, tp_sum)
@@ -189,12 +200,21 @@ class TtV41HyperConnections(LightweightModule):
 
         ``attention`` and ``ffn`` map a collapsed ``[1, 1, S/sp, hidden/tp]`` bf16 stream to the same shape;
         the norms are theirs."""
-        attn_pre, attn_post, attn_comb = self.attn_site.split(x)
-        h = attention(self.attn_site.collapse(x, pre_mix))
+        norms = getattr(self, "_sk_norms", None)  # V41_SK_MHC=split,norm
+        if norms is not None and self.attn_site.sk_norm_ok(x):
+            attn_pre, attn_post, attn_comb, hn = self.attn_site.split_norm(x, pre_mix, norms[0])
+            h = attention(prenormed(hn))
+        else:
+            attn_pre, attn_post, attn_comb = self.attn_site.split(x)
+            h = attention(self.attn_site.collapse(x, pre_mix))
         x = self.attn_site.hc_post(h, x, attn_post, attn_comb)
 
-        ffn_pre, ffn_post, ffn_comb = self.ffn_site.split(x)
-        h = ffn(self.ffn_site.collapse(x, attn_pre))
+        if norms is not None and self.ffn_site.sk_norm_ok(x):
+            ffn_pre, ffn_post, ffn_comb, hn = self.ffn_site.split_norm(x, attn_pre, norms[1])
+            h = ffn(prenormed(hn))
+        else:
+            ffn_pre, ffn_post, ffn_comb = self.ffn_site.split(x)
+            h = ffn(self.ffn_site.collapse(x, attn_pre))
         x = self.ffn_site.hc_post(h, x, ffn_post, ffn_comb)
         return x, ffn_pre
 

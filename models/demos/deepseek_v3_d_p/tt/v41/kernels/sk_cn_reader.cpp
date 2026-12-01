@@ -1,0 +1,136 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// The mHC site's collapse and the sublayer's RMS norm in the split's program (the split's second
+// part; tt/v41/sk_mhc.py SkSplit with norm): the collapse cores' reader. Collapse core j owns column tiles
+// [col0, col0 + NU) of every stream.
+//
+// 1. the ones column E (E[c, 0] = 1): the row sum of a tile is its product with E;
+// 2. the core's NU column tiles of each of the N streams (unit-major: tile b * N + i), the gamma tiles;
+// 3. pre_prev's tile and from it the N coefficient tiles of the collapse (tile i: every column = pre_prev[:, i]),
+//    as mhc_mix_reader.cpp builds them;
+// 4. the head core (j = 0): the NCORES partial row sums the collapse cores' writers put in its cb_np2 (sem_p);
+// 5. the hub's TP-summed projection tile (written by the hub into cb_nr, then sem_c): its column SCOL (the norm's
+//    sum of squares over the full width) broadcast along each row into cb_nc.
+//
+// compile_time_args = [cb_in, cb_coef, cb_e, cb_g, cb_np2, cb_nr, cb_nc, CT, N, NU, NCORES, SCOL,
+//                      TensorAccessorArgs(x), TensorAccessorArgs(pre), TensorAccessorArgs(gamma)]
+// runtime args      = [x_addr, pre_addr, gamma_addr, col0, is_head, sem_p_id, sem_c_id]
+
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
+
+void kernel_main() {
+    const uint32_t x_addr = get_arg_val<uint32_t>(0);
+    const uint32_t pre_addr = get_arg_val<uint32_t>(1);
+    const uint32_t gamma_addr = get_arg_val<uint32_t>(2);
+    const uint32_t col0 = get_arg_val<uint32_t>(3);
+    const bool is_head = get_arg_val<uint32_t>(4) != 0;
+    const uint32_t sem_p_id = get_arg_val<uint32_t>(5);
+    const uint32_t sem_c_id = get_arg_val<uint32_t>(6);
+
+    constexpr uint32_t cb_in = get_compile_time_arg_val(0);
+    constexpr uint32_t cb_coef = get_compile_time_arg_val(1);
+    constexpr uint32_t cb_e = get_compile_time_arg_val(2);
+    constexpr uint32_t cb_g = get_compile_time_arg_val(3);
+    constexpr uint32_t cb_np2 = get_compile_time_arg_val(4);
+    constexpr uint32_t cb_nr = get_compile_time_arg_val(5);
+    constexpr uint32_t cb_nc = get_compile_time_arg_val(6);
+    constexpr uint32_t CT = get_compile_time_arg_val(7);
+    constexpr uint32_t N = get_compile_time_arg_val(8);
+    constexpr uint32_t NU = get_compile_time_arg_val(9);
+    constexpr uint32_t NCORES = get_compile_time_arg_val(10);
+    constexpr uint32_t SCOL = get_compile_time_arg_val(11);
+    constexpr auto x_args = TensorAccessorArgs<12>();
+    constexpr auto pre_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
+    constexpr auto g_args = TensorAccessorArgs<pre_args.next_compile_time_args_offset()>();
+    constexpr uint32_t F_TILE = 4096;
+    constexpr uint32_t ONE = 0x3F800000u;
+
+    const auto s_x = TensorAccessor(x_args, x_addr, F_TILE);
+    const auto s_pre = TensorAccessor(pre_args, pre_addr, F_TILE);
+    const auto s_g = TensorAccessor(g_args, gamma_addr, F_TILE);
+
+    // element (r, c) of an fp32 tile: four 16 x 16 faces, row-major within a face
+    auto at = [](uint32_t r, uint32_t c) { return ((r / 16) * 2 + c / 16) * 256 + (r % 16) * 16 + (c % 16); };
+
+    // 2. the streams' tiles and gamma, issued first
+    DataflowBuffer in(cb_in), gb(cb_g), cf(cb_coef);
+    in.reserve_back(NU * N);
+    const uint32_t in_base = in.get_write_ptr();
+    for (uint32_t b = 0; b < NU; ++b) {
+        for (uint32_t i = 0; i < N; ++i) {
+            noc_async_read(s_x.get_noc_addr(i * CT + col0 + b), in_base + (b * N + i) * F_TILE, F_TILE);
+        }
+    }
+    gb.reserve_back(NU);
+    const uint32_t g_base = gb.get_write_ptr();
+    for (uint32_t b = 0; b < NU; ++b) {
+        noc_async_read(s_g.get_noc_addr(col0 + b), g_base + b * F_TILE, F_TILE);
+    }
+    // pre_prev's tile into the coefficient CB's slot N (scratch; the CB holds more than N + 1 tiles)
+    cf.reserve_back(N);
+    const uint32_t cf_base = cf.get_write_ptr();
+    noc_async_read(s_pre.get_noc_addr(0), cf_base + N * F_TILE, F_TILE);
+
+    // 1. E
+    {
+        DataflowBuffer eb(cb_e);
+        eb.reserve_back(1);
+        volatile tt_l1_ptr uint32_t* e = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(eb.get_write_ptr());
+        for (uint32_t i = 0; i < F_TILE / 4; ++i) {
+            e[i] = 0;
+        }
+        for (uint32_t c = 0; c < 32; ++c) {
+            e[at(c, 0)] = ONE;
+        }
+        eb.push_back(1);
+    }
+
+    noc_async_read_barrier();
+    in.push_back(NU * N);
+    gb.push_back(NU);
+
+    // 3. the coefficients
+    {
+        volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cf_base + N * F_TILE);
+        for (uint32_t i = 0; i < N; ++i) {
+            volatile tt_l1_ptr uint32_t* k = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cf_base + i * F_TILE);
+            for (uint32_t r = 0; r < 32; ++r) {
+                const uint32_t v = p[at(r, i)];
+                for (uint32_t c = 0; c < 32; ++c) {
+                    k[at(r, c)] = v;
+                }
+            }
+        }
+        cf.push_back(N);
+    }
+
+    // 4. the head: every collapse core's partial row sums
+    if (is_head) {
+        DataflowBuffer pb(cb_np2);
+        pb.reserve_back(NCORES);
+        volatile tt_l1_ptr uint32_t* sem_p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_p_id));
+        noc_semaphore_wait_min(sem_p, NCORES);
+        pb.push_back(NCORES);
+    }
+
+    // 5. the full width's sum of squares, from the hub
+    {
+        DataflowBuffer rb(cb_nr), cb(cb_nc);
+        volatile tt_l1_ptr uint32_t* sem_c = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_c_id));
+        noc_semaphore_wait_min(sem_c, 1);
+        cb.reserve_back(1);
+        volatile tt_l1_ptr uint32_t* r = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rb.get_write_ptr());
+        volatile tt_l1_ptr uint32_t* k = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb.get_write_ptr());
+        for (uint32_t row = 0; row < 32; ++row) {
+            const uint32_t v = r[at(row, SCOL)];
+            for (uint32_t c = 0; c < 32; ++c) {
+                k[at(row, c)] = v;
+            }
+        }
+        cb.push_back(1);
+    }
+}

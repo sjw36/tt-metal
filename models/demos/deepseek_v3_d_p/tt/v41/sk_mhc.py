@@ -24,7 +24,7 @@ import struct
 import ttnn
 
 SK_MHC = frozenset(p for p in os.environ.get("V41_SK_MHC", "").split(",") if p)
-assert SK_MHC <= {"split", "sfpu"}, SK_MHC
+assert SK_MHC <= {"split", "sfpu", "norm"}, SK_MHC
 _KERNELS = "models/demos/deepseek_v3_d_p/tt/v41/kernels"
 _SINKHORN_WRITER = (
     "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/mhc_split_sinkhorn/device/kernels/dataflow/"
@@ -40,7 +40,10 @@ def _f32(v: float) -> int:
 
 
 class SkSplit:
-    def __init__(self, site, timers: bool = False, sfpu=None):
+    def __init__(self, site, timers: bool = False, sfpu=None, norm=None):
+        """``norm``: ``(gamma, eps)``, the sublayer norm's full-width weight (a torch vector of n_tp * C) and epsilon;
+        then the program also collapses the streams with the previous site's ``pre`` and norms the result:
+        ``__call__(x, pre_prev)`` returns ``(pre, post, comb, h)``."""
         self.site, self.mesh = site, site.device
         self.rows, self.tp = tuple(self.mesh.shape)
         assert site.tp_factor == self.tp and site.tp_axis == 1, (site.tp_factor, site.tp_axis)
@@ -55,7 +58,15 @@ class SkSplit:
         self.gx, self.gy = grid.x, grid.y
         self.S = min(self.NB, self.gx * self.gy - 1)  # fused_project's splits at one tile row, the hub beside them
         self.n_cores = self.S + 1
-        self.cores = ttnn.num_cores_to_corerangeset(self.n_cores, grid, row_wise=True)
+        self.norm = norm
+        self.C = self.K // site.n  # a stream's width a chip
+        self.NU = 2  # column tiles a collapse core
+        self.NCN = (self.C // 32) // self.NU if norm is not None else 0
+        assert self.NCN == 0 or (self.C // 32) % self.NU == 0 and self.NCN <= self.S, (self.C, self.NCN, self.S)
+        self.cores = ttnn.num_cores_to_corerangeset(self.n_cores + self.NCN, grid, row_wise=True)
+        self.cn_coords = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(self.n_cores, self.n_cores + self.NCN)]
+        self.cn = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in self.cn_coords]) if self.NCN else None
+        self.gamma = None
         self.hub = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
         split_cores = [ttnn.CoreCoord(i % self.gx, i // self.gx) for i in range(1, self.n_cores)]
         self.splits = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in split_cores])
@@ -87,7 +98,24 @@ class SkSplit:
         n = self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
         return n, int(n.chip_id), int(n.mesh_id)
 
-    def __call__(self, x):
+    def _gamma(self):
+        """gamma as fp32 tiles a chip: [32, C], every row the chip's slice (built at the first call, eager)."""
+        if self.gamma is None:
+            import torch
+
+            g = self.norm[0].float().reshape(-1)
+            assert g.numel() == self.C * self.tp, (g.numel(), self.C, self.tp)
+            self.gamma = ttnn.from_torch(
+                g.view(1, 1, 1, -1).expand(1, 1, 32, -1).contiguous(),
+                device=self.mesh,
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, (self.rows, self.tp), dims=(None, 3)),
+            )
+        return self.gamma
+
+    def __call__(self, x, pre_prev=None):
         site = self.site
         assert x.dtype == ttnn.float32 and x.layout == ttnn.TILE_LAYOUT and not x.memory_config().is_sharded()
         assert tuple(int(d) for d in x.padded_shape) == (1, 1, 32, self.K), (tuple(x.padded_shape), self.K)
@@ -96,6 +124,13 @@ class SkSplit:
             ttnn.Shape([32, w]), ttnn.float32, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
         )
         pre, post, comb = alloc(n), alloc(n), alloc(n * n)
+        NORM = self.norm is not None
+        if NORM:
+            assert pre_prev is not None and pre_prev.dtype == ttnn.float32 and not pre_prev.memory_config().is_sharded()
+            gamma = self._gamma()
+            h_out = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([32, self.C]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
+            )
         fn_T, consts = site.fn_T, site.consts
         # CBs on every core of the program (the same L1 addresses everywhere: the split cores write the hub's cb_p)
         cb_x, cb_xsq, cb_w, cb_const, cb_mix, cb_hi, cb_lo = 0, 1, 2, 3, 4, 5, 6  # mhc.py's projection
@@ -138,6 +173,16 @@ class SkSplit:
             cb(cb_skout, 1),
             ttnn.CBDescriptor(total_size=3 * 256, core_ranges=self.cores, format_descriptors=[page(cb_hdr, ttnn.uint32, 256)]),
         ]
+        # the norm part: the collapse cores reuse the projection's CBs (same pages) and add three bf16 ones
+        cb_h, cb_nsb, cb_o = 29, 30, 31
+        B_TILE = 2048
+        if NORM:
+            for i, pages in ((cb_h, self.NU), (cb_nsb, 1), (cb_o, self.NU)):
+                cbs.append(
+                    ttnn.CBDescriptor(
+                        total_size=pages * B_TILE, core_ranges=self.cores, format_descriptors=[page(i, ttnn.bfloat16, B_TILE)]
+                    )
+                )
         acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         width = self.K * self.tp
         eps_part = site.norm_eps / self.tp
@@ -162,6 +207,25 @@ class SkSplit:
         hub_ct += [int(self.sfpu), cb_log, cb_skin, cb_skout]
         rd_ct = [cb_p, cb_s, cb_t, cb_r, cb_coef, cb_consts, cb_hdr, self.S, self.tp, site.mix_hc]
         rd_ct += [int(self.sfpu), cb_comb, cb_log, cb_skin, cb_skout] + acc(consts)
+        SCOL = 31
+        assert site.mix_hc < SCOL
+        rd_ct += [int(NORM), cb_nsb, cb_hi, SCOL, 1, self.NCN]
+        cn_noc = [self.mesh.worker_core_from_logical_core(c) for c in self.cn_coords]
+        cn_xy = [v for c in cn_noc for v in (c.x, c.y)]
+        if NORM:
+            cn_compute = ttnn.ComputeConfigDescriptor(
+                math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True, math_approx_mode=False
+            )
+            cmodes = [ttnn.UnpackToDestMode.Default] * 64
+            for i in (cb_x, cb_w, cb_p, cb_lo, cb_t):
+                cmodes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+            cn_compute.unpack_to_dest_mode = cmodes
+            cn_rd_ct = [cb_x, cb_w, cb_const, cb_t, cb_p, cb_hi, cb_lo, self.C // 32, n, self.NU, self.NCN, SCOL]
+            cn_rd_ct += acc(x) + acc(pre_prev) + acc(gamma)
+            cn_cp_ct = [cb_x, cb_w, cb_h, cb_out, cb_const, cb_mix, cb_p, cb_nsb, cb_lo, cb_t, cb_o, n, self.NU, self.NCN]
+            cn_cp_ct += [_f32(1.0 / (self.C * self.tp)), _f32(self.norm[1])]
+            cn_wr_ct = [cb_mix, cb_p, cb_nsb, cb_o, self.NU] + acc(h_out)
+            head = cn_noc[0]
         gready = ttnn.get_global_semaphore_address(self.gsem_ready)
         grx = ttnn.get_global_semaphore_address(self.gsem_rx)
         timer = self.timer.buffer_address() if self.timer is not None else 0
@@ -183,7 +247,7 @@ class SkSplit:
                     pw[c.x][c.y] = [fn_T.buffer_address(), nb_start, nb_count, s, h.x, h.y, 0]
                     pc_args[c.x][c.y] = [1, nb_count]
                 hr, hw, hc = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-                hr[0][0] = [consts.buffer_address(), 0, col, gready, grx, h.x, h.y, timer] + peers
+                hr[0][0] = [consts.buffer_address(), 0, col, gready, grx, h.x, h.y, timer] + cn_xy + peers
                 hw[0][0] = [pre.buffer_address(), post.buffer_address(), comb.buffer_address(), 1, 0]
                 hc[0][0] = []
                 kernels = [
@@ -230,7 +294,39 @@ class SkSplit:
                         config=hub_compute,
                     ),
                 ]
+                if NORM:
+                    cr, cw, cc = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+                    for j, c in enumerate(self.cn_coords):
+                        col0 = j * self.NU
+                        cr[c.x][c.y] = [x.buffer_address(), pre_prev.buffer_address(), gamma.buffer_address(), col0, int(j == 0), 0, 1]
+                        cw[c.x][c.y] = [h_out.buffer_address(), col0, j, head.x, head.y, h.x, h.y, int(j == 0), 0, 1]
+                        cc[c.x][c.y] = [int(j == 0)]
+                    kernels += [
+                        ttnn.KernelDescriptor(
+                            kernel_source=f"{_KERNELS}/sk_cn_reader.cpp",
+                            core_ranges=self.cn,
+                            compile_time_args=cn_rd_ct,
+                            runtime_args=cr,
+                            config=ttnn.ReaderConfigDescriptor(),
+                        ),
+                        ttnn.KernelDescriptor(
+                            kernel_source=f"{_KERNELS}/sk_cn_writer.cpp",
+                            core_ranges=self.cn,
+                            compile_time_args=cn_wr_ct,
+                            runtime_args=cw,
+                            config=ttnn.WriterConfigDescriptor(),
+                        ),
+                        ttnn.KernelDescriptor(
+                            kernel_source=f"{_KERNELS}/sk_cn_compute.cpp",
+                            core_ranges=self.cn,
+                            compile_time_args=cn_cp_ct,
+                            runtime_args=cc,
+                            config=cn_compute,
+                        ),
+                    ]
                 sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=self.cores, initial_value=0)]
+                if NORM:
+                    sems.append(ttnn.SemaphoreDescriptor(id=1, core_ranges=self.cores, initial_value=0))
                 prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
                 ref = prog.kernels[3].runtime_args[0][0]
                 for nb_col, has in ((col + 1, col + 1 < self.tp), (col - 1, col > 0)):
@@ -240,13 +336,56 @@ class SkSplit:
                         ref.extend(ttnn.setup_fabric_connection(me, nb, 0, prog, ttnn.CoreCoord(0, 0)))
                 coord = ttnn.MeshCoordinate(r, col)
                 mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+        if NORM:
+            ttnn.generic_op([x, fn_T, consts, pre, post, comb, pre_prev, gamma, h_out], mpd)
+            return pre, post, comb, h_out
         ttnn.generic_op([x, fn_T, consts, pre, post, comb], mpd)
         return pre, post, comb
 
 
-def sk_split_for(site) -> SkSplit:
-    """The site's :class:`SkSplit`, built at its first decode call (an eager step, before any capture)."""
-    sk = getattr(site, "_sk_split", None)
+def sk_split_for(site, norm=None) -> SkSplit:
+    """The site's :class:`SkSplit` (with ``norm``: the one with the collapse and the norm), built at its first decode
+    call (an eager step, before any capture)."""
+    key = "_sk_split" if norm is None else "_sk_split_norm"
+    sk = getattr(site, key, None)
     if sk is None:
-        sk = site._sk_split = SkSplit(site)
+        sk = SkSplit(site, norm=None if norm is None else decode_norm_params(norm, site))
+        setattr(site, key, sk)
+        if norm is not None:
+            from loguru import logger
+
+            logger.info(f"SkSplit with the collapse and the norm: site {id(site)}, {sk.NCN} collapse cores")
     return sk
+
+
+def decode_norm_params(norm, site):
+    """``(gamma, eps)`` of a ``DecodeRmsNorm`` (or such a pair as given): the full-width weight from the chips of
+    the mesh's first row, in TP order."""
+    if isinstance(norm, tuple):
+        return norm
+    import torch
+
+    n = norm._norm
+    tp = int(site.device.shape[1])
+    chips = [ttnn.to_torch(d).float().reshape(-1) for d in ttnn.get_device_tensors(n.weight)]
+    if chips[0].numel() == norm.width * tp:  # replicated whole
+        g = chips[0]
+    else:
+        assert chips[0].numel() >= norm.width, (chips[0].numel(), norm.width)
+        g = torch.cat([c[: norm.width] for c in chips[:tp]])
+    return g, float(n.epsilon)
+
+
+PRENORMED = set()  # ids of SkSplit-normed tensors the sublayer's own norm passes through
+
+
+def prenormed(t):
+    PRENORMED.add(id(t))
+    return t
+
+
+def take_prenormed(t) -> bool:
+    if id(t) in PRENORMED:
+        PRENORMED.discard(id(t))
+        return True
+    return False

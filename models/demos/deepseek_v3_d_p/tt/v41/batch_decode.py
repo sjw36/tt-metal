@@ -62,6 +62,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.moe_c1 import _SENTINEL as C1_ONEHOT_SE
 from models.demos.deepseek_v3_d_p.tt.v41.moe_c1 import C1Moe
 from models.demos.deepseek_v3_d_p.tt.v41.pool import RING, V41DecodePool, scatter_rows, to_bfp8_rows
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_check
+from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import SK_MHC, take_prenormed
 from models.demos.deepseek_v3_d_p.tt.v41.sk_attn import SK_ATTN, sk_out_for, sk_qkv_for
 from models.demos.deepseek_v3_d_p.tt.v41.qdq import fp4_e4m3_qdq, fp8_qdq
 from models.demos.deepseek_v3_d_p.tt.v41.rope import RopeTables, cos_sin
@@ -154,6 +155,11 @@ def _fusable(layer: int, window, compressed) -> bool:
         )
     return ok
 
+
+
+def _sk_n(n, h):
+    """``n(h)``, unless ``h`` is already the normed output of SkSplit's program (``V41_SK_MHC=split,norm``)."""
+    return h if take_prenormed(h) else n(h)
 
 
 def _o_proj(attn, out):
@@ -1231,14 +1237,16 @@ class TtV41BatchDecoder(TtV41Decoder):
             if layer in model.engram:
                 x = model.engram[layer](x, self.inputs["engram"][layer])
             attn_norm, ffn_norm = self.decode_norms.get(layer, (block.attn_norm, block.ffn_norm))
+            if "norm" in SK_MHC and isinstance(attn_norm, DecodeRmsNorm):
+                block.residual._sk_norms = (attn_norm, ffn_norm)
             x, pre = block.residual(
                 x,
                 pre,
-                attention=lambda h, a=block.attn, n=attn_norm: self._attention(a, n(h), masks, selection),
+                attention=lambda h, a=block.attn, n=attn_norm: self._attention(a, _sk_n(n, h), masks, selection),
                 ffn=(
-                    (lambda h, m=moe, n=ffn_norm: m(n(h), sel, put))
+                    (lambda h, m=moe, n=ffn_norm: m(_sk_n(n, h), sel, put))
                     if c1
-                    else (lambda h, m=moe, n=ffn_norm: self._ffn(m, n(h)))
+                    else (lambda h, m=moe, n=ffn_norm: self._ffn(m, _sk_n(n, h)))
                 ),
             )
             if on_block is not None:

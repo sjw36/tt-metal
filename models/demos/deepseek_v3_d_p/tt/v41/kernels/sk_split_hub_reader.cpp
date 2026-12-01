@@ -34,7 +34,6 @@ void kernel_main() {
     const uint32_t my_nx = get_arg_val<uint32_t>(5);
     const uint32_t my_ny = get_arg_val<uint32_t>(6);
     const uint32_t timer_addr = get_arg_val<uint32_t>(7);
-    constexpr uint32_t PEERS = 8;
 
     constexpr uint32_t cb_p = get_compile_time_arg_val(0);
     constexpr uint32_t cb_s = get_compile_time_arg_val(1);
@@ -52,6 +51,16 @@ void kernel_main() {
     constexpr uint32_t cb_skin = get_compile_time_arg_val(13);
     constexpr uint32_t cb_skout = get_compile_time_arg_val(14);
     constexpr auto consts_args = TensorAccessorArgs<15>();
+    // rung 5a's second part (the collapse cores' norm, sk_cn_*.cpp): [NORM, cb_nsb, cb_nr, SCOL, sem_n_id, NCN,
+    // ] after the accessor
+    constexpr uint32_t NA = consts_args.next_compile_time_args_offset();
+    constexpr bool NORM = get_compile_time_arg_val(NA) != 0;
+    constexpr uint32_t cb_nsb = get_compile_time_arg_val(NA + 1);
+    constexpr uint32_t cb_nr = get_compile_time_arg_val(NA + 2);
+    constexpr uint32_t SCOL = get_compile_time_arg_val(NA + 3);
+    constexpr uint32_t sem_n_id = get_compile_time_arg_val(NA + 4);
+    constexpr uint32_t NCN = get_compile_time_arg_val(NA + 5);
+    constexpr uint32_t PEERS = 8 + 2 * NCN;  // runtime args 8 .. 8 + 2 NCN - 1: the collapse cores' noc x, y
     constexpr uint32_t F_TILE = 4096;
     constexpr uint32_t NCONST = 8;
     constexpr uint32_t ARGS_END = PEERS + 3 * (TP - 1);
@@ -150,6 +159,18 @@ void kernel_main() {
         noc_async_write(src, get_noc_addr(my_nx, my_ny, mine), F_TILE);
         noc_async_write_barrier();
         sb.pop_front(1);
+        if constexpr (NORM) {
+            // the chip's norm statistic (bf16, column 0 of the head collapse core's tile) into the projection's
+            // spare column SCOL, so the TP exchange and sum carry it; the projection's columns are untouched
+            volatile tt_l1_ptr uint32_t* sem_n = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_n_id));
+            noc_semaphore_wait_min(sem_n, 1);
+            volatile tt_l1_ptr uint16_t* st = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_nsb));
+            volatile tt_l1_ptr uint32_t* m = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mine);
+            for (uint32_t row = 0; row < 32; ++row) {
+                const uint32_t fr = row / 16, rr = row % 16;
+                m[(fr * 2 + SCOL / 16) * 256 + rr * 16 + SCOL % 16] = ((uint32_t)st[fr * 2 * 256 + rr * 16]) << 16;
+            }
+        }
         stamp(1);
         if constexpr (TP > 1) {
             noc_semaphore_wait_min(gsem_ready, TP - 1);
@@ -183,6 +204,19 @@ void kernel_main() {
             }
         }
         kb.push_back(1);
+        if constexpr (NORM) {
+            // the TP-summed tile (its column SCOL the full width's sum of squares) to every collapse core
+            const uint32_t src = rb.get_read_ptr(), dst = get_write_ptr(cb_nr);
+            for (uint32_t i = 0; i < NCN; ++i) {
+                const uint32_t x = get_arg_val<uint32_t>(8 + 2 * i), y = get_arg_val<uint32_t>(9 + 2 * i);
+                noc_async_write(src, get_noc_addr(x, y, dst), F_TILE);
+            }
+            noc_async_write_barrier();
+            for (uint32_t i = 0; i < NCN; ++i) {
+                const uint32_t x = get_arg_val<uint32_t>(8 + 2 * i), y = get_arg_val<uint32_t>(9 + 2 * i);
+                noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(sem_n_id)), 1);
+            }
+        }
         rb.pop_front(1);
     }
     stamp(3);
