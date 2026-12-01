@@ -27,6 +27,8 @@
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/addcmul.h"
 #include "api/dataflow/dataflow_buffer.h"
 
 #ifdef TRISC_MATH
@@ -113,6 +115,11 @@ void kernel_main() {
     constexpr uint32_t cb_a8 = get_compile_time_arg_val(10);
     constexpr uint32_t cb_bo = get_compile_time_arg_val(11);
     constexpr uint32_t cb_y = get_compile_time_arg_val(12);
+    constexpr uint32_t POST = get_compile_time_arg_val(17);  // hc_post as the owners' epilogue
+    constexpr uint32_t cb_res = get_compile_time_arg_val(18);
+    constexpr uint32_t cb_coef = get_compile_time_arg_val(19);
+    constexpr uint32_t cb_h = get_compile_time_arg_val(20);
+    constexpr uint32_t cb_new = get_compile_time_arg_val(21);
     constexpr uint32_t KA = get_compile_time_arg_val(13);
     constexpr uint32_t KB = get_compile_time_arg_val(14);
     constexpr uint32_t BLK = get_compile_time_arg_val(15);
@@ -231,7 +238,59 @@ void kernel_main() {
         add_init(cb_t32, cb_t32);
         tile_regs_acquire();
         add_tiles(cb_t32, cb_t32, 0, 1, 0);
-        pack_one(0, cb_y);
+        if constexpr (POST) {  // h to the output and again for the mix (the writer pops cb_y)
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_reconfig_data_format(cb_y);
+            DataflowBuffer yo(cb_y), ho(cb_h);
+            yo.reserve_back(1);
+            ho.reserve_back(1);
+            pack_tile(0, cb_y);
+            pack_tile(0, cb_h);
+            yo.push_back(1);
+            ho.push_back(1);
+            tile_regs_release();
+        } else {
+            pack_one(0, cb_y);
+        }
         t32.pop_front(2);
+        if constexpr (POST) {
+            // new_j = post_j * h + sum_i comb[i][j] * res_i as mhc_mix_compute.cpp at BLOCK 1 (bf16 h through
+            // SrcA, fp32 operands unpacked to DST, a multiply then addcmuls in term order)
+            constexpr uint32_t NJ = 4, NK = 5, IN = 1, COEF = 2, ONE = 0x3F800000u;
+            DataflowBuffer res(cb_res), cf(cb_coef), hb(cb_h), nw(cb_new);
+            hb.wait_front(1);
+            res.wait_front(4);
+            cf.wait_front(NJ * NK);
+            reconfig_data_format_srca(cb_res);
+            copy_init(cb_res);
+            pack_reconfig_data_format(cb_new);
+            nw.reserve_back(NJ);
+            for (uint32_t j = 0; j < NJ; ++j) {
+                tile_regs_acquire();
+                copy_tile(cb_coef, j * NK, COEF);
+                reconfig_data_format_srca(cb_coef, cb_h);
+                copy_init(cb_h);
+                mul_binary_tile_init();
+                copy_tile(cb_h, 0, IN);
+                mul_binary_tile(IN, COEF, 0);
+                reconfig_data_format_srca(cb_h, cb_res);
+                copy_init(cb_res);
+                addcmul_tile_init();
+                for (uint32_t k = 1; k < NK; ++k) {
+                    copy_tile(cb_coef, j * NK + k, COEF);
+                    copy_tile(cb_res, k - 1, IN);
+                    addcmul_tile<DataFormat::Float32>(0, IN, COEF, 0, ONE);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_tile<true>(0, cb_new, j);
+                tile_regs_release();
+            }
+            nw.push_back(NJ);
+            hb.pop_front(1);
+            res.pop_front(4);
+            cf.pop_front(NJ * NK);
+        }
     }
 }

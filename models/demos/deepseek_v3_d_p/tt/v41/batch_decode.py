@@ -61,6 +61,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.moe import TtV41Moe
 from models.demos.deepseek_v3_d_p.tt.v41.moe_c1 import _SENTINEL as C1_ONEHOT_SENTINEL
 from models.demos.deepseek_v3_d_p.tt.v41.moe_c1 import C1Moe
 from models.demos.deepseek_v3_d_p.tt.v41.pool import RING, V41DecodePool, scatter_rows, to_bfp8_rows
+from models.demos.deepseek_v3_d_p.tt.v41 import sk_post
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_check
 from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import SK_MHC, take_prenormed
 from models.demos.deepseek_v3_d_p.tt.v41.sk_attn import SK_ATTN, sk_out_for, sk_qkv_for
@@ -167,6 +168,12 @@ def _o_proj(attn, out):
     (``tt/v41/sk_attn.py`` SkOut)."""
     mc = out.memory_config()
     if "o" in SK_ATTN and int(out.shape[-2]) == 32 and not mc.is_sharded() and mc.buffer_type == ttnn.BufferType.DRAM:
+        offered = sk_post.claim()  # the attention site's hc_post as SkOut's epilogue
+        if offered is not None:
+            y, streams = sk_out_for(attn)(out, post=offered)
+            sk_post.deliver(streams)
+            sk_post.maybe_check("o", y, offered, streams)
+            return y
         return sk_check.run(attn, "o", sk_out_for(attn), [out])
     return attn._o_proj(out)
 

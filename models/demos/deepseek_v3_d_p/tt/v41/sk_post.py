@@ -14,6 +14,8 @@ import ttnn
 SK_POST = "post" in frozenset(p for p in os.environ.get("V41_SK_MHC", "").split(",") if p)
 _offer = None
 _result = None
+CHECK = int(os.environ.get("V41_SK_POST_CHECK", "0"))  # eager calls checked (keep within the eager steps)
+_checked = [0]
 
 
 def offer(residual, post, comb) -> None:
@@ -37,6 +39,12 @@ def collect():
     global _offer, _result
     r, _offer, _result = _result, None, None
     return r
+
+
+def maybe_check(label, h, offered, streams) -> None:
+    if _checked[0] < CHECK:
+        _checked[0] += 1
+        check(label, h, offered, streams)
 
 
 def check(label, h, offered, streams) -> None:

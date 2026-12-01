@@ -98,6 +98,16 @@ void kernel_main() {
     constexpr auto o_args = TensorAccessorArgs<32>();
     constexpr auto wa_args = TensorAccessorArgs<o_args.next_compile_time_args_offset()>();
     constexpr auto wb_args = TensorAccessorArgs<wa_args.next_compile_time_args_offset()>();
+    // V41_SK_MHC=...,post: hc_post as the final owners' epilogue
+    constexpr uint32_t PO = wb_args.next_compile_time_args_offset();
+    constexpr uint32_t POST = get_compile_time_arg_val(PO);
+    constexpr uint32_t cb_res = get_compile_time_arg_val(PO + 1);
+    constexpr uint32_t cb_coef = get_compile_time_arg_val(PO + 2);
+    constexpr uint32_t cb_csrc = get_compile_time_arg_val(PO + 3);
+    constexpr uint32_t F_TILE = get_compile_time_arg_val(PO + 4);
+    constexpr auto res_args = TensorAccessorArgs<PO + 5>();
+    constexpr auto post_args = TensorAccessorArgs<res_args.next_compile_time_args_offset()>();
+    constexpr auto comb_args = TensorAccessorArgs<post_args.next_compile_time_args_offset()>();
     constexpr uint32_t NBA = KA / BLK, NBB = KB / BLK;
     constexpr uint32_t GROUP_N = GRID_N / G;
     static_assert(KA % BLK == 0 && KB % BLK == 0, "the blocks must tile K");
@@ -352,6 +362,53 @@ void kernel_main() {
         noc_semaphore_set_multicast(get_semaphore(SEM_GO), get_noc_multicast_addr(gx0, gy0, gx1, gy1, get_semaphore(SEM_GO)), GRID_N - 1);
     }
     if (fin != SK_NO_COL) {
+        if constexpr (POST) {
+            // the residual's four tiles of column fin, post and comb; the 20 coefficient tiles built
+            // here as mhc_mix_reader.cpp builds them (tile j * 5 + k: term k of output j, h first), while the
+            // hub's exchange runs
+            const uint32_t PA = NB_ARG + 1 + n_b;
+            const auto resA = TensorAccessor(res_args, get_arg_val<uint32_t>(PA), F_TILE);
+            const auto postA = TensorAccessor(post_args, get_arg_val<uint32_t>(PA + 1), F_TILE);
+            const auto combA = TensorAccessor(comb_args, get_arg_val<uint32_t>(PA + 2), F_TILE);
+            DataflowBuffer res(cb_res), csrc(cb_csrc), cf(cb_coef);
+            res.reserve_back(4);
+            for (uint32_t i = 0; i < 4; ++i) {
+                noc_async_read(resA.get_noc_addr(i * NF + fin), res.get_write_ptr() + i * F_TILE, F_TILE);
+            }
+            csrc.reserve_back(2);
+            noc_async_read(postA.get_noc_addr(0), csrc.get_write_ptr(), F_TILE);
+            noc_async_read(combA.get_noc_addr(0), csrc.get_write_ptr() + F_TILE, F_TILE);
+            noc_async_read_barrier();
+            res.push_back(4);
+            constexpr uint32_t TILE_U32 = 32 * 32, FACE_U32 = 16 * 16, NJ = 4, NK = 5;
+            cf.reserve_back(NJ * NK);
+            const uint32_t cbase = cf.get_write_ptr();
+            volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(csrc.get_write_ptr());
+            for (uint32_t t = 0; t < NJ * NK; ++t) {
+                const uint32_t j = t / NK, k = t % NK;
+                const uint32_t which = k == 0 ? 0 : 1, col = k == 0 ? j : (k - 1) * NJ + j;
+                volatile tt_l1_ptr uint32_t* s = src + which * TILE_U32 + (col >> 4) * FACE_U32 + (col & 15u);
+                tt_l1_ptr uint32_t* d = reinterpret_cast<tt_l1_ptr uint32_t*>(cbase) + t * TILE_U32;
+                for (uint32_t tr = 0; tr < 32; ++tr) {
+                    const uint32_t face = (tr >> 4) * 2;
+                    const uint32_t off = (tr & 15u) * 16;
+                    const uint32_t v = s[face * FACE_U32 + off];
+                    tt_l1_ptr uint32_t* d0 = d + face * FACE_U32 + off;
+#pragma GCC unroll 16
+                    for (uint32_t kk = 0; kk < 16; ++kk) {
+                        d0[kk] = v;
+                    }
+                }
+            }
+            asm volatile("" ::: "memory");
+            for (uint32_t t = 0; t < NJ * NK; ++t) {
+                const uint32_t tile = cbase + t * F_TILE;
+                noc_async_write(tile, get_noc_addr(tile + FACE_U32 * 4), FACE_U32 * 4);
+                noc_async_write(tile + 2 * FACE_U32 * 4, get_noc_addr(tile + 3 * FACE_U32 * 4), FACE_U32 * 4);
+            }
+            noc_async_write_barrier();
+            cf.push_back(NJ * NK);
+        }
         sum.reserve_back(TP);  // slot my_pos is written by this core's writer (its own partial)
         noc_semaphore_wait_min(go, 3);
         const uint32_t recv = inf[1];  // the chip hub's receive area (cb_info, multicast at GO = 2)

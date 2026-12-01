@@ -204,11 +204,14 @@ class TtV41HyperConnections(LightweightModule):
         norms = getattr(self, "_sk_norms", None)  # V41_SK_MHC=split,norm
         if norms is not None and self.attn_site.sk_norm_ok(x):
             attn_pre, attn_post, attn_comb, hn = self.attn_site.split_norm(x, pre_mix, norms[0])
+            if sk_post.SK_POST:  # SkOut's epilogue builds the new streams
+                sk_post.offer(x, attn_post, attn_comb)
             h = attention(prenormed(hn))
         else:
             attn_pre, attn_post, attn_comb = self.attn_site.split(x)
             h = attention(self.attn_site.collapse(x, pre_mix))
-        x = self.attn_site.hc_post(h, x, attn_post, attn_comb)
+        streams = sk_post.collect() if sk_post.SK_POST else None
+        x = streams if streams is not None else self.attn_site.hc_post(h, x, attn_post, attn_comb)
 
         if norms is not None and self.ffn_site.sk_norm_ok(x):
             ffn_pre, ffn_post, ffn_comb, hn = self.ffn_site.split_norm(x, attn_pre, norms[1])

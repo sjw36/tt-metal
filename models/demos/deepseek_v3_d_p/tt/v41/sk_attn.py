@@ -380,7 +380,10 @@ class SkOut:
         n = self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
         return n, int(n.chip_id), int(n.mesh_id)
 
-    def __call__(self, o):
+    def __call__(self, o, post=None):
+        """``post``: ``(residual, post, comb)`` of the attention site's ``hc_post``: then returns
+        ``(y, streams)``, ``streams`` = ``fused_hc_post(y, residual, post, comb, 4)`` built by the final
+        owners as an epilogue."""
         assert o.dtype == ttnn.bfloat16 and o.layout == ttnn.TILE_LAYOUT, (o.dtype, o.layout)
         assert tuple(int(d) for d in o.padded_shape) == (1, self.G, _TILE, self.KA * _TILE), o.padded_shape
         assert not o.memory_config().is_sharded() and o.memory_config().buffer_type == ttnn.BufferType.DRAM
@@ -391,6 +394,22 @@ class SkOut:
         cb_x, cb_w, cb_xb, cb_sum, cb_scaler, cb_abs, cb_scale, cb_sbc, cb_nn, cb_t32 = 0, 1, 2, 3, 4, 5, 6, 7, 8, 9
         cb_info, cb_a8, cb_bo, cb_y = 10, 16, 17, 18
         cb_send, cb_recv, cb_hdr = 19, 20, 21
+        cb_res, cb_coef, cb_csrc, cb_h, cb_new = 11, 12, 13, 22, 23  # post only
+        streams = None
+        if post is not None:
+            res, pst, cmb = post
+            for t in (res, pst, cmb):
+                assert t.dtype == ttnn.float32 and t.layout == ttnn.TILE_LAYOUT, (t.dtype, t.layout)
+                mc = t.memory_config()
+                assert not mc.is_sharded() and mc.buffer_type == ttnn.BufferType.DRAM, mc
+            assert tuple(int(d) for d in res.padded_shape)[-2:] == (_TILE, 4 * self.NF * _TILE), tuple(res.padded_shape)
+            streams = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, _TILE, 4 * self.NF * _TILE]), ttnn.float32, ttnn.TILE_LAYOUT, self.mesh,
+                ttnn.DRAM_MEMORY_CONFIG,
+            )
+            post_t = (res, pst, cmb)
+        else:
+            post_t = (o, o, o)
         gready = ttnn.get_global_semaphore_address(self.gsem_ready)
         grx = ttnn.get_global_semaphore_address(self.gsem_rx)
         ct_reader = [cb_x, cb_w, cb_xb, cb_sum, cb_scaler, cb_send, cb_recv, cb_hdr]
@@ -400,10 +419,16 @@ class SkOut:
         ct_reader += [self.wa_late] + self.col + [self.links, self.nb_send]
         for t in (o, wa, wb):
             ct_reader += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_reader += [int(post is not None), cb_res, cb_coef, cb_csrc, F_TILE]
+        for t in post_t:
+            ct_reader += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ct_writer = [cb_a8, cb_bo, cb_y, cb_xb, cb_sum, cb_info, X_TILE, self.NA, self.NF, self.tp]
         ct_writer += list(ttnn.TensorAccessorArgs(y).get_compile_time_args())
+        ct_writer += [int(post is not None), cb_new, F_TILE]
+        ct_writer += list(ttnn.TensorAccessorArgs(streams if streams is not None else y).get_compile_time_args())
         ct_compute = [cb_x, cb_w, cb_xb, cb_sum, cb_scaler, cb_abs, cb_scale, cb_sbc, cb_nn, cb_t32, cb_a8, cb_bo, cb_y]
         ct_compute += [self.KA, self.KB, self.BLK, self.tp]
+        ct_compute += [int(post is not None), cb_res, cb_coef, cb_h, cb_new]
         h = self.noc[0]
 
         def cb(index, fmt, pages, page, cores=None):
@@ -430,6 +455,17 @@ class SkOut:
             cb(cb_recv, bf, (self.tp - 1) * self.NF, X_TILE, self.hub),
             cb(cb_hdr, ttnn.uint32, 6 + (self.tp - 1) * (self.NF * X_TILE // self.PAYLOAD), 256, self.hub),
         ]
+        if post is not None:
+            f32 = ttnn.float32
+            cbs += [
+                cb(cb_res, f32, 4, F_TILE),
+                cb(cb_coef, f32, 20, F_TILE),
+                cb(cb_csrc, f32, 2, F_TILE),
+                cb(cb_h, bf, 1, X_TILE),
+                cb(cb_new, f32, 4, F_TILE),
+            ]
+        post_rd = [res.buffer_address(), pst.buffer_address(), cmb.buffer_address()] if post is not None else []
+        post_wr = [streams.buffer_address()] if post is not None else []
         rows_per_group = self.gy // self.G
         mpd = ttnn.MeshProgramDescriptor()
         for r in range(self.rows):
@@ -467,8 +503,9 @@ class SkOut:
                         + peers
                         + [len(units)]
                         + units
+                        + post_rd
                     )
-                    wr[cx][cy] = [y.buffer_address(), h.x, h.y, g, a_col, pos, fin[0] if fin else NONE, len(units)] + units
+                    wr[cx][cy] = [y.buffer_address(), h.x, h.y, g, a_col, pos, fin[0] if fin else NONE, len(units)] + units + post_wr
                     cm[cx][cy] = [a_col, len(units), int(bool(fin))]
                 kernels = [
                     ttnn.KernelDescriptor(
@@ -490,7 +527,7 @@ class SkOut:
                         core_ranges=self.cores,
                         compile_time_args=ct_compute,
                         runtime_args=cm,
-                        config=self.compute,
+                        config=self.compute if post is None else self._post_compute(cb_res, cb_coef),
                     ),
                 ]
                 sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=self.cores, initial_value=0) for s in range(5)]
@@ -504,8 +541,21 @@ class SkOut:
                             ref.extend(ttnn.setup_fabric_connection(me, nb, link, prog, ttnn.CoreCoord(0, 0)))
                 coord = ttnn.MeshCoordinate(r, col)
                 mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+        if post is not None:
+            ttnn.generic_op([o, wa, wb, res, pst, cmb, y, streams], mpd)
+            return y, streams
         ttnn.generic_op([o, wa, wb, y], mpd)
         return y
+
+    def _post_compute(self, cb_res, cb_coef):
+        """``self.compute`` with the epilogue's fp32 operands unpacked straight to DST."""
+        c = ttnn.ComputeConfigDescriptor(
+            math_fidelity=self.compute.math_fidelity, fp32_dest_acc_en=True, math_approx_mode=False
+        )
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        modes[cb_res] = modes[cb_coef] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        c.unpack_to_dest_mode = modes
+        return c
 
     def noc_rect(self):
         c00, c11 = self.noc[0], self.noc[-1]
