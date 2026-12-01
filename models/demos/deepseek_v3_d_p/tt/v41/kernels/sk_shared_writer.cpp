@@ -87,27 +87,14 @@ void kernel_main() {
         }
         noc_async_atomic_barrier();
     }
-    if (is_coll && !(SKIP & 8)) {  // the activated row to every phase core, then SEM_ACT = 1 there and here
-        if constexpr (DBG) {
-            uint32_t n = 0;
-            do {
-                invalidate_l1_cache();
-                if (++n > 20000000u) {
-                    ++nerr;
-                    break;
-                }
-            } while (*sem(SEM_ACTC) < NI);
-            seen = *sem(SEM_ACTC);
-        } else {
-            noc_semaphore_wait_min(sem(SEM_ACTC), NI);
-        }
-        stage = 5;
-        noc_async_write_multicast(act, get_noc_multicast_addr(ax0, ay0, ax1, ay1, act), NI * X_TILE, NCORES - 1);
-        noc_async_write_barrier();
-        *sem(SEM_ACT) = 1;
-        noc_semaphore_set_multicast(get_semaphore(SEM_ACT), get_noc_multicast_addr(ax0, ay0, ax1, ay1, get_semaphore(SEM_ACT)), NCORES - 1);
-        noc_async_write_barrier();
-    }
+    // the collector's multicast is the reader's (a multicast over the five rows from this RISC hung)
+    (void)is_coll;
+    (void)sem;
+    (void)seen;
+    (void)ax0;
+    (void)ay0;
+    (void)ax1;
+    (void)ay1;
     DataflowBuffer so(cb_sout);
     for (uint32_t u = 0; u < n_down; ++u) {  // the down columns into the shared partial, tile row 0
         const uint32_t d = get_arg_val<uint32_t>(DN + u);

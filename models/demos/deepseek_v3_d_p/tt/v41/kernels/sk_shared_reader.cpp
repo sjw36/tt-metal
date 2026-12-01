@@ -113,10 +113,6 @@ void kernel_main() {
             }
         } while (*p < v);
     };
-    (void)ax0;
-    (void)ay0;
-    (void)ax1;
-    (void)ay1;
 
     DataflowBuffer sx(cb_sx), sw(cb_sw), sdw(cb_sdw), srecv(cb_srecv), sact(cb_sact);
     const uint32_t sx_l1 = sx.get_write_ptr();
@@ -289,6 +285,16 @@ void kernel_main() {
     }
     // the activated row (the collector's multicast), then the down columns
     sact.reserve_back(NI);
+    if (is_xhub && !(SKIP & 8)) {  // the collector: the activated row to every phase core, then SEM_ACT = 1
+        const uint32_t act = sact.get_write_ptr();
+        swait(sem(SEM_ACTC), NI, 5);
+        noc_async_write_multicast(act, get_noc_multicast_addr(ax0, ay0, ax1, ay1, act), NI * X_TILE, 5 * GXS - 1);
+        noc_async_write_barrier();
+        *sem(SEM_ACT) = 1;
+        noc_semaphore_set_multicast(get_semaphore(SEM_ACT), get_noc_multicast_addr(ax0, ay0, ax1, ay1, get_semaphore(SEM_ACT)), 5 * GXS - 1);
+        noc_async_write_barrier();
+        stage = 5;
+    }
     if (!(SKIP & 8)) {
         swait(sem(SEM_ACT), 1, 4);
     }
