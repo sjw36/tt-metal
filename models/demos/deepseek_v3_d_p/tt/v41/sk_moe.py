@@ -628,7 +628,7 @@ class SkTopk:
                 cb(cb_gc, ttnn.bfloat16, X_TILE),
                 cb(cb_gsum, ttnn.bfloat16, X_TILE, TP),
                 cb(cb_gsend, ttnn.bfloat16, X_TILE, NC),
-                cb(cb_grecvh, ttnn.bfloat16, X_TILE, (TP - 1) * NC),
+                cb(cb_grecvh, ttnn.bfloat16, X_TILE, TP * NC),
                 cb(cb_ghdr, ttnn.uint32, 256, 3),
             ]
         if R is not None:
@@ -685,12 +685,14 @@ class SkTopk:
                     gargs = [self.gate.weight.buffer_address(), c, hub.x, hub.y]
                     gtail = [ttnn.get_global_semaphore_address(self.gsem_gready)]
                     gtail += [ttnn.get_global_semaphore_address(self.gsem_grx)]
-                    for qq in range(self.TP):
-                        if qq == c:
-                            gtail += [0, 0, 0]
-                        else:
-                            _, qchip, qmesh = self._node(r, qq)
-                            gtail += [qchip, qmesh, int(qq > c)]
+                    for nb_col, n_targets in ((c + 1, self.TP - 1 - c), (c - 1, c)):  # a line multicast a side
+                        if n_targets == 0:
+                            gtail += [0] * 7
+                            continue
+                        nb, nchip, nmesh = self._node(r, nb_col)
+                        hops = [0, 0, 0, 0]
+                        hops[ttnn.get_eth_forwarding_direction(me, nb)] = n_targets
+                        gtail += [1, nchip, nmesh] + hops
                 for i in range(self.n):
                     x, y = i % self.gx, i // self.gx
                     role, idx = (0, i) if i < self.NC else (1, i - self.NC) if i < self.NC + 32 else (2, 0)

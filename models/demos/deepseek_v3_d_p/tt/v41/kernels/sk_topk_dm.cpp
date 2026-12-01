@@ -136,7 +136,8 @@ void kernel_main() {
     static_assert(NC * 32 == E, "the column tiles cover the experts");
 
     // the gate's arguments (roles 0, 4, 5) after the column coordinates: [gate weight, my_pos, hub x, hub y, q (4),
-    // gready, grx (5), (chip, mesh, fwd) * TP (5), the hub's fabric connection args (5)]
+    // gready, grx (5), (has, first chip, mesh, hops E W N S) forward then backward (5), the hub's fabric connection
+    // args (5)]
     constexpr uint32_t GA = COLS + 2 * NC;
     auto sem_of = [](uint32_t id) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id)); };
     (void)sem_of;
@@ -183,22 +184,21 @@ void kernel_main() {
             noc_semaphore_wait_min(sem_of(SEM_GX), 1);
             for (uint32_t q = 0; q < TP; ++q) {
                 if (q != my_pos) {
-                    const uint32_t slot = q < my_pos ? q : q - 1;
-                    noc_async_read(get_noc_addr(hx, hy, recv + (slot * NC + idx) * X_TILE), gs.get_write_ptr() + q * X_TILE, X_TILE);
+                    noc_async_read(get_noc_addr(hx, hy, recv + (q * NC + idx) * X_TILE), gs.get_write_ptr() + q * X_TILE, X_TILE);
                 }
             }
             noc_async_read_barrier();
             gs.push_back(TP);
             return;
         }
-        if (role == 5) {  // the gate hub: the chip partials to the three peers (SkMoeTail's hub exchange)
+        if (role == 5) {  // the gate hub: the chip partials to the three peers, one line multicast a direction (rung 3b)
             const uint32_t my_pos = get_arg_val<uint32_t>(GA + 1);
             const uint32_t hx = get_arg_val<uint32_t>(GA + 2), hy = get_arg_val<uint32_t>(GA + 3);
             const uint32_t gready_addr = get_arg_val<uint32_t>(GA + 5), grx_addr = get_arg_val<uint32_t>(GA + 6);
             constexpr uint32_t PEERS = GA + 7;
             volatile tt_l1_ptr uint32_t* gready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gready_addr);
             volatile tt_l1_ptr uint32_t* grx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(grx_addr);
-            size_t arg_idx = PEERS + 3 * TP;
+            size_t arg_idx = PEERS + 14;
             FabricConnectionManager fabric = FabricConnectionManager::build_from_args<
                 FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
             DataflowBuffer hb(cb_ghdr);
@@ -209,12 +209,19 @@ void kernel_main() {
                 reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0), reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + HSZ)};
             volatile PACKET_HEADER_TYPE* hdr_sem = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + 2 * HSZ);
             fabric.open_finish();
-            auto send = [&](uint32_t q, uint32_t src, uint64_t dst_noc, uint32_t size, bool sem) {
-                const uint32_t chip = get_arg_val<uint32_t>(PEERS + 3 * q), mesh = get_arg_val<uint32_t>(PEERS + 3 * q + 1);
-                const bool fwd = get_arg_val<uint32_t>(PEERS + 3 * q + 2) != 0;
-                auto& conn = fwd ? fabric.get_forward_connection() : fabric.get_backward_connection();
-                volatile PACKET_HEADER_TYPE* h = sem ? hdr_sem : hdr[fwd ? 0 : 1];
-                fabric_set_unicast_route(h, chip, mesh);
+            auto has_dir = [&](uint32_t d) { return get_arg_val<uint32_t>(PEERS + 7 * d) != 0; };
+            auto send = [&](uint32_t d, uint32_t src, uint64_t dst_noc, uint32_t size, bool sem) {
+                const uint32_t a = PEERS + 7 * d;
+                auto& conn = d == 0 ? fabric.get_forward_connection() : fabric.get_backward_connection();
+                volatile PACKET_HEADER_TYPE* h = sem ? hdr_sem : hdr[d];
+                fabric_set_mcast_route(
+                    h,
+                    get_arg_val<uint32_t>(a + 1),
+                    get_arg_val<uint32_t>(a + 2),
+                    get_arg_val<uint32_t>(a + 3),
+                    get_arg_val<uint32_t>(a + 4),
+                    get_arg_val<uint32_t>(a + 5),
+                    get_arg_val<uint32_t>(a + 6));
                 if (sem) {
                     h->to_noc_unicast_atomic_inc(tt::tt_fabric::NocUnicastAtomicIncCommandHeader{dst_noc, 1});
                     conn.wait_for_empty_write_slot();
@@ -226,9 +233,9 @@ void kernel_main() {
                     conn.send_payload_blocking_from_address((uint32_t)h, sizeof(PACKET_HEADER_TYPE));
                 }
             };
-            for (uint32_t q = 0; q < TP; ++q) {  // ready: this hub's receive area is free
-                if (q != my_pos) {
-                    send(q, 0, safe_get_noc_addr(hx, hy, gready_addr, 0), 0, true);
+            for (uint32_t d = 0; d < 2; ++d) {  // ready: this hub's receive area is free
+                if (has_dir(d)) {
+                    send(d, 0, safe_get_noc_addr(hx, hy, gready_addr, 0), 0, true);
                 }
             }
             const uint32_t send_l1 = DataflowBuffer(cb_gsend).get_write_ptr();
@@ -237,16 +244,19 @@ void kernel_main() {
             noc_semaphore_wait_min(gready, TP - 1);
             noc_semaphore_inc(get_noc_addr(hx, hy, gready_addr), (uint32_t)(0u - (TP - 1)));
             constexpr uint32_t BYTES = NC * X_TILE;
-            for (uint32_t q = 0; q < TP; ++q) {
-                if (q == my_pos) {
-                    continue;
+            const uint32_t dst = recv_l1 + my_pos * BYTES;  // slot my_pos on every peer
+            for (uint32_t off = 0; off < BYTES; off += GPAYLOAD) {  // both directions in turn
+                const uint32_t n = BYTES - off < GPAYLOAD ? BYTES - off : GPAYLOAD;
+                for (uint32_t d = 0; d < 2; ++d) {
+                    if (has_dir(d)) {
+                        send(d, send_l1 + off, safe_get_noc_addr(hx, hy, dst + off, 0), n, false);
+                    }
                 }
-                const uint32_t dst = recv_l1 + (my_pos < q ? my_pos : my_pos - 1) * BYTES;  // on chip q
-                for (uint32_t off = 0; off < BYTES; off += GPAYLOAD) {
-                    const uint32_t n = BYTES - off < GPAYLOAD ? BYTES - off : GPAYLOAD;
-                    send(q, send_l1 + off, safe_get_noc_addr(hx, hy, dst + off, 0), n, false);
+            }
+            for (uint32_t d = 0; d < 2; ++d) {  // after the data on the same route: arrives after it
+                if (has_dir(d)) {
+                    send(d, 0, safe_get_noc_addr(hx, hy, grx_addr, 0), 0, true);
                 }
-                send(q, 0, safe_get_noc_addr(hx, hy, grx_addr, 0), 0, true);
             }
             noc_semaphore_wait_min(grx, TP - 1);
             for (uint32_t n = 0; n < NC; ++n) {
