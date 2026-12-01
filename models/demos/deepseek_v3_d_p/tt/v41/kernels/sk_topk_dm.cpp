@@ -301,7 +301,7 @@ void kernel_main() {
         const auto table = TensorAccessor(table_args, get_arg_val<uint32_t>(RA + 4));
         const auto mask = TensorAccessor(mask_args, get_arg_val<uint32_t>(RA + 5));
         constexpr uint32_t WORDS = EV * 4;
-        constexpr uint32_t TABLE_L1 = (3 * E * 4 + 63) & ~63u;
+        constexpr uint32_t TABLE_L1 = (2 * E * 4 + 63) & ~63u;
         constexpr uint32_t MASK_L1 = (MASK_BYTES + 63) & ~63u;
         const uint32_t table_l1 = route_l1 + H * TPC * U16_TILE;
         const uint32_t mask_l1 = table_l1 + TABLE_L1;
@@ -310,7 +310,7 @@ void kernel_main() {
         const uint32_t total_l1 = sel_l1 + ((E + 63) & ~63u);
         const uint32_t local_l1 = total_l1 + WORDS;
         const uint32_t out_l1 = local_l1 + WORDS;
-        noc_async_read(table.get_noc_addr(0, 0), table_l1, 3 * E * 4);
+        noc_async_read(table.get_noc_addr(0, 0), table_l1, 2 * E * 4);
         noc_async_read(mask.get_noc_addr(0, 0), mask_l1, MASK_BYTES);
         {
             const uint64_t z = get_noc_addr(my_x[noc_index], my_y[noc_index], MEM_ZEROS_BASE);
@@ -329,9 +329,10 @@ void kernel_main() {
         // plain (not volatile) pointers: every NoC transfer into these areas is complete (barriers above), and the
         // compiler may then keep values in registers (replica_route.cpp's volatile loop took ~55 us)
         uint16_t* rtiles = reinterpret_cast<uint16_t*>(route_l1);
-        const uint32_t* first = reinterpret_cast<const uint32_t*>(table_l1);
-        const uint32_t* second = first + E;
-        const uint32_t* order = first + 2 * E;
+        // the packed table (SkTopk.packed_table): word e = first virtual id | second (0x3FF: none) << 10 | e's rank
+        // in the two-homed placement order << 20; then that order's slots
+        const uint32_t* packed = reinterpret_cast<const uint32_t*>(table_l1);
+        const uint32_t* order = packed + E;
         const int32_t* in_group = reinterpret_cast<const int32_t*>(mask_l1);
         uint32_t* choice = reinterpret_cast<uint32_t*>(choice_l1);
         uint8_t* sel = reinterpret_cast<uint8_t*>(sel_l1);
@@ -345,7 +346,7 @@ void kernel_main() {
         uint32_t live[H];
         for (uint32_t h = 0; h < H; ++h) {
             live[h] = TPC * 32;
-            if (h != my_rank) {
+            {
                 for (uint32_t t = 0; t < TPC * 32; ++t) {
                     if (rtiles[h * TPC * (U16_TILE / 2) + ((t >> 5) << 10) + (((t >> 4) & 1) << 9) + ((t & 15) << 4)] >= E) {
                         live[h] = t;
@@ -383,21 +384,32 @@ void kernel_main() {
         for (uint32_t c = 0; c < CHIPS; ++c) {
             load[c] = 0;
         }
+        uint32_t rankb[(E + 31) / 32];
+        for (uint32_t w = 0; w < EW; ++w) {
+            rankb[w] = 0;
+        }
         for (uint32_t i = 0; i < nsel; ++i) {
-            const uint32_t e = list[i];
-            if (second[e] == NONE) {
-                load[first[e] / EPCV] += 1;
+            const uint32_t w = packed[list[i]];
+            if (((w >> 10) & 0x3FFu) == 0x3FFu) {
+                load[(w & 0x3FFu) / EPCV] += 1;
+            } else {
+                const uint32_t r = w >> 20;
+                rankb[r >> 5] |= 1u << (r & 31);
             }
         }
-        for (uint32_t i = 0; i < E; ++i) {
-            const uint32_t e = order[i];
-            if (e < E && (selb[e >> 5] & (1u << (e & 31))) && second[e] != NONE) {
-                const uint32_t a = first[e] / EPCV, b = second[e] / EPCV;
-                if (load[b] < load[a]) {
-                    load[b] += 1;
+        for (uint32_t wi = 0; wi < EW; ++wi) {
+            uint32_t bits = rankb[wi];
+            while (bits) {
+                const uint32_t bpos = __builtin_ctz(bits);
+                bits &= bits - 1;
+                const uint32_t e = order[wi * 32 + bpos];
+                const uint32_t w = packed[e];
+                const uint32_t ca = (w & 0x3FFu) / EPCV, cb = ((w >> 10) & 0x3FFu) / EPCV;
+                if (load[cb] < load[ca]) {
+                    load[cb] += 1;
                     twob[e >> 5] |= 1u << (e & 31);
                 } else {
-                    load[a] += 1;
+                    load[ca] += 1;
                 }
             }
         }
@@ -410,7 +422,8 @@ void kernel_main() {
                 uint16_t* row = row_of(h, t);
                 for (uint32_t j = 0; j < K; ++j) {
                     const uint32_t e = row[j];
-                    const uint32_t v = (e < E) ? ((twob[e >> 5] & (1u << (e & 31))) ? second[e] : first[e]) : EV;
+                    const uint32_t w = e < E ? packed[e] : 0;
+                    const uint32_t v = (e < E) ? ((twob[e >> 5] & (1u << (e & 31))) ? (w >> 10) & 0x3FFu : w & 0x3FFu) : EV;
                     row[j] = static_cast<uint16_t>(v);
                     if (v < EV && in_group[v] >= 0) {
                         total[v] += 1;
@@ -419,6 +432,12 @@ void kernel_main() {
                         }
                     }
                 }
+            }
+        }
+        for (uint32_t t = live[my_rank]; t < TPC * 32; ++t) {  // this chip's pad rows: EV
+            uint16_t* row = row_of(my_rank, t);
+            for (uint32_t j = 0; j < K; ++j) {
+                row[j] = static_cast<uint16_t>(EV);
             }
         }
         const auto vout = TensorAccessor(vout_args, get_arg_val<uint32_t>(RA + 0), U16_TILE);

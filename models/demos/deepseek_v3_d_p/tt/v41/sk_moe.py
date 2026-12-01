@@ -375,6 +375,10 @@ class SkTopk:
             self.gsem_ready, self.gsem_rx = _GSEMS[key]
             max_payload = int(ttnn.get_tt_fabric_max_payload_size_bytes())
             self.PAYLOAD = max(p for p in (4096, 2048) if p <= max_payload)
+            self.packed = ttnn.from_torch(
+                self.packed_table(p), device=self.mesh, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            )
         self.timer = None
         if os.environ.get("V41_SK_TOPK_TIMERS", "0") == "1":  # the out core's phase stamps (route), a page a chip
             import torch
@@ -384,6 +388,23 @@ class SkTopk:
                 layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
             )
+
+    @staticmethod
+    def packed_table(plan):
+        """int32 ``[1, 2 E]``: word e = first virtual id | second (0x3FF: single-homed) << 10 | e's rank in the
+        two-homed placement order << 20, then the order's slots (the replica plan's table, packed for one load)."""
+        import torch
+
+        assert plan.EV < 0x3FF and plan.E < 0x800, (plan.EV, plan.E)
+        rank = [0] * plan.E
+        for i, e in enumerate(plan.order):
+            rank[e] = i
+        words = []
+        for e in range(plan.E):
+            sec = plan.second_v[e]
+            sec = 0x3FF if sec >= 2**31 else sec
+            words.append(plan.first_v[e] | (sec << 10) | (rank[e] << 20))
+        return torch.tensor([words + list(plan.order)], dtype=torch.int32)
 
     def _out_logical(self):
         i = self.NC + 32
@@ -426,7 +447,7 @@ class SkTopk:
                 for _ in range(3)
             ]
             offsets, totals, region = pages
-            rt = [virtual, offsets, totals, region, R._table, R._mask]
+            rt = [virtual, offsets, totals, region, self.packed, R._mask]
             mask_bytes = int(R._mask.shape[-1]) * 4
             ct_dm += [1, cb_route, self.EV, self.EPCV, self.CHIPS, mask_bytes, self.PAYLOAD]
         else:
@@ -464,7 +485,7 @@ class SkTopk:
         ]
         if R is not None:
             p = R._plan
-            route_bytes = 64 + 2 * (rows // _TILE) * X_TILE + (3 * p.E * 4 + 63) // 64 * 64
+            route_bytes = 64 + 2 * (rows // _TILE) * X_TILE + (2 * p.E * 4 + 63) // 64 * 64
             route_bytes += (mask_bytes + 63) // 64 * 64 + p.E * 4 + (p.E + 63) // 64 * 64 + 3 * self.EV * 4
             cbs.append(cb(cb_route, ttnn.uint32, route_bytes))
         make = lambda dm: [
@@ -525,7 +546,7 @@ class SkTopk:
                         ref.extend(ttnn.setup_fabric_connection(me, nb, 0, prog, ol))
                 coord = ttnn.MeshCoordinate(r, c)
                 mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
-        ttnn.generic_op(io + [virtual, offsets, totals, region, R._table, R._mask], mpd)
+        ttnn.generic_op(io + [virtual, offsets, totals, region, self.packed, R._mask], mpd)
         self.calls += 1
         return weights, indices, virtual, (offsets, totals, region)
 
