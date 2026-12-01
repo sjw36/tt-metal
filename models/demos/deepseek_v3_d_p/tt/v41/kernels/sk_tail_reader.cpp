@@ -85,6 +85,7 @@ void kernel_main() {
     constexpr auto res_args = TensorAccessorArgs<PO + 5>();
     constexpr auto post_args = TensorAccessorArgs<res_args.next_compile_time_args_offset()>();
     constexpr auto comb_args = TensorAccessorArgs<post_args.next_compile_time_args_offset()>();
+    constexpr uint32_t POST_SELF = get_compile_time_arg_val(comb_args.next_compile_time_args_offset());
     constexpr uint32_t NS = 4, NJ = 4, NK = NS + 1, NCOEF = NJ * NK;  // hc_post: 4 streams, h first
     constexpr uint32_t K1 = K + 1;
     static_assert((NF * X_TILE) % PAYLOAD == 0, "a peer's slice must be whole packets");
@@ -281,7 +282,8 @@ void kernel_main() {
         if (fin_owner) {
             DataflowBuffer res(cb_res), csrc(cb_csrc), cf(cb_coef);
             res.push_back(NS * TPC);  // the reads above are complete (the barrier before the act tiles)
-            const uint32_t o = get_arg_val<uint32_t>(PA + 3), n_own = get_arg_val<uint32_t>(PA + 4);
+            const uint32_t o = POST_SELF ? 0 : get_arg_val<uint32_t>(PA + 3);
+            const uint32_t n_own = POST_SELF ? 1 : get_arg_val<uint32_t>(PA + 4);
             constexpr uint32_t TILE_U32 = 32 * 32, FACE_U32 = 16 * 16;
             cf.reserve_back(NCOEF);
             const uint32_t cbase = cf.get_write_ptr();
@@ -311,7 +313,7 @@ void kernel_main() {
                 noc_async_write(tile + 2 * FACE_U32 * 4, get_noc_addr(tile + 3 * FACE_U32 * 4), FACE_U32 * 4);
             }
             noc_async_write_barrier();
-            for (uint32_t q = 0; q < n_own; ++q) {
+            for (uint32_t q = 0; q < n_own && !POST_SELF; ++q) {
                 if (q == o) {
                     continue;
                 }
@@ -321,11 +323,13 @@ void kernel_main() {
                 }
             }
             noc_async_write_barrier();
-            for (uint32_t q = 0; q < n_own; ++q) {
+            for (uint32_t q = 0; q < n_own && !POST_SELF; ++q) {
                 const uint32_t qx = get_arg_val<uint32_t>(PA + 5 + 2 * q), qy = get_arg_val<uint32_t>(PA + 6 + 2 * q);
                 noc_semaphore_inc(get_noc_addr(qx, qy, get_semaphore(SEM_COEF)), built);
             }
-            noc_semaphore_wait_min(sem_ptr(SEM_COEF), NCOEF);
+            if (!POST_SELF) {
+                noc_semaphore_wait_min(sem_ptr(SEM_COEF), NCOEF);
+            }
             cf.push_back(NCOEF);
         }
     }

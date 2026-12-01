@@ -137,12 +137,14 @@ class SkMoeTail:
         ct_reader += [int(post is not None), cb_res, cb_coef, cb_csrc, F_TILE]
         for t in post_t:
             ct_reader += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        mode = os.environ.get("V41_SK_POST_MODE", "x")  # timing variants: x, self, nomix
+        ct_reader += [int(mode == "self")]
         ct_writer = [cb_out, cb_sum, cb_y, cb_info, self.TPC, self.NF, self.tp, X_TILE]
         ct_writer += list(ttnn.TensorAccessorArgs(y).get_compile_time_args())
         ct_writer += [int(post is not None), cb_new, F_TILE]
         ct_writer += list(ttnn.TensorAccessorArgs(streams if streams is not None else y).get_compile_time_args())
         ct_compute = [self.TPC, K1, cb_act, cb_score, cb_out, cb_sum, cb_t32, cb_y, self.tp]
-        ct_compute += [int(post is not None), cb_res, cb_coef, cb_h, cb_new]
+        ct_compute += [int(post is not None), cb_res, cb_coef, cb_h, cb_new, int(mode == "nomix")]
 
         def cb(index, fmt, pages, page, cores=None):
             f = ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=page)

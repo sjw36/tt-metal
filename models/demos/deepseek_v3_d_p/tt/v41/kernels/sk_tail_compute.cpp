@@ -43,6 +43,7 @@ void kernel_main() {
     constexpr uint32_t cb_coef = get_compile_time_arg_val(11);
     constexpr uint32_t cb_h = get_compile_time_arg_val(12);
     constexpr uint32_t cb_new = get_compile_time_arg_val(13);
+    constexpr uint32_t POST_NOMIX = get_compile_time_arg_val(14);  // timing only
     if (!is_worker) {
         return;
     }
@@ -124,7 +125,7 @@ void kernel_main() {
         copy_init(cb_res);
         pack_reconfig_data_format(cb_new);
         nw.reserve_back(TPC * NJ);  // unit-major: tile jj * NJ + j
-        for (uint32_t j = 0; j < NJ; ++j) {
+        for (uint32_t j = 0; j < NJ && !POST_NOMIX; ++j) {
             tile_regs_acquire();
             copy_tile(cb_coef, j * NK, COEF);
             reconfig_data_format_srca(cb_coef, cb_h);

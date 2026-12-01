@@ -24,7 +24,7 @@ import struct
 import ttnn
 
 SK_MHC = frozenset(p for p in os.environ.get("V41_SK_MHC", "").split(",") if p)
-assert SK_MHC <= {"split", "sfpu", "norm"}, SK_MHC
+assert SK_MHC <= {"split", "sfpu", "norm", "post"}, SK_MHC  # post
 _KERNELS = "models/demos/deepseek_v3_d_p/tt/v41/kernels"
 _SINKHORN_WRITER = (
     "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/mhc_split_sinkhorn/device/kernels/dataflow/"
