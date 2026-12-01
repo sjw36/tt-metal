@@ -69,14 +69,14 @@ void kernel_main() {
         if constexpr (POST) {  // stream j's tile of column c at page j * NF + c, unit-major as computed
             const auto st = TensorAccessor(new_args, get_arg_val<uint32_t>(6), F_TILE);
             DataflowBuffer nw(cb_new);
+            nw.wait_front(4 * TPC);
             for (uint32_t jj = 0; jj < TPC; ++jj) {
                 for (uint32_t j = 0; j < 4; ++j) {
-                    nw.wait_front(1);
-                    noc_async_write(nw.get_read_ptr(), st.get_noc_addr(j * NF + (j0 + jj) % NF), F_TILE);
-                    noc_async_write_barrier();
-                    nw.pop_front(1);
+                    noc_async_write(nw.get_read_ptr() + (jj * 4 + j) * F_TILE, st.get_noc_addr(j * NF + (j0 + jj) % NF), F_TILE);
                 }
             }
+            noc_async_write_barrier();
+            nw.pop_front(4 * TPC);
         }
     } else {
         noc_semaphore_inc(get_noc_addr(hub_nx, hub_ny, get_semaphore(SEM_PARTS)), TPC);
