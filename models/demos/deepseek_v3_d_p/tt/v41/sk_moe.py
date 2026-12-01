@@ -51,7 +51,8 @@ import os
 import ttnn
 
 SK_MOE = frozenset(p for p in os.environ.get("V41_SK_MOE", "").split(",") if p)
-assert SK_MOE <= {"tail", "topk", "route", "gate", "shared", "rmout", "ep", "epx"}, SK_MOE
+assert SK_MOE <= {"tail", "topk", "route", "gate", "shared", "rmout", "ep", "epx", "rank"}, SK_MOE
+assert "rank" not in SK_MOE or "route" in SK_MOE, "V41_SK_MOE=rank is the route's choice"
 assert "epx" not in SK_MOE or {"ep", "shared"} <= SK_MOE, "V41_SK_MOE=epx: ep's FFN, x from the router (shared)"
 assert "ep" not in SK_MOE or "tail" in SK_MOE, "V41_SK_MOE=ep: the tail sums the partials (tt/v41/sk_ep.py)"
 assert "rmout" not in SK_MOE or "route" in SK_MOE, "V41_SK_MOE=rmout is the route's out core"
@@ -531,6 +532,7 @@ class SkTopk:
         self.gx = grid.x
         self.fold = fold
         self.rmout = "rmout" in SK_MOE if route is not None else False
+        self.rankroute = "rank" in SK_MOE if route is not None else False
         self.rm_out = None
         self.n = self.NC + 32 + 1
         if fold:
@@ -846,6 +848,7 @@ class SkTopk:
             ct_dm += list(ttnn.TensorAccessorArgs(vg).get_compile_time_args())
         else:
             ct_dm += [0, cb_vrm] + list(ttnn.TensorAccessorArgs(weights).get_compile_time_args()) * 2
+        ct_dm += [int(self.rankroute)]  # RANKROUTE, after the rmout arguments
         G = int(self.fold)
         ct_sig = [cb_u, cb_b, G, cb_gp, cb_gc, cb_gsum, cb_grecv, cb_gsend]
         ct_cm = [cb_l, cb_bias, cb_u, cb_b, G, cb_gx, cb_gw, cb_gp, cb_grecv, cb_gc, cb_gsum]
@@ -1104,6 +1107,8 @@ def install_sk_route(v41_moe) -> None:
 
     rg = v41_moe.moe.gate
     assert hasattr(rg, "_plan") and rg.fused, "V41_SK_MOE=route needs V41_EP_REPLICAS with V41_EP_ROUTE_OFFSETS=1"
+    # the rank rule needs both homes in one column (the partner arm)
+    assert "rank" not in SK_MOE or rg._plan.arm == "partner12", f"V41_SK_MOE=rank needs partner12, not {rg._plan.arm}"
     stock = rg._gate
     if stock.__dict__.get("_sk_route") is not None:
         return
