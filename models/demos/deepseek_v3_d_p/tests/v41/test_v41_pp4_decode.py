@@ -759,6 +759,11 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
             logger.info(f"V41_SKA_STAGE_TIME stage {s_i}: {stage_dev[-1]}")
         result["stage_device_s"] = stage_dev
     result["ticks_record"] = ticks
+    if os.environ.get("V41_SK_MOE_TIMERS", "0") == "1":  # the MoE programs' stamps
+        from models.demos.deepseek_v3_d_p.tt.v41 import sk_moe
+
+        result["moe_timers"] = sk_moe.read_timers()
+        logger.info(f"V41_SK_MOE_TIMERS: {len(result['moe_timers'])} pages read")
     result["emerged_s"] = {f"{m},{t}": round(v, 4) for (m, t), v in sorted(emerged.items())}
 
     # medians: the full ticks (every stage busy), a user's interval over steps 4.., the aggregate

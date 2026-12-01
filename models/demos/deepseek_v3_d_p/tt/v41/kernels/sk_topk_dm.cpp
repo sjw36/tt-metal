@@ -134,6 +134,12 @@ void kernel_main() {
     // (V41_SK_MOE=...,fixed): the home fixed per expert (the second home when the expert's position in the layer's
     // order permutation is odd), so the grouping depends on neither the other rows nor the token's slot
     constexpr uint32_t RANKROUTE = get_compile_time_arg_val(vg_args.next_compile_time_args_offset());
+    // V41_SK_MOE=...,wgx: the out core also writes the SP all-gather of the routing
+    // weights' tiles ([2 ROWS, K] bf16 TILE, rank order, columns K.. zero: what SkEpRouted.gather_weights's tilize
+    // and all_gather make), its own tiles sent to the peer beside the index tiles; the address at RA + 16 (the
+    // fabric connection args then at RA + 17); after RANKROUTE
+    constexpr uint32_t WGX = get_compile_time_arg_val(vg_args.next_compile_time_args_offset() + 1);
+    constexpr auto wgt_args = TensorAccessorArgs<vg_args.next_compile_time_args_offset() + 2>();
     constexpr uint32_t SEM_GP = 2, SEM_GOWN = 3, SEM_GX = 4, SEM_GPARTS = 5;
     uint32_t ts[12] = {0};
     uint32_t nts = 0;
@@ -383,6 +389,11 @@ void kernel_main() {
     const uint32_t my_rank = ROUTE ? get_arg_val<uint32_t>(RA + 6) : 0;
     const uint32_t route_l1 = (rt.get_write_ptr() + 63) & ~63u;
     const uint32_t tiles = ROUTE ? route_l1 + my_rank * TPC * U16_TILE : tl.get_write_ptr();
+    // wgx: the weight tiles' area, past the route's (SkTopk's route_bytes adds it), rank h's at h * TPC tiles
+    constexpr uint32_t WT_OFF = H * TPC * U16_TILE + ((2 * E * 4 + 63) & ~63u) + ((MASK_BYTES + 63) & ~63u) +
+                                E * 4 + ((E + 63) & ~63u) + 3 * EV * 4;
+    const uint32_t wt_l1 = (route_l1 + WT_OFF + 63) & ~63u;
+    const uint32_t wtiles = wt_l1 + my_rank * TPC * U16_TILE;
     // the fabric to the SP peer, opened early (route only)
     FabricConnectionManager fabric;
     volatile PACKET_HEADER_TYPE* hdr = nullptr;
@@ -396,7 +407,7 @@ void kernel_main() {
         grx = get_arg_val<uint32_t>(RA + 11);
         me_x = get_arg_val<uint32_t>(RA + 12);
         me_y = get_arg_val<uint32_t>(RA + 13);
-        size_t arg_idx = RA + 14 + (RMOUT ? 2 : 0);
+        size_t arg_idx = RA + 14 + (RMOUT ? 2 : 0) + (WGX ? 1 : 0);
         fabric = FabricConnectionManager::build_from_args<
             FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
         const uint32_t h0 = tl.get_write_ptr() + 2 * U16_TILE + 64;  // two header slots past the scratch
@@ -427,6 +438,11 @@ void kernel_main() {
     for (uint32_t o = 0; o < 2 * U16_TILE; o += MEM_ZEROS_SIZE) {
         noc_async_read(zeros, tiles + o, MEM_ZEROS_SIZE < 2 * U16_TILE - o ? MEM_ZEROS_SIZE : 2 * U16_TILE - o);
     }
+    if constexpr (WGX) {
+        for (uint32_t o = 0; o < TPC * U16_TILE; o += MEM_ZEROS_SIZE) {
+            noc_async_read(zeros, wtiles + o, MEM_ZEROS_SIZE < TPC * U16_TILE - o ? MEM_ZEROS_SIZE : TPC * U16_TILE - o);
+        }
+    }
     noc_async_read_barrier();
     noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_ROW)), 32);
     stamp();  // 1 the rows in
@@ -441,6 +457,13 @@ void kernel_main() {
         volatile tt_l1_ptr uint16_t* d = ti + (p >> 5) * (U16_TILE / 2) + ((r >> 4) * 2) * 256 + (r & 15) * 16;
         for (uint32_t j = 0; j < K; ++j) {
             d[j] = real ? st[r * 32 + 16 + j] : (uint16_t)E;
+        }
+        if constexpr (WGX) {  // every row's weights as the weights page holds them (the tilize's input)
+            volatile tt_l1_ptr uint16_t* w = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(wtiles) +
+                                             (p >> 5) * (U16_TILE / 2) + ((r >> 4) * 2) * 256 + (r & 15) * 16;
+            for (uint32_t j = 0; j < K; ++j) {
+                w[j] = st[r * 32 + j];
+            }
         }
     }
     for (uint32_t t = 0; t < ROWS / 32; ++t) {
@@ -460,6 +483,12 @@ void kernel_main() {
         for (uint32_t off = 0; off < TPC * U16_TILE; off += PAYLOAD) {
             const uint32_t n = TPC * U16_TILE - off < PAYLOAD ? TPC * U16_TILE - off : PAYLOAD;
             send(tiles + off, safe_get_noc_addr(me_x, me_y, tiles + off, 0), n, false);
+        }
+        if constexpr (WGX) {
+            for (uint32_t off = 0; off < TPC * U16_TILE; off += PAYLOAD) {
+                const uint32_t n = TPC * U16_TILE - off < PAYLOAD ? TPC * U16_TILE - off : PAYLOAD;
+                send(wtiles + off, safe_get_noc_addr(me_x, me_y, wtiles + off, 0), n, false);
+            }
         }
         send(0, safe_get_noc_addr(me_x, me_y, grx, 0), 0, true);
         stamp();  // 4 sent
@@ -666,6 +695,12 @@ void kernel_main() {
             }
             for (uint32_t t = 0; t < TPC * 32; ++t) {
                 noc_async_write(rmb.get_write_ptr() + t * 64, vrm.get_noc_addr(t), K * 2);
+            }
+        }
+        if constexpr (WGX) {
+            const auto wgt = TensorAccessor(wgt_args, get_arg_val<uint32_t>(RA + 16), U16_TILE);
+            for (uint32_t t = 0; t < H * TPC; ++t) {
+                noc_async_write(wt_l1 + t * U16_TILE, wgt.get_noc_addr(t), U16_TILE);
             }
         }
         stamp();  // 7 the pages issued

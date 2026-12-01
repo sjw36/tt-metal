@@ -50,6 +50,7 @@ class SkEpFfn(EpFfnDecode):
         self.xh_logical = ttnn.CoreCoord(self.XH % self.gx, self.XH // self.gx)
         assert 2 * self.KT * 16 * 32 * 2 <= self.KT * 2048, "the send and receive areas fit the core's x CB"
         self.XPAYLOAD = min(8192, int(ttnn.get_tt_fabric_max_payload_size_bytes()))
+        self.timer = sk_moe.timer_page(device, "ffn") if sk_moe.MOE_TIMERS else None  # stage-kernel-moe
         if self.epx:
             xh = ttnn.CoreRangeSet([ttnn.CoreRange(self.xh_logical, self.xh_logical)])
             self.gsem_xready = ttnn.create_global_semaphore(device, xh, 0)
@@ -130,6 +131,8 @@ class SkEpFfn(EpFfnDecode):
             + _accessors(xg if epx else wg)
             + [self.XPAYLOAD]
         )
+        wdef = {"defines": [("SKM_TIMER", str(self.timer.buffer_address()))]} if self.timer is not None else {}
+
         def mk(rd, wr, cm):
             return [
                 ttnn.KernelDescriptor(
@@ -145,6 +148,7 @@ class SkEpFfn(EpFfnDecode):
                     compile_time_args=ct,
                     runtime_args=wr,
                     config=ttnn.WriterConfigDescriptor(),
+                    **wdef,
                 ),
                 ttnn.KernelDescriptor(
                     kernel_source=f"{_KERNELS}/sk_ep_compute.cpp",
@@ -231,6 +235,7 @@ class SkEpRouted:
         self.x = None  # epx: the router's gathered x, kept past TtMoe's deallocation (sk_keep_x)
         self.pending = None
         self.calls = 0
+        self.wg_source = None  # V41_SK_MOE=...,wgx: the router's gathered weights
 
     def __getattr__(self, name):
         return getattr(self._pipe, name)
@@ -247,7 +252,7 @@ class SkEpRouted:
         assert g is not None, "V41_SK_MOE=ep: the gathered index tiles (StashRoutingSetup)"
         scores, self.scores = self.scores, None
         assert scores is not None, "V41_SK_MOE=ep: the dispatch's weights"
-        wg = self.gather_weights(scores)
+        wg = self.wg_source() if self.wg_source is not None else self.gather_weights(scores)
         xg, self.x = self.x, None
         if self.ffn.epx:
             assert xg is not None, "V41_SK_MOE=epx: the router's gathered x"

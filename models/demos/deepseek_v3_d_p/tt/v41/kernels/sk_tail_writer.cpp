@@ -17,6 +17,27 @@
 
 constexpr uint32_t SEM_GO = 0, SEM_PARTS = 1, SEM_OWN = 2;
 
+#ifdef SKM_TIMER
+// V41_SK_MOE_TIMERS=1: this core's wall clock at the kernel's start and at its end (any
+// return), two words into a DRAM page (bank 0, SKM_TIMER) a program; the L1 source is a free CB area at the end
+struct SkmTimer {
+    uint32_t l1, t0;
+    bool on;
+    SkmTimer(bool o, uint32_t area) : l1((area + 63) & ~63u), t0(get_timestamp_32b()), on(o) {}
+    ~SkmTimer() {
+        if (!on) {
+            return;
+        }
+        const uint32_t t1 = get_timestamp_32b();
+        volatile tt_l1_ptr uint32_t* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1);
+        w[0] = t0;
+        w[1] = t1;
+        noc_async_write(l1, get_noc_addr_from_bank_id<true>(0, SKM_TIMER), 64);
+        noc_async_write_barrier();
+    }
+};
+#endif
+
 void kernel_main() {
     const uint32_t y_addr = get_arg_val<uint32_t>(0);
     const uint32_t hub_nx = get_arg_val<uint32_t>(1);
@@ -43,6 +64,9 @@ void kernel_main() {
     }
     const auto y = TensorAccessor(y_args, y_addr, X_TILE);
     DataflowBuffer out(cb_out), sum(cb_sum), yb(cb_y), info(cb_info);
+#ifdef SKM_TIMER
+    SkmTimer skm_timer(get_arg_val<uint32_t>(7) != 0, out.get_write_ptr());  // the first final owner
+#endif
     const uint32_t c = j0 / NF;  // every column tile of this worker is chip c's
     const bool fin = c == my_pos;
     for (uint32_t jj = 0; jj < TPC; ++jj) {

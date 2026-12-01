@@ -51,15 +51,21 @@ import os
 import ttnn
 
 SK_MOE = frozenset(p for p in os.environ.get("V41_SK_MOE", "").split(",") if p)
-assert SK_MOE <= {"tail", "topk", "route", "gate", "shared", "rmout", "ep", "epx", "rank", "fixed"}, SK_MOE
+assert SK_MOE <= {"tail", "topk", "route", "gate", "shared", "rmout", "ep", "epx", "rank", "fixed", "wgx"}, SK_MOE
 assert not ({"rank", "fixed"} & SK_MOE) or "route" in SK_MOE, "V41_SK_MOE=rank / fixed is the route's choice"
 assert not {"rank", "fixed"} <= SK_MOE, "V41_SK_MOE: rank or fixed, not both"
+assert "wgx" not in SK_MOE or {"rmout", "ep"} <= SK_MOE, "V41_SK_MOE=wgx: the out core's gathered tiles for ep's FFN"
 assert "epx" not in SK_MOE or {"ep", "shared"} <= SK_MOE, "V41_SK_MOE=epx: ep's FFN, x from the router (shared)"
 assert "ep" not in SK_MOE or "tail" in SK_MOE, "V41_SK_MOE=ep: the tail sums the partials (tt/v41/sk_ep.py)"
 assert "rmout" not in SK_MOE or "route" in SK_MOE, "V41_SK_MOE=rmout is the route's out core"
 assert "shared" not in SK_MOE or {"gate", "tail"} <= SK_MOE, "V41_SK_MOE=shared needs gate and tail"
 assert "gate" not in SK_MOE or "route" in SK_MOE, "V41_SK_MOE=gate is folded into the route's program"
 CHECK = int(os.environ.get("V41_SK_MOE_CHECK", "0"))
+# V41_SK_MOE_TIMERS=1: wall-clock stamps of the MoE's programs, a DRAM page a program a
+# layer (the router's out core: SkTopk's twelve phase stamps; the FFN's core 0 and the tail's first final owner:
+# their writer's start and end), read once after the run by read_timers()
+MOE_TIMERS = os.environ.get("V41_SK_MOE_TIMERS", "0") == "1"
+TIMERS = []  # (kind, mesh id, tensor) in creation order
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_post  # noqa: E402
 
 _KERNELS = "models/demos/deepseek_v3_d_p/tt/v41/kernels"
@@ -67,6 +73,31 @@ _TILE = 32
 X_TILE, F_TILE = 2048, 4096
 _GSEMS = {}  # mesh id -> (gsem_ready, gsem_rx), made once before any capture
 _GSEMS_SP = {}  # mesh id -> (gsem_sp_ready, gsem_sp_rx) on the tail's SP hub (V41_SK_MOE=ep)
+
+
+def timer_page(mesh, kind):
+    """A zeroed page (32 uint32) in DRAM bank 0 of every chip of ``mesh``, registered for :func:`read_timers`."""
+    import torch
+
+    t = ttnn.from_torch(
+        torch.zeros(1, 1, 1, 32, dtype=torch.int32), device=mesh, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+    TIMERS.append((kind, id(mesh), mesh, t))
+    return t
+
+
+def read_timers() -> list:
+    """Every registered page, every chip: ``{kind, mesh, chips: [[32 words] a chip]}``, meshes numbered in order of
+    first use (V41_SK_MOE_TIMERS=1)."""
+    order, out = [], []
+    for kind, mid, mesh, t in TIMERS:
+        if mid not in order:
+            order.append(mid)
+        h = ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0))
+        rows = [[int(v) & 0xFFFFFFFF for v in r] for r in h.reshape(int(h.shape[0]), -1).tolist()]
+        out.append({"kind": kind, "mesh": order.index(mid), "chips": rows})
+    return out
 
 
 class SkMoeTail:
@@ -115,6 +146,7 @@ class SkMoeTail:
         self.compute = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
         )
+        self.timer = timer_page(mesh_device, "tail") if MOE_TIMERS else None
 
     def _node(self, r, c):
         n = self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
@@ -275,9 +307,12 @@ class SkMoeTail:
                         + post_args(i, fin)
                         + (sp_args if ep is not None and i == self.SPI else [])
                     )
-                    wr[cx][cy] = [y.buffer_address(), h.x, h.y, j0, pos, int(worker)] + [
+                    wrow = [y.buffer_address(), h.x, h.y, j0, pos, int(worker)] + [
                         streams.buffer_address() if streams is not None else 0
                     ]
+                    if self.timer is not None:  # V41_SK_MOE_TIMERS: the first final owner stamps
+                        wrow = wrow + [int(fin and i == owners[0])]
+                    wr[cx][cy] = wrow
                     cm[cx][cy] = [int(worker), int(fin)]
                 kernels = [
                     ttnn.KernelDescriptor(
@@ -293,6 +328,7 @@ class SkMoeTail:
                         compile_time_args=ct_writer,
                         runtime_args=wr,
                         config=ttnn.WriterConfigDescriptor(),
+                        **({"defines": [("SKM_TIMER", str(self.timer.buffer_address()))]} if self.timer is not None else {}),
                     ),
                     ttnn.KernelDescriptor(
                         kernel_source=f"{_KERNELS}/sk_tail_compute.cpp",
@@ -535,6 +571,7 @@ class SkTopk:
         self.rmout = "rmout" in SK_MOE if route is not None else False
         # 1 the token's own SP rank's home (rank), 2 a home fixed per expert (fixed), 0 the step's choice
         self.rankroute = (1 if "rank" in SK_MOE else 2 if "fixed" in SK_MOE else 0) if route is not None else 0
+        self.wgx = self.rmout and "wgx" in SK_MOE  # the weights' gathered tiles out
         self.rm_out = None
         self.n = self.NC + 32 + 1
         if fold:
@@ -626,7 +663,9 @@ class SkTopk:
             max_payload = int(ttnn.get_tt_fabric_max_payload_size_bytes())
             self.GPAYLOAD = max(p for p in (4096, 2048) if p <= max_payload)
         self.timer = None
-        if os.environ.get("V41_SK_TOPK_TIMERS", "0") == "1":  # the out core's phase stamps (route), a page a chip
+        if MOE_TIMERS:  # V41_SK_MOE_TIMERS: the same stamps, registered
+            self.timer = timer_page(self.mesh, "topk")
+        elif os.environ.get("V41_SK_TOPK_TIMERS", "0") == "1":  # the out core's phase stamps (route), a page a chip
             import torch
 
             self.timer = ttnn.from_torch(
@@ -851,6 +890,15 @@ class SkTopk:
         else:
             ct_dm += [0, cb_vrm] + list(ttnn.TensorAccessorArgs(weights).get_compile_time_args()) * 2
         ct_dm += [int(self.rankroute)]  # RANKROUTE, after the rmout arguments
+        wgt = None
+        if self.wgx:  # SkEpRouted.gather_weights's output, made by the out core
+            wgt = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, self.sp * rows, self.K]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh,
+                ttnn.DRAM_MEMORY_CONFIG,
+            )
+            ct_dm += [1] + list(ttnn.TensorAccessorArgs(wgt).get_compile_time_args())
+        else:
+            ct_dm += [0] + list(ttnn.TensorAccessorArgs(weights).get_compile_time_args())
         G = int(self.fold)
         ct_sig = [cb_u, cb_b, G, cb_gp, cb_gc, cb_gsum, cb_grecv, cb_gsend]
         ct_cm = [cb_l, cb_bias, cb_u, cb_b, G, cb_gx, cb_gw, cb_gp, cb_grecv, cb_gc, cb_gsum]
@@ -901,6 +949,8 @@ class SkTopk:
             p = R._plan
             route_bytes = 64 + 2 * (rows // _TILE) * X_TILE + (2 * p.E * 4 + 63) // 64 * 64
             route_bytes += (mask_bytes + 63) // 64 * 64 + p.E * 4 + (p.E + 63) // 64 * 64 + 3 * self.EV * 4
+            if self.wgx:  # the weight tiles' area (aligned) after the route's
+                route_bytes += 64 + 2 * (rows // _TILE) * X_TILE
             cbs.append(cb(cb_route, ttnn.uint32, route_bytes))
         make = lambda dm, sig=sig, cm=cm: [
             ttnn.KernelDescriptor(
@@ -963,6 +1013,8 @@ class SkTopk:
                 extra = [t.buffer_address() for t in rt] + [r, pchip, pmesh, int(q > r), gready, grx, out.x, out.y]
                 if self.rmout:  # before the out core's fabric connection arguments
                     extra = extra + [vrm.buffer_address(), vg.buffer_address()]
+                if self.wgx:  # stage-kernel-moe: RA + 16, before the fabric connection arguments
+                    extra = extra + [wgt.buffer_address()]
                 d2 = ttnn.RuntimeArgs()
                 if self.fold:
                     s2, c2 = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
@@ -1025,10 +1077,10 @@ class SkTopk:
                 coord = ttnn.MeshCoordinate(r, c)
                 mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
         gio = [self.gate.weight] if self.fold else []
-        rio = [vrm, vg] if self.rmout else []
+        rio = ([vrm, vg] if self.rmout else []) + ([wgt] if self.wgx else [])
         ttnn.generic_op(io + [virtual, offsets, totals, region, self.packed, R._mask] + gio + sio + rio, mpd)
         if self.rmout:
-            self.rm_out = (vrm, vg)
+            self.rm_out = (vrm, vg, wgt)
         if self.shared is not None:
             self.out = (xg, sp)
         self.calls += 1
@@ -1157,8 +1209,15 @@ def install_sk_route(v41_moe) -> None:
 
         assert isinstance(moe.routing_setup, StashRoutingSetup), type(moe.routing_setup)
         moe.routing_setup.__dict__["gather"] = lambda idx: sk.rm_out[1]
+    if sk.wgx:  # the FFN's gathered weights are the out core's (no tilize, no all_gather)
+        from models.demos.deepseek_v3_d_p.tt.v41.sk_ep import SkEpRouted
+
+        assert isinstance(moe.routed_expert, SkEpRouted), "V41_SK_MOE=wgx: ep's routed expert"
+        moe.routed_expert.wg_source = lambda: sk.rm_out[2]
     stock._sk_route = sk
     gate_note = ", row-major and gathered indices out" if sk.rmout else ""
+    gate_note += ", the gathered weights out (wgx)" if sk.wgx else ""
+    gate_note += ", timers" if sk.timer is not None and MOE_TIMERS else ""
     gate_note += f", the gate folded (KS {sk.KS}, LQ {sk.LQ}, {sk.n} cores)" if fold else ""
     if shared_w is not None:
         gate_note += f", the x exchange and the shared expert (NI {sk.NI}, rows {sk.Y0} to {sk.Y0 + 4})"
