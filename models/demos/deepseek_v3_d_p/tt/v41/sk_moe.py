@@ -51,7 +51,8 @@ import os
 import ttnn
 
 SK_MOE = frozenset(p for p in os.environ.get("V41_SK_MOE", "").split(",") if p)
-assert SK_MOE <= {"tail", "topk", "route", "gate", "shared", "rmout"}, SK_MOE
+assert SK_MOE <= {"tail", "topk", "route", "gate", "shared", "rmout", "ep"}, SK_MOE
+assert "ep" not in SK_MOE or "tail" in SK_MOE, "V41_SK_MOE=ep: the tail sums the partials (tt/v41/sk_ep.py)"
 assert "rmout" not in SK_MOE or "route" in SK_MOE, "V41_SK_MOE=rmout is the route's out core"
 assert "shared" not in SK_MOE or {"gate", "tail"} <= SK_MOE, "V41_SK_MOE=shared needs gate and tail"
 assert "gate" not in SK_MOE or "route" in SK_MOE, "V41_SK_MOE=gate is folded into the route's program"
@@ -62,6 +63,7 @@ _KERNELS = "models/demos/deepseek_v3_d_p/tt/v41/kernels"
 _TILE = 32
 X_TILE, F_TILE = 2048, 4096
 _GSEMS = {}  # mesh id -> (gsem_ready, gsem_rx), made once before any capture
+_GSEMS_SP = {}  # mesh id -> (gsem_sp_ready, gsem_sp_rx) on the tail's SP hub (V41_SK_MOE=ep)
 
 
 class SkMoeTail:
@@ -92,6 +94,21 @@ class SkMoeTail:
                 ttnn.create_global_semaphore(mesh_device, self.hub, 0),
             )
         self.gsem_ready, self.gsem_rx = _GSEMS[key]
+        # V41_SK_MOE=ep (tt/v41/sk_ep.py): the SP hub, the first core past the workers
+        self.ep = "ep" in SK_MOE
+        self.SPI = self.NW + 1
+        assert self.SPI < self.n_cores, (self.NW, self.n_cores)
+        self.sp_logical = ttnn.CoreCoord(self.SPI % self.gx, self.SPI // self.gx)
+        self.sp_core = ttnn.CoreRangeSet([ttnn.CoreRange(self.sp_logical, self.sp_logical)])
+        c0 = ttnn.CoreCoord(0, 0)
+        self.hub_sp = ttnn.CoreRangeSet([ttnn.CoreRange(c0, c0), ttnn.CoreRange(self.sp_logical, self.sp_logical)])
+        if self.ep:
+            if key not in _GSEMS_SP:
+                _GSEMS_SP[key] = (
+                    ttnn.create_global_semaphore(mesh_device, self.sp_core, 0),
+                    ttnn.create_global_semaphore(mesh_device, self.sp_core, 0),
+                )
+            self.gsem_sp_ready, self.gsem_sp_rx = _GSEMS_SP[key]
         self.compute = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
         )
@@ -100,7 +117,7 @@ class SkMoeTail:
         n = self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
         return n, int(n.chip_id), int(n.mesh_id)
 
-    def __call__(self, combine, scores, indices, table, shared, post=None):
+    def __call__(self, combine, scores, indices, table, shared, post=None, ep=None):
         """``combine``: row-major bf16 ``[1, 1, TT, K, H]`` (TT >= 32, the first 32 token rows used); ``scores``
         row-major bf16 ``[.., TT, K]``; ``indices`` row-major uint16, the same; ``table`` this chip's dispatch
         table row, int32 row-major; ``shared`` the shared expert's chip partial, bf16 TILE ``[.., TT, H]`` DRAM.
@@ -109,20 +126,30 @@ class SkMoeTail:
         ``post``: ``(residual, post, comb)`` of the FFN site's ``hc_post`` (``V41_SK_MHC=...,post``):
         then returns ``(y, streams)``, ``streams`` = ``fused_hc_post(y, residual, post, comb, 4)``, fp32 TILE
         ``[1, 1, 32, 4 H / TP]``, built by the final owners as an epilogue."""
-        cs = tuple(int(d) for d in combine.shape)
-        TT, K, H = cs[-3], cs[-2], cs[-1]
-        assert H == self.H and TT >= self.T and all(d == 1 for d in cs[:-3]), cs
-        assert combine.dtype == ttnn.bfloat16 and combine.layout == ttnn.ROW_MAJOR_LAYOUT, (combine.dtype, combine.layout)
-        assert tuple(scores.shape)[-1] == K and scores.dtype == ttnn.bfloat16 and scores.layout == ttnn.ROW_MAJOR_LAYOUT
-        assert tuple(indices.shape)[-1] == K and indices.dtype == ttnn.uint16 and indices.layout == ttnn.ROW_MAJOR_LAYOUT
-        assert table.dtype == ttnn.int32 and table.layout == ttnn.ROW_MAJOR_LAYOUT, (table.dtype, table.layout)
+        if ep is not None:  # V41_SK_MOE=ep: (the chip's partial tile row, the gathered index tiles, the sentinel)
+            ycol, vg, esent = ep
+            assert self.ep, "SkMoeTail(ep=...) needs V41_SK_MOE=...,ep"
+            assert ycol.dtype == ttnn.bfloat16 and ycol.layout == ttnn.TILE_LAYOUT, (ycol.dtype, ycol.layout)
+            assert int(ycol.padded_shape[-1]) == self.H and int(ycol.padded_shape[-2]) == _TILE, tuple(ycol.padded_shape)
+            assert vg.dtype == ttnn.uint16 and vg.layout == ttnn.TILE_LAYOUT, (vg.dtype, vg.layout)
+            assert (int(vg.padded_shape[-2]) // _TILE) % self.mrows == 0, (tuple(vg.padded_shape), self.mrows)
+            combine, scores, indices, table = ycol, ycol, vg, ycol
+            K = 2
+        else:
+            cs = tuple(int(d) for d in combine.shape)
+            TT, K, H = cs[-3], cs[-2], cs[-1]
+            assert H == self.H and TT >= self.T and all(d == 1 for d in cs[:-3]), cs
+            assert combine.dtype == ttnn.bfloat16 and combine.layout == ttnn.ROW_MAJOR_LAYOUT, (combine.dtype, combine.layout)
+            assert tuple(scores.shape)[-1] == K and scores.dtype == ttnn.bfloat16 and scores.layout == ttnn.ROW_MAJOR_LAYOUT
+            assert tuple(indices.shape)[-1] == K and indices.dtype == ttnn.uint16 and indices.layout == ttnn.ROW_MAJOR_LAYOUT
+            assert table.dtype == ttnn.int32 and table.layout == ttnn.ROW_MAJOR_LAYOUT, (table.dtype, table.layout)
         assert shared.dtype == ttnn.bfloat16 and shared.layout == ttnn.TILE_LAYOUT, (shared.dtype, shared.layout)
         assert int(shared.padded_shape[-1]) == H, tuple(shared.padded_shape)
         for t in (combine, scores, indices, table, shared):
             mc = t.memory_config()
             assert not mc.is_sharded() and mc.buffer_type == ttnn.BufferType.DRAM, mc
         K1 = K + 1
-        table_words = int(table.shape[-1])
+        table_words = int(table.shape[-1]) if ep is None else 1
         y = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, 1, _TILE, self.NF * _TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
         )
@@ -157,6 +184,11 @@ class SkMoeTail:
             ct_reader += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         mode = os.environ.get("V41_SK_POST_MODE", "x")  # timing variants: x, self, nomix
         ct_reader += [int(mode == "self")]
+        cb_sps, cb_spr = 11, 12  # V41_SK_MOE=ep: the SP hub's send and receive areas
+        spn = self.noc[self.SPI]
+        gtl = int(indices.padded_shape[-2]) // _TILE // self.mrows if ep is not None else 1
+        ct_reader += [int(ep is not None), spn.x, spn.y, cb_sps, cb_spr, ep[2] if ep is not None else 0, self.mrows, gtl]
+        ct_reader += [self.NT, self.NW]
         ct_writer = [cb_out, cb_sum, cb_y, cb_info, self.TPC, self.NF, self.tp, X_TILE]
         ct_writer += list(ttnn.TensorAccessorArgs(y).get_compile_time_args())
         ct_writer += [int(post is not None), cb_new, F_TILE]
@@ -170,6 +202,8 @@ class SkMoeTail:
 
         bf = ttnn.bfloat16
         scratch = 64 + 2 * _TILE * 64 + (table_words * 4 + 63) // 64 * 64 + self.T * K * self.TPC * 64
+        if ep is not None:  # the index tiles, then the partner's rows of a worker's tiles
+            scratch = max(scratch, 64 + int(indices.padded_shape[-2]) // _TILE * 2048 + self.TPC * 2 * 512)
         cbs = [
             cb(cb_act, bf, K1 * self.TPC, X_TILE),
             cb(cb_score, bf, K1, X_TILE),
@@ -181,8 +215,11 @@ class SkMoeTail:
             cb(cb_y, bf, 2, X_TILE),
             cb(cb_send, bf, (self.tp - 1) * self.NF, X_TILE, self.hub),
             cb(cb_recv, bf, (self.tp - 1) * self.NF, X_TILE, self.hub),
-            cb(cb_hdr, ttnn.uint32, 3, 256, self.hub),
+            cb(cb_hdr, ttnn.uint32, 3, 256, self.hub_sp if ep is not None else self.hub),
         ]
+        if ep is not None:
+            area = self.NT * 2 * 16 * 32  # at most 16 live rows a chip
+            cbs += [cb(cb_sps, bf, 1, area, self.sp_core), cb(cb_spr, bf, 1, area, self.sp_core)]
         if post is not None:
             f32 = ttnn.float32
             cbs += [
@@ -216,6 +253,11 @@ class SkMoeTail:
                     addrs = [res.buffer_address(), pst.buffer_address(), cmb.buffer_address()]
                     return addrs + [owners.index(i), len(owners)] + owner_xy
 
+                if ep is not None:  # the SP hub's: its global semaphores, the partner's fabric node and direction
+                    q = 1 - r
+                    _, pchip, pmesh = self._node(q, col)
+                    sp_args = [ttnn.get_global_semaphore_address(self.gsem_sp_ready)]
+                    sp_args += [ttnn.get_global_semaphore_address(self.gsem_sp_rx), pchip, pmesh, int(q > r)]
                 for i in range(self.n_cores):
                     cx, cy = i % self.gx, i // self.gx
                     worker = 1 <= i <= self.NW
@@ -224,10 +266,11 @@ class SkMoeTail:
                     mn = self.noc[i]
                     rd[cx][cy] = (
                         [combine.buffer_address(), scores.buffer_address(), indices.buffer_address()]
-                        + [table.buffer_address(), shared.buffer_address(), int(i == 0), int(worker), j0, pos]
+                        + [table.buffer_address() if ep is None else r, shared.buffer_address(), int(i == 0), int(worker), j0, pos]
                         + [h.x, h.y, c00.x, c00.y, c11.x, c11.y, gready, grx, mn.x, mn.y]
                         + peers
                         + post_args(i, fin)
+                        + (sp_args if ep is not None and i == self.SPI else [])
                     )
                     wr[cx][cy] = [y.buffer_address(), h.x, h.y, j0, pos, int(worker)] + [
                         streams.buffer_address() if streams is not None else 0
@@ -256,7 +299,8 @@ class SkMoeTail:
                         config=self.compute if post is None else self._post_compute(cb_res, cb_coef),
                     ),
                 ]
-                sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=self.cores, initial_value=0) for s in range(4)]
+                nsem = 7 if ep is not None else 4
+                sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=self.cores, initial_value=0) for s in range(nsem)]
                 prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
                 ref = prog.kernels[0].runtime_args[0][0]
                 for nb_col, has in ((col + 1, pos + 1 < self.tp), (col - 1, pos > 0)):
@@ -264,8 +308,19 @@ class SkMoeTail:
                     if has:
                         nb, _, _ = self._node(r, nb_col)
                         ref.extend(ttnn.setup_fabric_connection(me, nb, 0, prog, ttnn.CoreCoord(0, 0)))
+                if ep is not None:  # the SP hub's fabric connection to its partner (forward if the partner's row is after)
+                    sref = prog.kernels[0].runtime_args[self.sp_logical.x][self.sp_logical.y]
+                    for has in (1 - r > r, 1 - r < r):
+                        sref.append(int(has))
+                        if has:
+                            nb, _, _ = self._node(1 - r, col)
+                            sref.extend(ttnn.setup_fabric_connection(me, nb, 0, prog, self.sp_logical))
                 coord = ttnn.MeshCoordinate(r, col)
                 mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+        if ep is not None:
+            io = [combine, indices, shared] + ([res, pst, cmb] if post is not None else [])
+            ttnn.generic_op(io + ([y, streams] if post is not None else [y]), mpd)
+            return (y, streams) if post is not None else y
         if post is not None:
             ttnn.generic_op([combine, scores, indices, table, shared, res, pst, cmb, y, streams], mpd)
             return y, streams
@@ -371,6 +426,8 @@ class SkTailReduce:
         self.pending_ref = None
         self.calls = 0
         self.sk = SkMoeTail(mesh_device, int(mesh_device.shape[1]), hidden)
+        self.ep = None  # V41_SK_MOE=ep: the SkEpRouted whose partial this tail sums (tt/v41/sk_ep.py link_sk_ep)
+        self.ep_esent = 0
 
     def __getattr__(self, name):
         return getattr(self._reduce, name)
@@ -386,16 +443,24 @@ class SkTailReduce:
             s2 = ttnn.to_memory_config(shared, ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(shared)
             shared = s2
-        idx = indices if indices.dtype == ttnn.uint16 else ttnn.typecast(indices, ttnn.uint16)
+        ep = None
+        if self.ep is not None:  # V41_SK_MOE=ep: the routed expert's partial and its gathered index tiles
+            (ycol, vg), self.ep.pending = self.ep.pending, None
+            ep = (ycol, vg, self.ep_esent)
+            idx = indices
+        else:
+            idx = indices if indices.dtype == ttnn.uint16 else ttnn.typecast(indices, ttnn.uint16)
         offered = sk_post.claim()  # the FFN site's hc_post as the epilogue
         if offered is not None:
-            y, streams = self.sk(combine_output, weights, idx, expert_dispatch_table, shared, post=offered)
+            y, streams = self.sk(combine_output, weights, idx, expert_dispatch_table, shared, post=offered, ep=ep)
             sk_post.deliver(streams)
             if self.checking():
                 sk_post.check("tail", y, offered, streams)
         else:
-            y = self.sk(combine_output, weights, idx, expert_dispatch_table, shared)
-        if self.checking():
+            y = self.sk(combine_output, weights, idx, expert_dispatch_table, shared, ep=ep)
+        if ep is not None:
+            ttnn.deallocate(ep[1])
+        if self.checking() and ep is None:
             self._check(y, combine_output, weights, indices, expert_dispatch_table)
         self.calls += 1
         ttnn.deallocate(shared)

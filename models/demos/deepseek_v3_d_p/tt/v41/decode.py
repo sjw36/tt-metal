@@ -225,6 +225,10 @@ class TtV41Decoder:
         # pipe reads the virtual experts' weights)
         if moe_c1.EP_FFN_READER == "pipe":
             moe_c1.install_pipe_ffn(moe)
+            if "ep" in sk_moe.SK_MOE:  # the weighted partial, built on the pipe's L1
+                from models.demos.deepseek_v3_d_p.tt.v41 import sk_ep
+
+                sk_ep.install_sk_ep(moe)
         # the MoE's reduce, V41_DECODE_PCR_SPLIT and
         # V41_DECODE_MOE_RS (tt/v41/moe_reduce.py; nothing installed at their defaults)
         assert not DECODE_TAIL or (moe_reduce.PCR_SPLIT == 1 and moe_reduce.MOE_RS == "legacy"), "the tail has its own"
@@ -232,6 +236,10 @@ class TtV41Decoder:
         # tt/v41/sk_moe.py: the tail as one program a chip, over every switch above
         if "tail" in sk_moe.SK_MOE:
             sk_moe.install_sk_moe_tail(moe)
+        if "ep" in sk_moe.SK_MOE:
+            from models.demos.deepseek_v3_d_p.tt.v41 import sk_ep
+
+            sk_ep.link_sk_ep(moe)
         if "route" in sk_moe.SK_MOE:
             sk_moe.install_sk_route(moe)
         elif "topk" in sk_moe.SK_MOE:
