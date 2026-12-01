@@ -51,8 +51,9 @@ import os
 import ttnn
 
 SK_MOE = frozenset(p for p in os.environ.get("V41_SK_MOE", "").split(",") if p)
-assert SK_MOE <= {"tail", "topk", "route", "gate", "shared", "rmout", "ep", "epx", "rank"}, SK_MOE
-assert "rank" not in SK_MOE or "route" in SK_MOE, "V41_SK_MOE=rank is the route's choice"
+assert SK_MOE <= {"tail", "topk", "route", "gate", "shared", "rmout", "ep", "epx", "rank", "fixed"}, SK_MOE
+assert not ({"rank", "fixed"} & SK_MOE) or "route" in SK_MOE, "V41_SK_MOE=rank / fixed is the route's choice"
+assert not {"rank", "fixed"} <= SK_MOE, "V41_SK_MOE: rank or fixed, not both"
 assert "epx" not in SK_MOE or {"ep", "shared"} <= SK_MOE, "V41_SK_MOE=epx: ep's FFN, x from the router (shared)"
 assert "ep" not in SK_MOE or "tail" in SK_MOE, "V41_SK_MOE=ep: the tail sums the partials (tt/v41/sk_ep.py)"
 assert "rmout" not in SK_MOE or "route" in SK_MOE, "V41_SK_MOE=rmout is the route's out core"
@@ -532,7 +533,8 @@ class SkTopk:
         self.gx = grid.x
         self.fold = fold
         self.rmout = "rmout" in SK_MOE if route is not None else False
-        self.rankroute = "rank" in SK_MOE if route is not None else False
+        # 1 the token's own SP rank's home (rank), 2 a home fixed per expert (fixed), 0 the step's choice
+        self.rankroute = (1 if "rank" in SK_MOE else 2 if "fixed" in SK_MOE else 0) if route is not None else 0
         self.rm_out = None
         self.n = self.NC + 32 + 1
         if fold:

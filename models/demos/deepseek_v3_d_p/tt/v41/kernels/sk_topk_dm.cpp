@@ -130,7 +130,9 @@ void kernel_main() {
     constexpr auto vg_args = TensorAccessorArgs<vrm_args.next_compile_time_args_offset()>();
     // V41_SK_MOE=...,rank: a two-homed expert's home is the one on the token's own SP rank (the partner
     // arm keeps both homes in one column: stage chip = column * 2 + SP row), not the step's load choice, so which
-    // chip computes a token's expert depends on that token alone
+    // chip computes a token's expert depends on that token alone; but on its SP rank too. RANKROUTE 2
+    // (V41_SK_MOE=...,fixed): the home fixed per expert (the second home when the expert's position in the layer's
+    // order permutation is odd), so the grouping depends on neither the other rows nor the token's slot
     constexpr uint32_t RANKROUTE = get_compile_time_arg_val(vg_args.next_compile_time_args_offset());
     constexpr uint32_t SEM_GP = 2, SEM_GOWN = 3, SEM_GX = 4, SEM_GPARTS = 5;
     uint32_t ts[12] = {0};
@@ -591,7 +593,11 @@ void kernel_main() {
                     if constexpr (RANKROUTE) {
                         if (e < E && ((w >> 10) & 0x3FFu) != 0x3FFu) {
                             const uint32_t va = w & 0x3FFu;
-                            v = (((va / EPCV) & 1u) == h) ? va : (w >> 10) & 0x3FFu;
+                            if constexpr (RANKROUTE == 2) {
+                                v = ((w >> 20) & 1u) ? (w >> 10) & 0x3FFu : va;
+                            } else {
+                                v = (((va / EPCV) & 1u) == h) ? va : (w >> 10) & 0x3FFu;
+                            }
                         }
                     }
                     row[j] = static_cast<uint16_t>(v);
