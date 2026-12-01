@@ -274,13 +274,15 @@ void kernel_main() {
     if constexpr (TP > 1) {
         fabric.close();
     }
+    stamp(4);
     if (timer_addr != 0) {
-        // the stamps, cycles from this kernel's start: partials in, own sum out, exchange done, coefficient done
+        // the stamps, cycles from this kernel's start: partials in, own sum out, exchange done, coefficient done,
+        // the reader's end
         volatile tt_l1_ptr uint32_t* out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_hdr) + 640);
-        for (uint32_t i = 0; i < 4; ++i) {
+        for (uint32_t i = 0; i < 5; ++i) {
             out[i] = stamps[i];
         }
-        noc_async_write(get_write_ptr(cb_hdr) + 640, get_noc_addr_from_bank_id<true>(0, timer_addr), 16);
+        noc_async_write(get_write_ptr(cb_hdr) + 640, get_noc_addr_from_bank_id<true>(0, timer_addr), 20);
         noc_async_write_barrier();
     }
     noc_async_atomic_barrier();

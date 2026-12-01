@@ -151,6 +151,17 @@ def test_sk_split_norm(mesh_device, device_params):
 
         return f
 
+    # the hub's stamps (cycles: partials in, own sum out, exchange done, coefficient done, reader end), median of 5
+    for name, kw in (("split", {}), ("split_norm", {"norm": (gamma, eps)})):
+        skt = SkSplit(site, sfpu=False, timers=True, **kw)
+        rows = []
+        for _ in range(5):
+            o = skt(x, p) if kw else skt(x)
+            ttnn.synchronize_device(sub)
+            rows.append([ttnn.to_torch(d).reshape(-1)[:5].tolist() for d in ttnn.get_device_tensors(skt.timer)])
+        result[f"stamps_{name}"] = rows[-1]
+        logger.info(f"V41_SK_STAMPS {name} {rows[-1]}")
+
     for rep in range(2):
         result[f"sk_split_{rep}"] = _trace_us(sub, run(sk, x), calls, replays)
         result[f"sk_split_norm_{rep}"] = _trace_us(sub, run(skn, x, p), calls, replays)
