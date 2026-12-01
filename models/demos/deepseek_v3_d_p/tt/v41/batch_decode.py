@@ -65,6 +65,8 @@ from models.demos.deepseek_v3_d_p.tt.v41 import sk_post
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_check
 from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import SK_MHC, take_prenormed, take_qdq
 from models.demos.deepseek_v3_d_p.tt.v41.sk_attn import SK_ATTN, sk_out_for, sk_qkv_for
+from models.demos.deepseek_v3_d_p.tt.v41.ska_index import score_rr, topk_rows
+from models.demos.deepseek_v3_d_p.tt.v41.indexer import INDEX_ORDER as _SKA_INDEX_ORDER
 from models.demos.deepseek_v3_d_p.tt.v41.qdq import fp4_e4m3_qdq, fp8_qdq
 from models.demos.deepseek_v3_d_p.tt.v41.rope import RopeTables, cos_sin
 from models.demos.deepseek_v3_d_p.tt.v41.transformer import TtV41Transformer
@@ -106,7 +108,9 @@ assert _SOURCE_BATCH in ("user", "users"), _SOURCE_BATCH
 SOURCE_BATCH = _SOURCE_BATCH == "users"
 
 
-def select_source_users(indexer: TtV41Indexer, scores: list, mask, pins: DecodePins, k: int, seg_bound: bool):
+def select_source_users(
+    indexer: TtV41Indexer, scores: list, mask, pins: DecodePins, k: int, seg_bound: bool, bounded: bool = False
+):
     """V41_DECODE_SOURCE_BATCH=users: the candidate source's selection for users 0 .. len(scores) - 1 in one chain.
     ``scores[u]``: user u's score ``[1, 1, ROWS, W]`` bf16 row-major (all tile rows against user u's keys, row u its
     own; deallocated here); ``mask`` the step's additive ``[1, 1, ROWS, W]`` mask of the source's ratio; ``pins`` the
@@ -127,6 +131,11 @@ def select_source_users(indexer: TtV41Indexer, scores: list, mask, pins: DecodeP
     if len(rows) > 1:
         for r in rows:
             ttnn.deallocate(r)
+    if bounded:
+        # V41_SK_ATTN=...,imask: no additive mask; the selection's
+        # kernels bound each row at its pin instead (segment_max's bound, gather_runs' per-row pins), the masked
+        # score's -inf past each row's newest element written by them: every active row's selection bit for bit
+        return indexer.select(score, pins, 0, k, None, bounded=True, seg_bound=seg_bound)
     score = ttnn.to_layout(ttnn.add(ttnn.to_layout(score, ttnn.TILE_LAYOUT), mask), ttnn.ROW_MAJOR_LAYOUT)
     return indexer.select(score, pins, 0, k, None, seg_bound=seg_bound)
 
@@ -143,6 +152,24 @@ def _dram_rows(t) -> bool:
 
 
 _INDEX_ROWS_SEEN: set = set()
+_SKA_ITOPK_SEEN: set = set()  # V41_SK_ATTN=...,itopk: said once a source
+_SKA_ISCORE_SEEN: set = set()  # V41_SK_ATTN=...,iscore: said once a source
+_SKA_IMASK_SEEN: set = set()  # V41_SK_ATTN=...,imask: said once a source
+
+
+def _ska_score(q, k, w, cap: int, u: int, config, bounded_score: dict, source: int):
+    """``indexer_score_dsa`` as ``_index`` calls it; with ``V41_SK_ATTN=...,iscore`` and a bound
+    the same program with its k units dealt round-robin over the cores
+    (``ska_index.score_rr``), every written score bit-identical."""
+    if "iscore" in SK_ATTN and bounded_score and q.dtype == ttnn.bfloat16 and k.dtype in (ttnn.bfloat16, ttnn.bfloat8_b):
+        if source not in _SKA_ISCORE_SEEN:
+            _SKA_ISCORE_SEEN.add(source)
+            print(f"V41_SK_ATTN iscore source {source}: the bounded score dealt round-robin")
+        kc = min(256, cap + 32)
+        return score_rr(q, k, w, cap, u, bounded_score["kv_len_tensor"], bounded_score["kv_len_offset"], kc)
+    return ttnn.experimental.indexer_score_dsa(
+        q, k, w, chunk_start_idx=cap, seq_shard_axes=[], program_config=config, cache_batch_idx=u, **bounded_score
+    )
 
 
 def _fusable(layer: int, window, compressed) -> bool:
@@ -1531,25 +1558,24 @@ class TtV41BatchDecoder(TtV41Decoder):
                 length = ttnn.slice(pins.newest, [0, 0, 0, u], [1, 1, 1, u + 1]) if bound else None
                 bounded_score = {"kv_len_tensor": length, "kv_len_offset": 1} if score_bound else {}
                 scores.append(
-                    ttnn.experimental.indexer_score_dsa(
-                        q,
-                        k,
-                        w,
-                        chunk_start_idx=cap,
-                        seq_shard_axes=[],
-                        program_config=config,
-                        cache_batch_idx=u,
-                        **bounded_score,
-                    )
+                    _ska_score(q, k, w, cap, u, config, bounded_score, source)
                 )
-            mask = masks[cfg.compress_ratio(source)]
-            topk, blocks = select_source_users(indexer, scores, mask, pins, cfg.INDEX_TOPK, score_bound)
+            imask = "imask" in SK_ATTN and score_bound
+            if imask and source not in _SKA_IMASK_SEEN:
+                _SKA_IMASK_SEEN.add(source)
+                print(f"V41_SK_ATTN imask source {source}: the batched selection without the additive mask")
+            mask = None if imask else masks[cfg.compress_ratio(source)]
+            topk, blocks = select_source_users(indexer, scores, mask, pins, cfg.INDEX_TOPK, score_bound, imask)
             for u in range(self.users):
                 published[u] = blocks
             if self.users < ROWS:
                 mine = ttnn.slice(topk, [0, 0, 0, 0], [1, 1, self.users, topk.shape[3]])
                 return ttnn.concat([mine, self.pad_topk], dim=2), published
             return topk, published
+        # V41_SK_ATTN=...,itopk: a dense source's bounded, unmasked
+        # selections in ONE top-k program (tt/v41/ska_index.py topk_rows): row u of user u's score under user u's
+        # bound, each row the per-user call's row u bit for bit by construction
+        row_scores, row_lengths = [], []
         for u in range(self.users):
             if batched is not None:
                 parts.append(batched[u])
@@ -1596,23 +1622,32 @@ class TtV41BatchDecoder(TtV41Decoder):
             unmasked = score_bound and not in_superblocks and self.index_mask == "drop"
             # every row sees every key (the causal window starts past the slot's rows); the mask then hides the
             # rows past each user's visible count, and the pad tile
-            score = ttnn.experimental.indexer_score_dsa(
-                q,
-                k,
-                w,
-                chunk_start_idx=cap,
-                seq_shard_axes=[],
-                program_config=config,
-                cache_batch_idx=u,
-                **bounded_score,
-            )
+            score = _ska_score(q, k, w, cap, u, config, bounded_score, source)
             if not unmasked:
                 mask = masks[cfg.compress_ratio(source)]
                 score = ttnn.to_layout(ttnn.add(ttnn.to_layout(score, ttnn.TILE_LAYOUT), mask), ttnn.ROW_MAJOR_LAYOUT)
+            if (
+                "itopk" in SK_ATTN
+                and unmasked
+                and length is not None
+                and not indexer.is_candidate_source
+                and not indexer.uses_candidates
+            ):
+                row_scores.append(score)
+                row_lengths.append(length)
+                continue
             topk, blocks = indexer.select(score, pins, 0, cfg.INDEX_TOPK, mine, length=length, seg_bound=seg_bound)
             if published is not None:
                 published[u] = blocks
             parts.append(ttnn.slice(topk, [0, 0, u, 0], [1, 1, u + 1, topk.shape[3]]))
+        if row_scores:
+            assert not parts and len(row_scores) == self.users, (len(parts), len(row_scores))
+            if source not in _SKA_ITOPK_SEEN:
+                _SKA_ITOPK_SEEN.add(source)
+                print(f"V41_SK_ATTN itopk source {source}: {self.users} users in one top-k program")
+            parts.append(topk_rows(row_scores, row_lengths, cfg.INDEX_TOPK, _SKA_INDEX_ORDER))
+            for s in row_scores:
+                ttnn.deallocate(s)
         if self.users < ROWS:
             parts.append(self.pad_topk)
         return ttnn.concat(parts, dim=2), published

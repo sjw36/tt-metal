@@ -154,6 +154,10 @@ assert CARRY in ("turn", "paired"), f"V41_PP4_CARRY must be turn or paired, not 
 PREP0 = os.environ.get("V41_PP4_PREP0", "after_read")
 assert PREP0 in ("after_read", "early"), f"V41_PP4_PREP0 must be after_read or early, not {PREP0!r}"
 TICK = os.environ.get("V41_PP4_TICK", "barrier")
+# V41_SKA_STAGE_TIME=<n>: after the measured ticks, each stage's last
+# prepared capture (microbatch 0's decoder) replayed alone <n> times, each replay synchronized: the stage's own device
+# step without the pipeline or the host loop (result["stage_device_s"]: min and median a stage). Off when unset.
+SKA_STAGE_TIME = int(os.environ.get("V41_SKA_STAGE_TIME", "0"))
 assert TICK in ("barrier", "queued"), f"V41_PP4_TICK must be barrier or queued, not {TICK!r}"
 assert not (TICK == "queued" and CARRY == "paired"), "V41_PP4_TICK=queued carries in turn on the devices"
 TRACE_REGION_MB = int(os.environ.get("V41_PP4_TRACE_REGION_MB", TRACE_REGION // (1024 * 1024)))
@@ -733,6 +737,27 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
     for mesh in meshes:
         ttnn.synchronize_device(mesh)
     result["overlap_s"] = round(time.perf_counter() - start, 4)
+    if SKA_STAGE_TIME and SCHEDULE == "microbatch":
+        stage_dev = []
+        for s_i, dec in enumerate(groups[0]):
+            cap = dec.captures[dec.prepared_variant]
+            ttnn.synchronize_device(dec.mesh_device)
+            times = []
+            for _ in range(SKA_STAGE_TIME):
+                t0 = time.perf_counter()
+                cap.controller.replay(blocking=False)
+                ttnn.synchronize_device(dec.mesh_device)
+                times.append(time.perf_counter() - t0)
+            stage_dev.append(
+                {
+                    "stage": s_i,
+                    "variant": dec.prepared_variant,
+                    "min_s": round(min(times), 5),
+                    "median_s": round(sorted(times)[len(times) // 2], 5),
+                }
+            )
+            logger.info(f"V41_SKA_STAGE_TIME stage {s_i}: {stage_dev[-1]}")
+        result["stage_device_s"] = stage_dev
     result["ticks_record"] = ticks
     result["emerged_s"] = {f"{m},{t}": round(v, 4) for (m, t), v in sorted(emerged.items())}
 

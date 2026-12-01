@@ -36,7 +36,10 @@ import ttnn
 from loguru import logger
 
 SK_ATTN = frozenset(p for p in os.environ.get("V41_SK_ATTN", "").split(",") if p)
-assert SK_ATTN <= {"qkv", "o"}, SK_ATTN
+# itopk: read by batch_decode._index (tt/v41/ska_index.py)
+# iscore: read by batch_decode._index (ska_index.score_rr)
+# imask: read by batch_decode._index (select_source_users)
+assert SK_ATTN <= {"qkv", "o", "itopk", "iscore", "imask"}, SK_ATTN
 _KERNELS = "models/demos/deepseek_v3_d_p/tt/v41/kernels"
 _TILE = 32
 X_TILE, W_TILE, F_TILE = 2048, 1088, 4096  # bf16, bfp8, fp32 tiles

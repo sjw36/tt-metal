@@ -17,6 +17,8 @@
 // gathered run past the row's newest element e = pin_base + pin[0] + i (pin the per-chip query_first page, i the row:
 // the rows the query may not see) are written -inf, so an unmasked score (the kernel's output without the additive
 // visibility mask) gathers as the masked one did. BOUND = 0: as before (the pin accessor args are a placeholder).
+// BOUND = 2 (V41_SK_ATTN=...,imask): the decode tile's per-row pin
+// page instead ([1, 1, 1, P], P <= 32 entries): row i's newest element is pin[i], the sentinel pinning nothing.
 //
 // compile_time_args = [cb_scratch, RUN_BYTES, K, SEG_BYTES, BOUND, TensorAccessorArgs(src)...,
 //                      TensorAccessorArgs(ids)..., TensorAccessorArgs(out)..., TensorAccessorArgs(pin)...]
@@ -42,7 +44,9 @@ void kernel_main() {
     constexpr uint32_t RUN_BYTES = get_compile_time_arg_val(1);
     constexpr uint32_t K = get_compile_time_arg_val(2);
     constexpr uint32_t SEG_BYTES = get_compile_time_arg_val(3);  // a multiple of 64
-    constexpr bool BOUND = get_compile_time_arg_val(4) != 0;
+    constexpr uint32_t BOUND_MODE = get_compile_time_arg_val(4);  // 0 none, 1 query_first page, 2 per-row page
+    constexpr bool BOUND = BOUND_MODE != 0;
+    constexpr uint32_t PIN_BYTES = BOUND_MODE == 2 ? 128 : 64;  // the pin page's L1 slot
     constexpr auto src_args = TensorAccessorArgs<5>();
     constexpr auto ids_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
     constexpr auto out_args = TensorAccessorArgs<ids_args.next_compile_time_args_offset()>();
@@ -57,15 +61,15 @@ void kernel_main() {
     const auto ids = TensorAccessor(ids_args, ids_addr);
     const auto out = TensorAccessor(out_args, out_addr);
 
-    // scratch (64-byte aligned): pin page (64) | segment (SEG_BYTES) | output row (K * RUN_BYTES) | ids row (K * 4) |
+    // scratch (64-byte aligned): pin page (PIN_BYTES) | segment (SEG_BYTES) | output row (K * RUN_BYTES) | ids row (K * 4) |
     // order (K * 4)
     DataflowBuffer scratch(cb_scratch);
     const uint32_t pin_l1 = (scratch.get_write_ptr() + 63) & ~63u;
-    const uint32_t seg_l1 = pin_l1 + 64;
+    const uint32_t seg_l1 = pin_l1 + PIN_BYTES;
     uint32_t query_first = 0;
     if constexpr (BOUND) {
         const auto pin = TensorAccessor(pin_args, pin_addr);
-        noc_async_read(pin.get_noc_addr(0, 0), pin_l1, 32);
+        noc_async_read(pin.get_noc_addr(0, 0), pin_l1, BOUND_MODE == 2 ? 128 : 32);
         noc_async_read_barrier();
         query_first = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pin_l1);
     }
@@ -79,7 +83,9 @@ void kernel_main() {
     const uint32_t segs = (row_bytes + SEG_BYTES - 1) / SEG_BYTES;  // <= MAX_SEGS (checked by the host)
     uint32_t bucket[MAX_SEGS + 1];
     for (uint32_t row = row_start; row < row_start + row_count; ++row) {
-        const uint32_t newest = pin_base + query_first + row;  // the row's newest visible element (BOUND)
+        // the row's newest visible element (BOUND)
+        const uint32_t newest = BOUND_MODE == 2 ? reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pin_l1)[row]
+                                                : pin_base + query_first + row;
         noc_async_read(ids.get_noc_addr(row, 0), ids_l1, K * 4);
         const uint64_t row_noc = src.get_noc_addr(row, 0);
         noc_async_write_barrier();  // the previous row's output has left L1

@@ -171,8 +171,11 @@ def gather_runs(x, ids, run: int, pin=None, pin_base: int = 0):
     _check_row_major(ids, ttnn.uint32, "gather_runs ids")
     rows, width, k = x.shape[2], x.shape[3], ids.shape[3]
     assert ids.shape[2] == rows and width % 32 == 0
-    if pin is not None:
-        assert _pin_rows(pin, rows) == 0, "gather_runs bounds by the per-chip query_first page"
+    # V41_SK_ATTN=...,imask: a per-row pin page (the decode tile's
+    # newest rows, at most 32 entries, pin_base 0) bounds row i at pin[i] (bound mode 2)
+    per_row = pin is not None and _pin_rows(pin, rows) != 0
+    assert not per_row or (pin_base == 0 and pin.shape[3] <= 32), (tuple(pin.shape), pin_base)
+    mode = 0 if pin is None else (2 if per_row else 1)
     run_bytes = run * 2
     assert -(-width * 2 // GATHER_SEGMENT_BYTES) <= GATHER_MAX_SEGMENTS, f"row width {width} is too wide"
     device = x.device()
@@ -187,7 +190,7 @@ def gather_runs(x, ids, run: int, pin=None, pin_base: int = 0):
         + ttnn.TensorAccessorArgs(out).get_compile_time_args()
         + ttnn.TensorAccessorArgs(ids if pin is None else pin).get_compile_time_args()  # unbounded: a placeholder
     )
-    scratch = 64 + 64 + GATHER_SEGMENT_BYTES + k * run_bytes + 2 * k * 4  # the pin page first
+    scratch = 64 + (128 if mode == 2 else 64) + GATHER_SEGMENT_BYTES + k * run_bytes + 2 * k * 4  # the pin page first
     kernels = []
     for risc, config in enumerate((ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())):
         args = ttnn.RuntimeArgs()
@@ -208,7 +211,7 @@ def gather_runs(x, ids, run: int, pin=None, pin_base: int = 0):
             ttnn.KernelDescriptor(
                 kernel_source=f"{_KERNEL_DIR}/gather_runs.cpp",
                 core_ranges=cores,
-                compile_time_args=[risc, run_bytes, k, GATHER_SEGMENT_BYTES, int(pin is not None)] + accessors,
+                compile_time_args=[risc, run_bytes, k, GATHER_SEGMENT_BYTES, mode] + accessors,
                 runtime_args=args,
                 config=config,
             )
