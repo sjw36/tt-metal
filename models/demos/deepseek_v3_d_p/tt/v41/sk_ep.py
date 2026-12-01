@@ -277,9 +277,10 @@ class _CaptureScores:
         if self._routed.ffn.epx:  # no dispatch; the FFN reads x itself (TtMoe frees this placeholder)
             self._routed.x = x
             mesh = self._routed.mesh
-            return ttnn.allocate_tensor_on_device(
+            tiny = lambda: ttnn.allocate_tensor_on_device(  # noqa: E731
                 ttnn.Shape([1, 1, _TILE, _TILE]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
-            ), None
+            )
+            return tiny(), tiny()  # the buffer and the metadata placeholders (TtMoe logs their shapes)
         return self._dispatch(x, scores, *args, **kwargs)
 
 
