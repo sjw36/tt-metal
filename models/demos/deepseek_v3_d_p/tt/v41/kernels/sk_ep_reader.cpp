@@ -244,7 +244,10 @@ void kernel_main() {
                     }
                 }
             }
-            const uint32_t seg = L * 32, total = KT * 2 * seg;
+            // a face segment of an even number of rows (a 64-byte multiple). A DRAM read lands at an L1
+            // address aligned like its source modulo 64, so a 32-byte stride (L odd, as at one user a rank) put every
+            // other face's rows 32 bytes off; the extra row (L odd) is a pad token's x row, which no expert weights
+            const uint32_t seg = ((L + 1) & ~1u) * 32, total = KT * 2 * seg;
             const uint32_t send_l1 = xb.get_write_ptr(), recv_l1 = send_l1 + KT * 2 * 16 * 32;
             const auto xgA = TensorAccessor(xg_args, xg_addr, X_TILE);
             for (uint32_t c = 0; c < KT; ++c) {

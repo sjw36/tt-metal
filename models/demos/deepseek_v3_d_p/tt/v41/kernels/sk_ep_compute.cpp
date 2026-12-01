@@ -194,23 +194,37 @@ void kernel_main() {
             }
             tile_regs_commit();
             tile_regs_wait();
+            // every pass packs the fp32 partial to cb_acc, and the last one then reads it back through SrcA
+            // (TF32) before the bf16 pack, as a later pass would. A token's partial is then the same whatever passes
+            // of other tokens' experts this chip runs after its own last one (a zero-weight pass adds 0 to the TF32
+            // read-back, which is idempotent): it no longer depends on the other rows of the call
+            pack_reconfig_data_format(cb_acc);
+            acc.reserve_back(nd_count);
+            for (uint32_t j = 0; j < nd_count; ++j) {
+                pack_tile(j, cb_acc);
+            }
+            acc.push_back(nd_count);
+            tile_regs_release();
+            if (p > 0) {
+                acc.pop_front(nd_count);
+            }
             if (p + 1 == n_pass) {
+                acc.wait_front(nd_count);
+                tile_regs_acquire();
+                reconfig_data_format_srca(cb_acc);
+                copy_init(cb_acc);
+                for (uint32_t j = 0; j < nd_count; ++j) {
+                    copy_tile(cb_acc, j, j);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
                 pack_reconfig_data_format(cb_out);  // bf16, the chip's partial tile row
                 out.reserve_back(nd_count);
                 for (uint32_t j = 0; j < nd_count; ++j) {
                     pack_tile(j, cb_out);
                 }
                 out.push_back(nd_count);
-            } else {
-                pack_reconfig_data_format(cb_acc);
-                acc.reserve_back(nd_count);
-                for (uint32_t j = 0; j < nd_count; ++j) {
-                    pack_tile(j, cb_acc);
-                }
-                acc.push_back(nd_count);
-            }
-            tile_regs_release();
-            if (p > 0) {
+                tile_regs_release();
                 acc.pop_front(nd_count);
             }
             cbP.pop_front(1);
