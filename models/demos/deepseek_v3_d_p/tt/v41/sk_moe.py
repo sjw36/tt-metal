@@ -51,7 +51,8 @@ import os
 import ttnn
 
 SK_MOE = frozenset(p for p in os.environ.get("V41_SK_MOE", "").split(",") if p)
-assert SK_MOE <= {"tail", "topk", "route", "gate", "shared", "rmout", "ep"}, SK_MOE
+assert SK_MOE <= {"tail", "topk", "route", "gate", "shared", "rmout", "ep", "epx"}, SK_MOE
+assert "epx" not in SK_MOE or {"ep", "shared"} <= SK_MOE, "V41_SK_MOE=epx: ep's FFN, x from the router (shared)"
 assert "ep" not in SK_MOE or "tail" in SK_MOE, "V41_SK_MOE=ep: the tail sums the partials (tt/v41/sk_ep.py)"
 assert "rmout" not in SK_MOE or "route" in SK_MOE, "V41_SK_MOE=rmout is the route's out core"
 assert "shared" not in SK_MOE or {"gate", "tail"} <= SK_MOE, "V41_SK_MOE=shared needs gate and tail"
@@ -134,7 +135,7 @@ class SkMoeTail:
             assert vg.dtype == ttnn.uint16 and vg.layout == ttnn.TILE_LAYOUT, (vg.dtype, vg.layout)
             assert (int(vg.padded_shape[-2]) // _TILE) % self.mrows == 0, (tuple(vg.padded_shape), self.mrows)
             combine, scores, indices, table = ycol, ycol, vg, ycol
-            K, TT, H = 2, self.T, self.H
+            K = 2
         else:
             cs = tuple(int(d) for d in combine.shape)
             TT, K, H = cs[-3], cs[-2], cs[-1]

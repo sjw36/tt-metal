@@ -954,7 +954,8 @@ class TtMoe(LightweightModule):
                 routed_x = ttnn.deallocate(routed_x, force=True)
         else:
             routed_x = ttnn.deallocate(routed_x, force=True)
-        x = ttnn.deallocate(x, force=True)
+        if not getattr(self, "sk_keep_x", False):  # SkEpRouted reads x after the dispatch
+            x = ttnn.deallocate(x, force=True)
         scores = ttnn.to_memory_config(scores, ttnn.DRAM_MEMORY_CONFIG)
         indices = ttnn.to_memory_config(indices, ttnn.DRAM_MEMORY_CONFIG)
 

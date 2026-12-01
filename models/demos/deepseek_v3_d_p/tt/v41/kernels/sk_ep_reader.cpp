@@ -39,6 +39,9 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
+#include "tt_metal/fabric/hw/inc/noc_addr.h"
+#include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 
 constexpr uint32_t NONE = 0xFFFFFFFFu;
 
@@ -121,10 +124,17 @@ void kernel_main() {
     constexpr uint32_t K = get_compile_time_arg_val(STA + 4);  // ids a token (the gathered tiles' columns)
     constexpr auto gidx_args = TensorAccessorArgs<STA + 5>();
     constexpr auto wts_args = TensorAccessorArgs<gidx_args.next_compile_time_args_offset()>();  // the gathered weights
+    // V41_SK_MOE=...,epx: the x row from the router's gathered x and the SP partner's, not the dispatch
+    constexpr uint32_t EPX = get_compile_time_arg_val(wts_args.next_compile_time_args_offset());
+    constexpr auto xg_args = TensorAccessorArgs<wts_args.next_compile_time_args_offset() + 1>();
+    constexpr uint32_t XPAYLOAD = get_compile_time_arg_val(xg_args.next_compile_time_args_offset());
     constexpr uint32_t GTPC = GROWS / 32;  // index tiles a chip
     static_assert(GROWS % 32 == 0 && GH * 16 <= 32, "the column's live tokens fit one 32-row tile: 16 a chip");
     const uint32_t gidx_addr = get_arg_val<uint32_t>(WADDR + 3 * EPC);
     const uint32_t wts_addr = get_arg_val<uint32_t>(WADDR + 3 * EPC + 1);
+    const uint32_t is_xhub = get_arg_val<uint32_t>(WADDR + 3 * EPC + 2);  // epx: the x exchange's core
+    const uint32_t my_h = get_arg_val<uint32_t>(WADDR + 3 * EPC + 3);     // this chip's SP rank
+    const uint32_t xg_addr = get_arg_val<uint32_t>(WADDR + 3 * EPC + 4);  // the router's gathered x (TILE)
     static_assert(KT % BLK_GU == 0 && KD % BLK_D == 0, "the K blocks must tile K");
     constexpr uint32_t NB_GU = KT / BLK_GU;
     constexpr uint32_t NB_D = KD / BLK_D;
@@ -218,6 +228,88 @@ void kernel_main() {
     uint8_t pl[NPASS_MAX];
     uint16_t pi[NPASS_MAX];  // a prefill-shaped MoE's expert may have more than 255 blocks
     uint32_t n_pass = 0;
+    // epx: the x exchange core (not an x consumer, no down columns) reads this chip's live token rows of the
+    // router's gathered x (rows 0 .. L - 1 of faces 0 and 1 of each tile, L the column's live rows from the index
+    // tiles), swaps them with its SP partner over the fabric (a ready handshake, fused write + increment packets),
+    // writes core 0's x row (zeros, then token (h, t) at row 16 h + t) and counts it there as the x senders would.
+    // Its own cb_x (320 KB, unused on this core) holds the send and the receive areas. It runs whether or not this
+    // chip has a selected expert: the partner waits for it.
+    if constexpr (EPX) {
+        if (is_xhub) {
+            uint32_t L = 1;
+            for (uint32_t h = 0; h < GH; ++h) {
+                for (uint32_t t = 0; t < 16; ++t) {
+                    if (gid(h, t, 0) < E && t + 1 > L) {
+                        L = t + 1;
+                    }
+                }
+            }
+            const uint32_t seg = L * 32, total = KT * 2 * seg;
+            const uint32_t send_l1 = xb.get_write_ptr(), recv_l1 = send_l1 + KT * 2 * 16 * 32;
+            const auto xgA = TensorAccessor(xg_args, xg_addr, X_TILE);
+            for (uint32_t c = 0; c < KT; ++c) {
+                for (uint32_t f = 0; f < 2; ++f) {
+                    noc_async_read(xgA.get_noc_addr(c, f * 512), send_l1 + (c * 2 + f) * seg, seg);
+                }
+            }
+            noc_async_read_barrier();
+            const uint32_t gready_addr = get_arg_val<uint32_t>(WADDR + 3 * EPC + 5);
+            const uint32_t grx_addr = get_arg_val<uint32_t>(WADDR + 3 * EPC + 6);
+            const uint32_t pchip = get_arg_val<uint32_t>(WADDR + 3 * EPC + 7);
+            const uint32_t pmesh = get_arg_val<uint32_t>(WADDR + 3 * EPC + 8);
+            const bool pfwd = get_arg_val<uint32_t>(WADDR + 3 * EPC + 9) != 0;
+            size_t arg_idx = WADDR + 3 * EPC + 10;
+            FabricConnectionManager fabric = FabricConnectionManager::build_from_args<
+                FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
+            const uint32_t hdr_l1 = cbP.get_write_ptr();  // no down columns here: the weight tile's CB is free
+            volatile PACKET_HEADER_TYPE* hs = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(hdr_l1);
+            volatile PACKET_HEADER_TYPE* hd = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(hdr_l1 + 256);
+            fabric.open_finish();
+            auto& conn = pfwd ? fabric.get_forward_connection() : fabric.get_backward_connection();
+            fabric_set_unicast_route(hs, pchip, pmesh);
+            fabric_set_unicast_route(hd, pchip, pmesh);
+            const uint32_t me_nx = my_x[noc_index], me_ny = my_y[noc_index];
+            hs->to_noc_unicast_atomic_inc(
+                tt::tt_fabric::NocUnicastAtomicIncCommandHeader{safe_get_noc_addr(me_nx, me_ny, gready_addr, 0), 1});
+            conn.wait_for_empty_write_slot();
+            conn.send_payload_flush_blocking_from_address((uint32_t)hs, sizeof(PACKET_HEADER_TYPE));
+            volatile tt_l1_ptr uint32_t* gready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gready_addr);
+            volatile tt_l1_ptr uint32_t* grx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(grx_addr);
+            noc_semaphore_wait_min(gready, 1);
+            noc_semaphore_inc(get_noc_addr(gready_addr), (uint32_t)(0u - 1u));
+            uint32_t nchunk = 0;
+            for (uint32_t off = 0; off < total; off += XPAYLOAD) {
+                const uint32_t n = (total - off < XPAYLOAD) ? total - off : XPAYLOAD;
+                hd->to_noc_fused_unicast_write_atomic_inc(
+                    tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                        safe_get_noc_addr(me_nx, me_ny, recv_l1 + off, 0), safe_get_noc_addr(me_nx, me_ny, grx_addr, 0), 1, true},
+                    n);
+                conn.wait_for_empty_write_slot();
+                conn.send_payload_without_header_non_blocking_from_address(send_l1 + off, n);
+                conn.send_payload_flush_blocking_from_address((uint32_t)hd, sizeof(PACKET_HEADER_TYPE));
+                ++nchunk;
+            }
+            noc_semaphore_wait_min(grx, nchunk);
+            noc_semaphore_inc(get_noc_addr(grx_addr), (uint32_t)(0u - nchunk));
+            fabric.close();
+            // core 0's x row: zeros, then both ranks' live rows
+            const uint64_t c0x = get_noc_addr(core0_nx, core0_ny, xb.get_write_ptr());
+            for (uint32_t off = 0; off < KT * X_TILE; off += MEM_ZEROS_SIZE) {
+                noc_async_write(MEM_ZEROS_BASE, c0x + off, MEM_ZEROS_SIZE);
+            }
+            noc_async_write_barrier();
+            for (uint32_t c = 0; c < KT; ++c) {
+                for (uint32_t f = 0; f < 2; ++f) {
+                    noc_async_write(send_l1 + (c * 2 + f) * seg, c0x + c * X_TILE + my_h * 1024 + f * 512, seg);
+                    noc_async_write(recv_l1 + (c * 2 + f) * seg, c0x + c * X_TILE + (1 - my_h) * 1024 + f * 512, seg);
+                }
+            }
+            noc_async_write_barrier();
+            noc_semaphore_inc(core0_xready, X_SENDERS);
+            noc_async_atomic_barrier();
+        }
+    }
+
     for (uint32_t l = 0; l < EPC; ++l) {
         const uint32_t np = (cnt[table[l]] + 31) / 32;
         for (uint32_t i = 0; i < np && n_pass < NPASS_MAX; ++i) {
