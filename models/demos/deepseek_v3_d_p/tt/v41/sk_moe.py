@@ -375,6 +375,15 @@ class SkTopk:
             self.gsem_ready, self.gsem_rx = _GSEMS[key]
             max_payload = int(ttnn.get_tt_fabric_max_payload_size_bytes())
             self.PAYLOAD = max(p for p in (4096, 2048) if p <= max_payload)
+        self.timer = None
+        if os.environ.get("V41_SK_TOPK_TIMERS", "0") == "1":  # the out core's phase stamps (route), a page a chip
+            import torch
+
+            self.timer = ttnn.from_torch(
+                torch.zeros(1, 1, 1, 32, dtype=torch.int32), device=self.mesh, dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            )
 
     def _out_logical(self):
         i = self.NC + 32
@@ -425,6 +434,7 @@ class SkTopk:
             ct_dm += [0, cb_route, 1, 1, 1, 4, 4096]
         for t in rt:
             ct_dm += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_dm += [self.timer.buffer_address() if self.timer is not None else 0]
         out = self.noc[self.NC + 32]
         cx = [self.noc[i].x for i in range(self.NC)]
         cy = [self.noc[i].y for i in range(self.NC)]

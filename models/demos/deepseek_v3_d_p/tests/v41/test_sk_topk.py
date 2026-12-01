@@ -140,6 +140,16 @@ def test_sk_topk(mesh_device, device_params):
         }
         result["route"].append(entry)
         logger.info(f"V41_SK_ROUTE {json.dumps(entry)}")
+    if skr.timer is not None:  # the out core's phase stamps of the last call, cycles from its start
+        stamps = []
+        for d in ttnn.get_device_tensors(skr.timer):
+            t = ttnn.to_torch(d).reshape(-1).to(torch.int64) & 0xFFFFFFFF
+            for rank in range(sp):
+                row = t[rank * 16 : rank * 16 + 9]
+                if int(row[0]):
+                    stamps.append([int(v - row[0]) & 0xFFFFFFFF for v in row])
+        result["route_stamps"] = stamps
+        logger.info(f"V41_SK_STAMPS {json.dumps(stamps)}")
     x = xs[0]
 
     def run_route():

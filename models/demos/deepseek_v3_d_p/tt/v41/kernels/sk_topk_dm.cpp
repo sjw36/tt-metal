@@ -102,6 +102,17 @@ void kernel_main() {
     constexpr auto table_args = TensorAccessorArgs<region_args.next_compile_time_args_offset()>();
     constexpr auto mask_args = TensorAccessorArgs<table_args.next_compile_time_args_offset()>();
     constexpr uint32_t H = 2, TPC = ROWS / 32;
+    // 0: none; else a DRAM page (bank 0) for the out core's phase timestamps (V41_SK_TOPK_TIMERS=1)
+    constexpr uint32_t TIMER_ADDR = get_compile_time_arg_val(mask_args.next_compile_time_args_offset());
+    uint32_t ts[12] = {0};
+    uint32_t nts = 0;
+    auto stamp = [&]() {
+        if constexpr (TIMER_ADDR != 0) {
+            if (nts < 12) {
+                ts[nts++] = get_timestamp_32b();
+            }
+        }
+    };
     constexpr uint32_t F_TILE = 4096, X_TILE = 2048, U16_TILE = 2048;
     static_assert(K <= 16, "a staging row is 32 bytes of weights and 32 of indices");
     static_assert(NC * 32 == E, "the column tiles cover the experts");
@@ -199,6 +210,7 @@ void kernel_main() {
         return;
     }
     // the out core
+    stamp();  // 0 start
     read_padding();
     DataflowBuffer tl(cb_tiles), rt(cb_route);
     constexpr uint32_t RA = COLS + 2 * NC;  // the route arguments
@@ -251,6 +263,7 @@ void kernel_main() {
     }
     noc_async_read_barrier();
     noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_ROW)), 32);
+    stamp();  // 1 the rows in
     const auto weights = TensorAccessor(weights_args, weights_addr);
     const auto indices = TensorAccessor(indices_args, indices_addr, U16_TILE);
     volatile tt_l1_ptr uint16_t* st = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(stage_l1);
@@ -274,13 +287,16 @@ void kernel_main() {
         // the exchange: this chip's slot tiles into the peer's area at slot my_rank, then the peer's in
         volatile tt_l1_ptr uint32_t* gr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gready);
         volatile tt_l1_ptr uint32_t* gx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(grx);
+        stamp();  // 2 the slot tiles written
         noc_semaphore_wait_min(gr, 1);
+        stamp();  // 3 the peer ready
         noc_semaphore_inc(get_noc_addr(me_x, me_y, gready), (uint32_t)(0u - 1u));
         for (uint32_t off = 0; off < TPC * U16_TILE; off += PAYLOAD) {
             const uint32_t n = TPC * U16_TILE - off < PAYLOAD ? TPC * U16_TILE - off : PAYLOAD;
             send(tiles + off, safe_get_noc_addr(me_x, me_y, tiles + off, 0), n, false);
         }
         send(0, safe_get_noc_addr(me_x, me_y, grx, 0), 0, true);
+        stamp();  // 4 sent
         // the tables while the peer's tiles travel
         const auto table = TensorAccessor(table_args, get_arg_val<uint32_t>(RA + 4));
         const auto mask = TensorAccessor(mask_args, get_arg_val<uint32_t>(RA + 5));
@@ -305,6 +321,7 @@ void kernel_main() {
         }
         noc_async_read_barrier();
         noc_semaphore_wait_min(gx, 1);
+        stamp();  // 5 the peer's tiles in
         noc_semaphore_inc(get_noc_addr(me_x, me_y, grx), (uint32_t)(0u - 1u));
         fabric.close();
         constexpr uint32_t NONE = 0xFFFFFFFFu;
@@ -384,6 +401,7 @@ void kernel_main() {
                 }
             }
         }
+        stamp();  // 6 the choice
         // total / local were zeroed by the NoC (above); the remap and the counts
         noc_async_read_barrier();
         asm volatile("" ::: "memory");
@@ -422,6 +440,16 @@ void kernel_main() {
         }
         noc_async_write(out_l1, region.get_noc_addr(0, 0), WORDS);
         noc_async_write(local_l1, offsets.get_noc_addr(0, 0), WORDS);
+        stamp();  // 7 the pages issued
+        noc_async_write_barrier();
+        stamp();  // 8 written
+        if constexpr (TIMER_ADDR != 0) {
+            volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_l1);
+            for (uint32_t i = 0; i < 12; ++i) {
+                t[i] = ts[i];
+            }
+            noc_async_write(out_l1, get_noc_addr_from_bank_id<true>(0, TIMER_ADDR + 64 * my_rank), 64);
+        }
         noc_async_write_barrier();
         noc_async_atomic_barrier();
     }
