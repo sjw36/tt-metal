@@ -1,0 +1,98 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// Compute of the decode MoE's tail as one program a chip (tt/v41/sk_moe.py SkMoeTail; kernels/sk_tail_reader.cpp has
+// the dataflow). A worker: for each of its TPC column tiles, the K + 1 products (the top-k slots' rows times their
+// weights, then the shared partial times 1.0) accumulated in fp32 DST (moe_tail_compute.cpp's column-broadcast MAC),
+// packed bf16 -> cb_out. A final owner then: (s0 + s1) + (s2 + s3) of each tile's four chip partials in fp32
+// (SkOut's order), packed bf16 -> cb_y.
+//
+// compile_time_args = [TPC, K1, cb_act, cb_score, cb_out, cb_sum, cb_t32, cb_y, TP]
+// runtime args      = [is_worker, is_fin]
+
+#include <cstdint>
+
+#include "api/compute/bcast.h"
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/pack.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/reg_api.h"
+#include "api/dataflow/dataflow_buffer.h"
+
+void kernel_main() {
+    const uint32_t is_worker = get_arg_val<uint32_t>(0);
+    const uint32_t is_fin = get_arg_val<uint32_t>(1);
+    constexpr uint32_t TPC = get_compile_time_arg_val(0);
+    constexpr uint32_t K1 = get_compile_time_arg_val(1);
+    constexpr uint32_t cb_act = get_compile_time_arg_val(2);
+    constexpr uint32_t cb_score = get_compile_time_arg_val(3);
+    constexpr uint32_t cb_out = get_compile_time_arg_val(4);
+    constexpr uint32_t cb_sum = get_compile_time_arg_val(5);
+    constexpr uint32_t cb_t32 = get_compile_time_arg_val(6);
+    constexpr uint32_t cb_y = get_compile_time_arg_val(7);
+    constexpr uint32_t TP = get_compile_time_arg_val(8);
+    static_assert(TP == 4, "the sum is (p0 + p1) + (p2 + p3)");
+    if (!is_worker) {
+        return;
+    }
+    DataflowBuffer act(cb_act), score(cb_score), out(cb_out), sum(cb_sum), t32(cb_t32), yb(cb_y);
+    compute_kernel_hw_startup(cb_act, cb_score, cb_out);
+    bcast_init<EltwiseBinaryType::ELWMUL, BroadcastType::COL>(cb_act, cb_score);
+    MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::COL, MATH_FIDELITY>(
+        cb_act, cb_score, 1)));
+    reconfig_data_format(cb_act, cb_score);
+    score.wait_front(K1);
+    act.wait_front(K1 * TPC);
+    for (uint32_t jj = 0; jj < TPC; ++jj) {
+        tile_regs_acquire();
+        for (uint32_t k = 0; k < K1; ++k) {
+            mul_tiles_bcast_cols(cb_act, cb_score, jj * K1 + k, k, 0);
+        }
+        tile_regs_commit();
+        out.reserve_back(1);
+        pack_reconfig_data_format(cb_out);
+        tile_regs_wait();
+        pack_tile(0, cb_out);
+        tile_regs_release();
+        out.push_back(1);
+    }
+    act.pop_front(K1 * TPC);
+    score.pop_front(K1);
+    if (!is_fin) {
+        return;
+    }
+    sum.wait_front(TP * TPC);
+    for (uint32_t jj = 0; jj < TPC; ++jj) {
+        const uint32_t s = jj * TP;
+        reconfig_data_format(cb_sum, cb_sum);
+        add_init(cb_sum, cb_sum);
+        tile_regs_acquire();
+        add_tiles(cb_sum, cb_sum, s + 0, s + 1, 0);
+        add_tiles(cb_sum, cb_sum, s + 2, s + 3, 1);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(cb_t32);
+        t32.reserve_back(2);
+        pack_tile(0, cb_t32);
+        pack_tile(1, cb_t32);
+        t32.push_back(2);
+        tile_regs_release();
+        t32.wait_front(2);
+        reconfig_data_format(cb_t32, cb_t32);
+        add_init(cb_t32, cb_t32);
+        tile_regs_acquire();
+        add_tiles(cb_t32, cb_t32, 0, 1, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(cb_y);
+        yb.reserve_back(1);
+        pack_tile(0, cb_y);
+        yb.push_back(1);
+        tile_regs_release();
+        t32.pop_front(2);
+    }
+    sum.pop_front(TP * TPC);
+}

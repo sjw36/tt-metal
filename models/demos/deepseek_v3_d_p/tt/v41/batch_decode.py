@@ -1284,7 +1284,9 @@ class TtV41BatchDecoder(TtV41Decoder):
             out = moe(x)
         else:
             out = moe(x, actual_isl=self.moe_real_rows(), padding_config=self.padding_config)
-        return out if MOE_ROWS == ROWS else ttnn.slice(out, [0, 0, 0, 0], [1, 1, ROWS, out.shape[3]])
+        if MOE_ROWS == ROWS or int(out.shape[-2]) == ROWS:  # V41_SK_MOE=tail returns the 32-row tile
+            return out
+        return ttnn.slice(out, [0, 0, 0, 0], [1, 1, ROWS, out.shape[3]])
 
     # --- attention ------------------------------------------------------------------------------------------------
     def _attention(self, attn: TtV41Attention, x, masks: dict, selection: dict):

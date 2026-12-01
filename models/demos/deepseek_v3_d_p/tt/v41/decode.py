@@ -62,6 +62,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.layout import TP_AXIS
 from models.demos.deepseek_v3_d_p.tt.v41.moe import TtV41Moe
 from models.demos.deepseek_v3_d_p.tt.v41.moe_shared import SHARED_IN_FFN, install_shared_in_ffn
 from models.demos.deepseek_v3_d_p.tt.v41.moe_tail import install_decode_tail
+from models.demos.deepseek_v3_d_p.tt.v41 import sk_moe
 from models.demos.deepseek_v3_d_p.tt.v41.qdq import fp4_e4m3_qdq, fp8_qdq
 from models.demos.deepseek_v3_d_p.tt.v41.rope import cos_sin
 from models.demos.deepseek_v3_d_p.tt.v41.routing import DecodeRoutingSetup, install_decode_routing
@@ -228,6 +229,9 @@ class TtV41Decoder:
         # V41_DECODE_MOE_RS (tt/v41/moe_reduce.py; nothing installed at their defaults)
         assert not DECODE_TAIL or (moe_reduce.PCR_SPLIT == 1 and moe_reduce.MOE_RS == "legacy"), "the tail has its own"
         moe_reduce.install_decode_moe_reduce(moe, ccl=block.attn.ccl)
+        # tt/v41/sk_moe.py: the tail as one program a chip, over every switch above
+        if "tail" in sk_moe.SK_MOE:
+            sk_moe.install_sk_moe_tail(moe)
         return moe
 
     def moe_real_rows(self) -> int | None:
