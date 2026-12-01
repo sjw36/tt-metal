@@ -33,6 +33,7 @@ import os
 import struct
 
 import ttnn
+from loguru import logger
 
 SK_ATTN = frozenset(p for p in os.environ.get("V41_SK_ATTN", "").split(",") if p)
 assert SK_ATTN <= {"qkv", "o"}, SK_ATTN
@@ -276,6 +277,7 @@ def sk_qkv_for(attn) -> SkQKV:
         sk = attn._sk_qkv = SkQKV(
             attn.wq_a, attn.wkv, attn.wq_b, attn.q_norm, attn.kv_norm, attn.eps, attn.mesh_device, tp=attn.tp
         )
+        logger.info(f"SkQKV installed (layer {getattr(attn, 'layer', None)})")  # a line a layer to confirm it took
     return sk
 
 
@@ -580,4 +582,5 @@ def sk_out_for(attn) -> SkOut:
         if os.environ.get("V41_SK_OUT_COL", "1") == "1":
             wa, wb = _column_copy(wa, attn.mesh_device), _column_copy(wb, attn.mesh_device)
         sk = attn._sk_out = SkOut(wa, wb, attn.mesh_device, tp=attn.tp)
+        logger.info(f"SkOut installed (layer {getattr(attn, 'layer', None)})")  # a line a layer to confirm it took
     return sk
