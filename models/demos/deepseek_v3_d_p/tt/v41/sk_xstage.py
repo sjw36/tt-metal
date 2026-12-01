@@ -89,8 +89,14 @@ class XStageCarry:
                 _, dchip, dmesh = self._node(*pd)
                 hop, _, _ = self._node(*self._toward(*ps, self.delta))
                 rt = ttnn.RuntimeArgs()
-                rt[0][0] = [self.src.buffer_address(), self.dst.buffer_address(), dchip, dmesh]
-                rt[0][0] += [self.rx_noc.x, self.rx_noc.y, grx, gcr, self.spin_limit, self.status_s.buffer_address()]
+                rt[0][0] = [self.src.buffer_address(), self.dst.buffer_address(), dchip, dmesh] + [
+                    self.rx_noc.x,
+                    self.rx_noc.y,
+                    grx,
+                    gcr,
+                    self.spin_limit,
+                    self.status_s.buffer_address(),
+                ]
                 kern = ttnn.KernelDescriptor(
                     kernel_source=f"{_KERNELS}/sk_xstage_send.cpp",
                     core_ranges=self.crs,
@@ -122,8 +128,9 @@ class XStageCarry:
                 _, schip, smesh = self._node(*ps)
                 hop, _, _ = self._node(*self._toward(*pd, back))
                 rt = ttnn.RuntimeArgs()
-                rt[0][0] = [grx, schip, smesh, self.tx_noc.x, self.tx_noc.y, gcr, self.spin_limit]
-                rt[0][0] += [self.status_r.buffer_address()]
+                rt[0][0] = [grx, schip, smesh, self.tx_noc.x, self.tx_noc.y, gcr, self.spin_limit] + [
+                    self.status_r.buffer_address()
+                ]
                 kern = ttnn.KernelDescriptor(
                     kernel_source=f"{_KERNELS}/sk_xstage_recv.cpp",
                     core_ranges=self.crs,
