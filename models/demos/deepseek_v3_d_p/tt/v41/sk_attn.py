@@ -503,7 +503,7 @@ class SkOut:
                         + peers
                         + [len(units)]
                         + units
-                        + post_rd
+                        + (post_rd if fin else [])  # never the hub's: its fabric args follow its units
                     )
                     wr[cx][cy] = [y.buffer_address(), h.x, h.y, g, a_col, pos, fin[0] if fin else NONE, len(units)] + units + post_wr
                     cm[cx][cy] = [a_col, len(units), int(bool(fin))]
