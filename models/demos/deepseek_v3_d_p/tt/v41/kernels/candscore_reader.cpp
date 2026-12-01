@@ -16,7 +16,14 @@
 // a trace) block_base is word 1 of a per-step uint32 page (the live user's slot; a capture must not bake
 // in the slot) read from base_addr instead of the runtime argument.
 //
-// compile_time_args = [cb_qrm, cb_wrm, cb_krm, cb_ids, K, ROWS_PER_READ, DYN, TensorAccessorArgs(q)...,
+// BFP8 (the decode pool's bfloat8_b block pages, one 1,088-byte tile a block of 8 keys, key kk's
+// dims 32 j .. 32 j + 31 at tile row 8 j + kk; tt/v41/pool.py to_bfp8_key_pages): a block is still one page read,
+// into a staging buffer (cb_krm's space, never pushed), and then its runs are copied into the K tiles in cb_k, which
+// this reader produces instead of compute's tilize: for dims tile j and face half h, the block's 8 exponent bytes
+// (face (j / 2) * 2 + h, rows 8 (j % 2) ..) and 128 mantissa bytes go to K tile j of its tile row at face
+// (b / 2) * 2 + h, rows 8 (b % 2) .., b the block's rank within the tile row. Bytes only: the values are the page's.
+//
+// compile_time_args = [cb_qrm, cb_wrm, cb_krm, cb_ids, K, ROWS_PER_READ, DYN, BFP8, cb_k, TensorAccessorArgs(q)...,
 //                      TensorAccessorArgs(w)..., TensorAccessorArgs(ids)..., TensorAccessorArgs(k_blocks)...,
 //                      TensorAccessorArgs(base)... (DYN only)]
 // runtime args      = [q_addr, w_addr, ids_addr, k_addr, row_start, row_count, nblocks, block_base, base_addr (DYN)]
@@ -43,7 +50,9 @@ void kernel_main() {
     constexpr uint32_t K = get_compile_time_arg_val(4);              // candidate blocks per query
     constexpr uint32_t ROWS_PER_READ = get_compile_time_arg_val(5);  // tile-rows of K gathered per read barrier
     constexpr uint32_t DYN = get_compile_time_arg_val(6);            // 1: block_base is word 1 of the base page
-    constexpr auto q_args = TensorAccessorArgs<7>();
+    constexpr uint32_t BFP8 = get_compile_time_arg_val(7);           // 1: bfloat8_b block pages (see above)
+    constexpr uint32_t cb_k = get_compile_time_arg_val(8);           // the K tiles (BFP8: this reader's output)
+    constexpr auto q_args = TensorAccessorArgs<9>();
     constexpr auto w_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto ids_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
     constexpr auto k_args = TensorAccessorArgs<ids_args.next_compile_time_args_offset()>();
@@ -98,6 +107,50 @@ void kernel_main() {
         qrm.push_back(PAGES);
         wrm.push_back(1);
 
+        if constexpr (BFP8) {
+            constexpr uint32_t BT = 1088;  // a bfloat8_b tile: 64 exponent bytes, four 256-byte mantissa faces
+            DataflowBuffer kt(cb_k);
+            const uint32_t stage = krm.get_write_ptr();  // never pushed: a scratch of 4 * ROWS_PER_READ pages
+            for (uint32_t c0 = 0; c0 < TILE_ROWS; c0 += ROWS_PER_READ) {
+                uint32_t l1 = stage;
+                for (uint32_t b = c0 * 4; b < (c0 + ROWS_PER_READ) * 4; ++b) {
+                    uint32_t c = id[b];
+                    c = block_base + (c < nblocks ? c : 0);
+                    noc_async_read(k.get_noc_addr(c, 0), l1, BT);
+                    l1 += BT;
+                }
+                noc_async_read_barrier();
+                kt.reserve_back(PAGES * ROWS_PER_READ);
+                const uint32_t tiles = kt.get_write_ptr();
+                for (uint32_t tr = 0; tr < ROWS_PER_READ; ++tr) {
+                    for (uint32_t b = 0; b < 4; ++b) {
+                        const uint32_t page = stage + (tr * 4 + b) * BT;
+                        for (uint32_t j = 0; j < PAGES; ++j) {
+                            const uint32_t tile = tiles + (tr * PAGES + j) * BT;
+                            for (uint32_t h = 0; h < 2; ++h) {
+                                const uint32_t sf = (j / 2) * 2 + h, srow = 8 * (j % 2);
+                                const uint32_t df = (b / 2) * 2 + h, drow = 8 * (b % 2);
+                                volatile tt_l1_ptr uint32_t* de =
+                                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tile + df * 16 + drow);
+                                volatile tt_l1_ptr uint32_t* se =
+                                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(page + sf * 16 + srow);
+                                de[0] = se[0];
+                                de[1] = se[1];
+                                volatile tt_l1_ptr uint32_t* dm =
+                                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tile + 64 + df * 256 + drow * 16);
+                                volatile tt_l1_ptr uint32_t* sm =
+                                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(page + 64 + sf * 256 + srow * 16);
+                                for (uint32_t wd = 0; wd < 32; ++wd) {
+                                    dm[wd] = sm[wd];
+                                }
+                            }
+                        }
+                    }
+                }
+                kt.push_back(PAGES * ROWS_PER_READ);
+            }
+            continue;
+        }
         for (uint32_t c0 = 0; c0 < TILE_ROWS; c0 += ROWS_PER_READ) {
             krm.reserve_back(PAGES * ROWS_PER_READ);
             uint32_t l1 = krm.get_write_ptr();

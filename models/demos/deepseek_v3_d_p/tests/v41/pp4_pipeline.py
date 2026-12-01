@@ -117,10 +117,19 @@ def delta_columns(plan: dict, probe: Any) -> tuple[dict[str, tuple[int, int]], A
         if source in plan["index_k"]:
             names.append((f"index_k{source}", probe.index_k[source]))
         for name, t in names:
-            w = int(t.shape[-1])
+            if t.dtype == ttnn.bfloat8_b:
+                # a bfp8 state's rows and keys cross as their logical bf16 rows (exact), the
+                # rows 512 wide and the keys 128, and are encoded again on the consuming stage, as a bfp8 pool's
+                # decode rows are (pp4_decode)
+                w, kind = (C.HEAD_DIM if name.startswith("kv") else C.INDEX_HEAD_DIM), (
+                    ttnn.bfloat16,
+                    ttnn.ROW_MAJOR_LAYOUT,
+                )
+            else:
+                w, kind = int(t.shape[-1]), (t.dtype, t.layout)
             cols[name] = (a, w)
             a += w
-            kinds.add((t.dtype, t.layout))
+            kinds.add(kind)
     if not cols:
         return {}, None, None
     if len(kinds) != 1:
@@ -145,6 +154,11 @@ def _bits(t: torch.Tensor) -> torch.Tensor:
     if t.dtype in (torch.bfloat16, torch.float16, torch.int16):
         return t.view(torch.int16)
     return t
+
+
+def _bfp8_state(state: Any) -> bool:
+    """A prefill state holding rows or keys in bfp8."""
+    return getattr(state, "index_format", "bf16") == "bfp8" or any(t.dtype == ttnn.bfloat8_b for t in state.kv.values())
 
 
 def selection_columns(plan: dict) -> dict[str, tuple[int, int]]:
@@ -614,6 +628,7 @@ class PP4Pipeline:
         """Boundary b -> b+1: the stream, the pre-mix and the crossings, into the next stage."""
         bd, plan = self.boundaries[b], self.plan[b]
         if self.crossing == "whole":
+            assert not _bfp8_state(state), "bfp8 prefill states cross in the delta form"
             for source in plan["kv"]:
                 ttnn.copy(bd.carry(f"kv{source}", state.kv[source], "replicated"), nxt.kv[source])
             for source in plan["index_k"]:
@@ -670,6 +685,8 @@ class PP4Pipeline:
         in the ``delta`` pair, and written into the consuming stage's replica at the same rows (copies: exact)."""
         bd, plan, cols, env = self.boundaries[b], self.plan[b], self.delta_cols[b], self._delta_env[b]
         assert nxt.start == state.start, (b, nxt.start, state.start)  # the stages advance in lockstep
+        if _bfp8_state(state):
+            return self._carry_delta_bfp8(b, state, nxt)
         landing = []
         for source in plan["kv"]:
             first, n = self._delta_rows(state, source)
@@ -698,12 +715,70 @@ class PP4Pipeline:
             ttnn.experimental.slice_write(rows, dst, [0, 0, do, 0], [1, 1, do + n, w], [1, 1, 1, 1])
             _free_slice(rows, got)
 
+    def _carry_delta_bfp8(self, b: int, state: Any, nxt: Any) -> None:
+        """``_carry_delta`` for bfp8 states: the same rows and columns, read from the sender's
+        bfp8 tensors as logical bf16 rows (``V41PrefillState.kv_rows_logical`` / ``index_k_rows``, exact), carried in
+        the bf16 ``delta`` pair, and written into the consuming stage's bfp8 replica (``write_kv_rows_logical`` /
+        ``write_index_k_rows``, encoded: the same bytes as the sender's)."""
+        bd, plan, cols, env = self.boundaries[b], self.plan[b], self.delta_cols[b], self._delta_env[b]
+        landing = []
+        for source in plan["kv"]:
+            first, n = self._delta_rows(state, source)
+            assert n <= int(env.shape[-2]), (source, n, tuple(env.shape))
+            items = [
+                ("kv", f"kv{source}", state.kv_rows_logical(source, state.geometry.kv_row_of_compressed(first), n))
+            ]
+            if source in plan["index_k"]:
+                items.append(("index_k", f"index_k{source}", state.index_k_rows(source, first, n)))
+            for kind, name, rows in items:
+                a, w = cols[name]
+                assert int(rows.shape[-1]) == w, (name, tuple(rows.shape), w)
+                ttnn.experimental.slice_write(rows, env, [0, 0, 0, a], [1, 1, n, a + w], [1, 1, 1, 1])
+                ttnn.deallocate(rows)
+                landing.append((kind, source, first, n, a, w))
+        got = bd.carry("delta", env, "replicated")
+        for kind, source, first, n, a, w in landing:
+            rows = ttnn.slice(got, [0, 0, 0, a], [1, 1, n, a + w])
+            if kind == "kv":
+                nxt.write_kv_rows_logical(source, rows, nxt.geometry.kv_row_of_compressed(first))
+            else:
+                nxt.write_index_k_rows(source, rows, first)
+            _free_slice(rows, got)
+
     def _check_replica(self, b: int, state: Any, nxt: Any) -> None:
         """V41_PP4_CHECK_CROSSING, prefill: after the carry, the consuming stage's replica of every crossing source
         against the sender's state, every chip, bit for bit, over every compressed row up to the end of this chunk's
         window (KV and index keys). The window region is each consumer layer's own scratch and is not compared."""
         rec = {"boundary": b, "phase": "prefill-replica", "crossing": self.crossing, "start": int(state.start)}
         plan = self.plan[b]
+        if _bfp8_state(state):
+            # bfp8 states: both sides' logical rows, every chip, bit for bit
+            for source in plan["kv"]:
+                first, n = self._delta_rows(state, source)
+                end = first + n
+                pairs = [
+                    (
+                        f"kv{source}",
+                        state.kv_rows_logical(source, state.geometry.kv_row_of_compressed(0), end),
+                        nxt.kv_rows_logical(source, nxt.geometry.kv_row_of_compressed(0), end),
+                    )
+                ]
+                if source in plan["index_k"]:
+                    pairs.append(
+                        (f"index_k{source}", state.index_k_rows(source, 0, end), nxt.index_k_rows(source, 0, end))
+                    )
+                for name, sa, sz in pairs:
+                    equal, chips = True, 0
+                    for da, dz in zip(ttnn.get_device_tensors(sa), ttnn.get_device_tensors(sz), strict=True):
+                        equal &= bool(torch.equal(_bits(ttnn.to_torch(da)), _bits(ttnn.to_torch(dz))))
+                        chips += 1
+                    ttnn.deallocate(sa)
+                    ttnn.deallocate(sz)
+                    rec[name] = {"rows": end, "window": [first, end], "chips": chips, "equal": equal, "bfp8": True}
+            self.crossing_checks.append(rec)
+            logger.info(f"crossing check: {rec}")
+            assert all(v["equal"] for v in rec.values() if isinstance(v, dict)), rec
+            return
         for source in plan["kv"]:
             first, n = self._delta_rows(state, source)
             end = first + n

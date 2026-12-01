@@ -16,8 +16,12 @@
 // page and its newest word 2 (a per-step host row: a capture must not bake in the slot); a user past the tile's
 // rows reads row 0 of the query (the newest is then the sentinel: nothing is read).
 //
-// compile_time_args = [cb_qrm, cb_wrm, cb_k, cb_meta, CHUNK, TR, NCORES, PIN_ROWS, DYN, TensorAccessorArgs(q)...,
-//                      TensorAccessorArgs(w)..., TensorAccessorArgs(k)..., TensorAccessorArgs(pin)...]
+// K_TILE: the bytes of one key tile page, 2,048 for the bf16 pool or 1,088 for its bfloat8_b
+// tiles (TT_V41_POOL_INDEX_FORMAT=bfp8); either way a page is one [32 rows, 32 dims] K tile the compute consumes as is.
+//
+// compile_time_args = [cb_qrm, cb_wrm, cb_k, cb_meta, CHUNK, TR, NCORES, PIN_ROWS, DYN, K_TILE,
+//                      TensorAccessorArgs(q)..., TensorAccessorArgs(w)..., TensorAccessorArgs(k)...,
+//                      TensorAccessorArgs(pin)...]
 // runtime args      = [q_addr, w_addr, k_addr, pin_addr, user, core_index, row]
 
 #include <cstdint>
@@ -43,7 +47,8 @@ void kernel_main() {
     constexpr uint32_t NCORES = get_compile_time_arg_val(6);  // chunk c on core c % NCORES
     constexpr uint32_t PIN_ROWS = get_compile_time_arg_val(7);
     constexpr uint32_t DYN = get_compile_time_arg_val(8);  // 1: the user is word 0 of the pin page, its newest word 2
-    constexpr auto q_args = TensorAccessorArgs<9>();
+    constexpr uint32_t K_TILE = get_compile_time_arg_val(9);  // bytes of a key tile page (bf16 2,048, bfp8 1,088)
+    constexpr auto q_args = TensorAccessorArgs<10>();
     constexpr auto w_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto k_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
     constexpr auto pin_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
@@ -114,8 +119,8 @@ void kernel_main() {
         kt.reserve_back(DIM_TILES * CHUNK);
         uint32_t l1 = kt.get_write_ptr();
         for (uint32_t id = tile_base + t0 * DIM_TILES; id < tile_base + t1 * DIM_TILES; ++id) {
-            noc_async_read(k.get_noc_addr(id, 0), l1, TILE_BYTES);
-            l1 += TILE_BYTES;
+            noc_async_read(k.get_noc_addr(id, 0), l1, K_TILE);
+            l1 += K_TILE;
         }
         noc_async_read_barrier();
         kt.push_back(DIM_TILES * CHUNK);

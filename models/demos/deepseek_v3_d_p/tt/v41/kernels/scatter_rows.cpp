@@ -21,6 +21,13 @@
 //   3  bfp8 half-tile rows (sparse_sdpa's BFP8_ROWS cache): a bfloat8_b TILE tensor of 1,088-byte
 //      tiles, two 512-wide logical rows a tile; row r is the 32 exponent bytes at 32 * (r % 2) and the 512 mantissa
 //      bytes at 64 + 512 * (r % 2) of tile r / 2. Two writes. Only with SRC_MODE 3.
+//   4  bfp8 index keys as standard bfloat8_b tiles: the row's four tiles read, patched and
+//      written back. Only with SRC_MODE 4.
+//   5  bfp8 index keys as block pages, one bfloat8_b tile a page of ROWS_PER_PAGE keys (key kk's dims 32 j ..
+//      32 j + 31 at tile row 8 j + kk): the page read, patched and written back. Only with SRC_MODE 4.
+//
+// SRC_MODE 4: ``src`` holds keys as standard bfloat8_b tiles [n, 128], ROW_BYTES the 1,088-byte tile (pool.py
+// scatter_bfp8_keys, one core: see the SRC_MODE 4 branch below).
 //
 // SRC_MODE says how ``src`` stores its rows: 3 bfp8 half-tile rows (as DST_MODE 3: the tile's 64-byte exponent line
 // and the row's 512 mantissa bytes are read, ROW_BYTES = 576 staged bytes); 0 one page per row (as before); 2 block
@@ -88,6 +95,76 @@ void kernel_main() {
 
     noc_async_read(idx.get_noc_addr(0, idx_first * 4), idx_l1, idx_read);
     noc_async_read_barrier();
+    if constexpr (SRC_MODE == 4) {
+        // bfp8 index keys (pool.py scatter_bfp8_keys, one core): ``src`` holds the keys as
+        // standard bfloat8_b tiles [n, 128] (4 tiles a tile row of 32 keys; ROW_BYTES is the 1,088-byte tile), and
+        // key s's dims 16 g .. 16 g + 15 (g = 2 c + h) are face row s % 16 of face (s % 32 / 16) * 2 + h of tile
+        // column c: one exponent byte at face * 16 + row, 16 mantissa bytes at 64 + face * 256 + row * 16. DST_MODE
+        // 4: ``dst`` the same tiles ([U, 1, T, 128], logical row r = u * T + t in tile row r / 32), the four tiles
+        // of the row read, patched and written back whole; DST_MODE 5: block pages ([1, P, 32, 32], one tile a page
+        // of 8 keys, key kk's dims 32 j .. at tile row 8 j + kk), the page read, patched and written back. A DRAM
+        // write must be 16-byte aligned and a key's exponents are bytes, hence the read-modify-write; one row at a
+        // time with a write barrier, so rows sharing a tile are exact.
+        constexpr uint32_t TILE = ROW_BYTES;
+        const uint32_t src_l1 = base_l1 + idx_bytes;  // the source's current tile row: 4 tiles
+        const uint32_t dst_l1 = src_l1 + 4 * TILE;    // the destination's 4 tiles (DST_MODE 4) or page (5)
+        uint32_t cur_src = 0xFFFFFFFFu;
+        for (uint32_t n = 0; n < row_count; ++n) {
+            const uint32_t target = indices[row_start + n - idx_first];
+            if (target == SENTINEL) {
+                continue;
+            }
+            const uint32_t i = row_start + n;
+            const uint32_t s = src_base + i;
+            const uint32_t r = dst_base + i * stride + target;
+            if (s / 32 != cur_src) {
+                for (uint32_t c = 0; c < 4; ++c) {
+                    noc_async_read(src.get_noc_addr((s / 32) * 4 + c, 0), src_l1 + c * TILE, TILE);
+                }
+                cur_src = s / 32;
+            }
+            const uint32_t n_dst = DST_MODE == 4 ? 4 : 1;
+            const uint32_t page0 = DST_MODE == 4 ? (r / 32) * 4 : r / ROWS_PER_PAGE;
+            for (uint32_t c = 0; c < n_dst; ++c) {
+                noc_async_read(dst.get_noc_addr(page0 + c, 0), dst_l1 + c * TILE, TILE);
+            }
+            noc_async_read_barrier();
+            const uint32_t sri = s % 32, sf0 = (sri / 16) * 2, srow = sri % 16;
+            for (uint32_t c = 0; c < 4; ++c) {
+                for (uint32_t h = 0; h < 2; ++h) {
+                    const uint32_t s_tile = src_l1 + c * TILE;
+                    uint32_t d_tile, df, drow;
+                    if constexpr (DST_MODE == 4) {
+                        const uint32_t dri = r % 32;
+                        d_tile = dst_l1 + c * TILE;
+                        df = (dri / 16) * 2 + h;
+                        drow = dri % 16;
+                    } else {
+                        const uint32_t row = 8 * c + r % ROWS_PER_PAGE;  // tile row 8 j + kk, j = c
+                        d_tile = dst_l1;
+                        df = (row / 16) * 2 + h;
+                        drow = row % 16;
+                    }
+                    const uint32_t sf = sf0 + h;
+                    reinterpret_cast<volatile tt_l1_ptr uint8_t*>(d_tile)[df * 16 + drow] =
+                        reinterpret_cast<volatile tt_l1_ptr uint8_t*>(s_tile)[sf * 16 + srow];
+                    volatile tt_l1_ptr uint32_t* dm =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d_tile + 64 + df * 256 + drow * 16);
+                    volatile tt_l1_ptr uint32_t* sm =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(s_tile + 64 + sf * 256 + srow * 16);
+                    dm[0] = sm[0];
+                    dm[1] = sm[1];
+                    dm[2] = sm[2];
+                    dm[3] = sm[3];
+                }
+            }
+            for (uint32_t c = 0; c < n_dst; ++c) {
+                noc_async_write(dst_l1 + c * TILE, dst.get_noc_addr(page0 + c, 0), TILE);
+            }
+            noc_async_write_barrier();
+        }
+        return;
+    }
     uint32_t buf = 0;
     uint32_t cur_page = 0xFFFFFFFFu;
     for (uint32_t n = 0; n < row_count; ++n) {

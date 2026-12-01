@@ -29,6 +29,7 @@ Ratio-0 (sliding-window-only) layers keep BF16 in both stages: their window KV h
 block-32 values exactly, and no compressed rows share their tensor.
 """
 
+import os
 from dataclasses import dataclass
 
 import torch
@@ -47,9 +48,42 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
 
 WINDOW_SLOT = 128  # >= sliding_window - 1 carried rows, tile aligned
 
+# TT_V41_STATE_INDEX_FORMAT=bfp8: a prefill state's index keys as bfloat8_b tiles (and
+# the candidate source's as bfp8 block pages too), the decode pool's TT_V41_POOL_INDEX_FORMAT=bfp8 layout; unset bf16
+STATE_INDEX_FORMAT = "TT_V41_STATE_INDEX_FORMAT"
+
+
+def state_index_format() -> str:
+    """A prefill state's index-key format: ``bf16`` (unset, the default) or ``bfp8``."""
+    value = os.environ.get(STATE_INDEX_FORMAT, "") or "bf16"
+    assert value in ("bf16", "bfp8"), f"{STATE_INDEX_FORMAT}={value}: bf16 or bfp8"
+    return value
+
+
+def bfp8_zeros(mesh_device, shape):
+    """bfloat8_b TILE zeros of ``shape``, filled on device (``replicated_zeros``' slice_write relabels a bfp8 tensor bf16,
+    the optimize skill's "A bfp8 decode pool"), dtype asserted."""
+    t = ttnn.zeros(
+        list(shape),
+        dtype=ttnn.bfloat8_b,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    assert t.dtype == ttnn.bfloat8_b, t.dtype
+    return t
+
 
 def _round_up(x: int, m: int) -> int:
     return -(-x // m) * m
+
+
+def _owned_slice(t, first: int, n: int):
+    """Rows ``first .. first + n`` of ``t`` [1, 1, R, W] as a tensor the caller owns and may free: ``ttnn.slice`` over
+    the whole range returns ``t`` itself, so that case is a copy."""
+    if first == 0 and n == t.shape[2]:
+        return ttnn.clone(t)
+    return ttnn.slice(t, [0, 0, first, 0], [1, 1, first + n, t.shape[3]])
 
 
 # per-chip bytes of the one zero block a state uploads per tensor; larger caches are zeroed by device copies of it (a
@@ -504,7 +538,7 @@ class V41PrefillState:
     """Per-request device state: compressed KV / index-K caches per KV source, ratio-0 scratch, window carries,
     DSpark window rings, and the geometry's position tables (``tables``)."""
 
-    FORMATS = (MlaKvCacheFormat.BF16_RM, MlaKvCacheFormat.SCALED_FP8)
+    FORMATS = (MlaKvCacheFormat.BF16_RM, MlaKvCacheFormat.SCALED_FP8, MlaKvCacheFormat.BFP8_ROWS)
 
     def __init__(
         self,
@@ -517,8 +551,18 @@ class V41PrefillState:
         generic: bool = False,
         tiled_index_k: bool = False,
         dspark: bool = False,
+        index_format: str | None = None,
     ):
-        """``generic``: position-generic chunk graphs (``V41ChunkTables`` generic mode; ``V41GenericPrefillTrace``):
+        """``kv_format`` ``BFP8_ROWS`` (``TT_V41_KV_FORMAT=bfp8_rows``): the compressed
+        sources' KV tensors and window carries in sparse_sdpa's BFP8_ROWS half-tiles, the decode pool's layout, written
+        by encoding the reference's QDQ rows and scattering them row by row (``pool.scatter_rows`` mode 3; a slice_write
+        into bfloat8_b is not one); ratio-0 layers stay bf16. ``index_format`` ``bfp8`` (default
+        ``TT_V41_STATE_INDEX_FORMAT``): the index keys as bfloat8_b tiles ``[1, 1, rows + 32, 128]`` (a zero tile past
+        the rows) and, for the candidate source, bfp8 block pages ``[1, rows / 8, 32, 32]`` (``pool.to_bfp8_key_pages``'
+        layout), written a chunk's whole tiles at a time. Both need the untraced, position-specific graph (not
+        ``generic``).
+
+        ``generic``: position-generic chunk graphs (``V41ChunkTables`` generic mode; ``V41GenericPrefillTrace``):
         the cache writes scatter by an uploaded row index instead of a start-dependent slice. ``tiled_index_k``
         (generic only; ``TT_V41_PREFILL_MASK_ONCE``): keep a tiled twin of each index-K cache with one zero tile past
         its rows (``index_k_tiled``), written by ``write_compressed`` beside the row-major rows, so an index source's
@@ -527,6 +571,11 @@ class V41PrefillState:
         and the decode join read. ``dspark`` (generic only): the tables keep the DSpark seed rows' RoPE pair as a
         host-filled chunk input, so a generic chunk graph seeds the rings (``V41ChunkTables.dspark_rope``)."""
         assert kv_format in self.FORMATS, f"V4.1 KV format must be one of {self.FORMATS}, got {kv_format}"
+        self.index_format = index_format or state_index_format()
+        assert self.index_format in ("bf16", "bfp8"), self.index_format
+        assert not generic or (
+            kv_format != MlaKvCacheFormat.BFP8_ROWS and self.index_format == "bf16"
+        ), "bfp8 prefill states: the position-specific graph only"
         self.mesh_device = mesh_device
         self.config = config
         layout = V41MeshLayout.of(mesh_device)
@@ -548,11 +597,37 @@ class V41PrefillState:
 
         def kv_zeros(rows, ratio):
             fmt = self.kv_format(ratio)
+            if fmt == MlaKvCacheFormat.BFP8_ROWS:
+                assert rows % 2 == 0, rows
+                return bfp8_zeros(mesh_device, (1, 1, 16 * rows, 32))
             return zeros(rows, fmt.storage_width(self.kv_geometry), fmt)
 
         sources = [l for l in config.KV_SOURCE_LAYERS if l in self.layers]
         self.kv = {l: kv_zeros(g.kv_rows(config.compress_ratio(l)), config.compress_ratio(l)) for l in sources}
-        self.index_k = {l: zeros(g.compressed_rows(config.compress_ratio(l)), idim) for l in sources}
+        self.index_k = {l: self.index_zeros(g.compressed_rows(config.compress_ratio(l))) for l in sources}
+        # the candidate source's keys as bfp8 block pages too (the candidate scorer's bfp8 reader), bfp8 states only
+        self.index_k_blocks = {}
+        if self.index_format == "bfp8" and config.CANDIDATE_SOURCE_LAYER in sources:
+            src = config.CANDIDATE_SOURCE_LAYER
+            self.index_k_blocks[src] = self.page_zeros(g.compressed_rows(config.compress_ratio(src)))
+        # bfp8 states: a uint32 row index 0, 1, 2, ... (every chip the same), the scatter index of a contiguous write
+        # (with stride 0: scatter_rows' row i lands at dst_base + i * stride + idx[i]),
+        # allocated here, with the state (before any decode capture); a zero bfp8 key tile, the scorer's pad
+        self.seq_index = None
+        if kv_format == MlaKvCacheFormat.BFP8_ROWS or self.index_format == "bfp8":
+            n = max(
+                WINDOW_SLOT,
+                g.window_rows,
+                max((g.compressed_rows(config.compress_ratio(l)) for l in sources), default=0),
+            )
+            self.seq_index = ttnn.from_torch(
+                torch.arange(n, dtype=torch.int32).view(1, 1, 1, n),
+                device=mesh_device,
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+            )
         self.index_k_tiled = {}
         if generic and tiled_index_k:
             self.index_k_tiled = {
@@ -596,6 +671,26 @@ class V41PrefillState:
         """Storage format of the KV tensors (and window carries) of layers with compress ``ratio``."""
         return self.compressed_kv_format if ratio else MlaKvCacheFormat.BF16_RM
 
+    def index_zeros(self, rows: int):
+        """A zero index-key store of ``rows`` keys in this state's index format."""
+        if self.index_format == "bfp8":
+            assert rows % 32 == 0, rows
+            return bfp8_zeros(self.mesh_device, (1, 1, rows + 32, self.config.INDEX_HEAD_DIM))
+        return replicated_zeros(self.mesh_device, rows, self.config.INDEX_HEAD_DIM, ttnn.bfloat16)
+
+    def page_zeros(self, rows: int):
+        """Zero bfp8 block pages of ``rows`` keys (``pool.to_bfp8_key_pages``' layout)."""
+        assert rows % 8 == 0, rows
+        return bfp8_zeros(self.mesh_device, (1, rows // 8, 32, 32))
+
+    def kv_zeros_like(self, source: int):
+        """A zero KV tensor of ``source``'s rows in this state's format (an external source's replica)."""
+        ratio = self.config.compress_ratio(source)
+        fmt, rows = self.kv_format(ratio), self.geometry.kv_rows(ratio)
+        if fmt == MlaKvCacheFormat.BFP8_ROWS:
+            return bfp8_zeros(self.mesh_device, (1, 1, 16 * rows, 32))
+        return replicated_zeros(self.mesh_device, rows, fmt.storage_width(self.kv_geometry), fmt.storage_dtype)
+
     def layer_kv_format(self, layer: int) -> MlaKvCacheFormat:
         """Format of ``layer``'s KV tensor: what ``write_window`` / ``write_compressed`` expect (reference QDQ
         values for BF16_RM, unrounded values for SCALED_FP8) and what its ``sparse_sdpa`` reads."""
@@ -606,6 +701,12 @@ class V41PrefillState:
         rows = ttnn.to_layout(rows, ttnn.ROW_MAJOR_LAYOUT)
         if fmt == MlaKvCacheFormat.BF16_RM:
             return rows
+        if fmt == MlaKvCacheFormat.BFP8_ROWS:
+            from models.demos.deepseek_v3_d_p.tt.v41.pool import to_bfp8_rows
+
+            if rows.shape[2] % 2:  # the encoding packs two rows a tile; the spare row is never scattered
+                rows = ttnn.pad(rows, [(0, 0), (0, 0), (0, 1), (0, 0)], 0.0)
+            return to_bfp8_rows(rows)
         latent, scales = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
             rows, round_scale_to_power_of_two=True
         )
@@ -621,6 +722,10 @@ class V41PrefillState:
             composer = ttnn.ConcatMeshToTensor(self.mesh_device, dim=0)
             physical = ttnn.to_torch(t, mesh_composer=composer)[0, 0]
             return reconstruct_scaled_fp8_kv_cache(physical, self.kv_geometry).float()
+        if t.dtype == ttnn.bfloat8_b and t.layout == ttnn.TILE_LAYOUT and t.shape[3] == 32:
+            from models.demos.deepseek_v3_d_p.tt.v41.pool import from_bfp8_rows  # BFP8_ROWS rows, decoded (exact)
+
+            t = from_bfp8_rows(t)
         return ttnn.to_torch(ttnn.get_device_tensors(t)[0])[0, 0].float()
 
     def kv_tensor(self, layer: int):
@@ -643,10 +748,21 @@ class V41PrefillState:
             cluster_axis=SP_AXIS,
         )
 
-    @staticmethod
-    def _write_rows(dst, rows, first: int):
-        """Write ``rows`` [1, 1, n, W] (row-major) into ``dst`` rows [first, first + n) in place."""
-        n, width = rows.shape[2], rows.shape[3]
+    def _write_rows(self, dst, rows, first: int, n: int | None = None, src_first: int = 0):
+        """Write ``rows`` [1, 1, n, W] (row-major) into ``dst`` rows [first, first + n) in place. A BFP8_ROWS ``dst``
+        takes BFP8_ROWS ``rows`` (``_encode``; ``n`` logical rows from logical row ``src_first``, default all), scattered
+        row by row through the state's sequential index (``pool.scatter_rows`` mode 3: exact, any row alignment)."""
+        from models.demos.deepseek_v3_d_p.tt.v41.pool import is_bfp8_rows, scatter_rows
+
+        if is_bfp8_rows(dst):
+            assert is_bfp8_rows(rows), ("a BFP8_ROWS state tensor takes BFP8_ROWS rows", rows.dtype, tuple(rows.shape))
+            n = rows.shape[2] // 16 - src_first if n is None else n
+            scatter_rows(rows, dst, self.seq_index, src_base=src_first, dst_base=first, stride=0, rows=n)
+            return
+        assert src_first == 0, src_first
+        n, width = (rows.shape[2] if n is None else n), rows.shape[3]
+        if n != rows.shape[2]:
+            rows = ttnn.slice(rows, [0, 0, 0, 0], [1, 1, n, width])
         ttnn.experimental.slice_write(rows, dst, [0, 0, first, 0], [1, 1, first + n, width], [1, 1, 1, 1])
 
     def write_window(self, layer: int, window_kv_local):
@@ -655,8 +771,10 @@ class V41PrefillState:
         that tensor."""
         dst = self.kv_tensor(layer)
         self._write_rows(dst, self.window_carry[layer], 0)
-        rows = self._encode(self._gather_sp(window_kv_local), self.layer_kv_format(layer))
-        self._write_rows(dst, rows, WINDOW_SLOT)
+        gathered = self._gather_sp(window_kv_local)
+        n = gathered.shape[2]
+        rows = self._encode(gathered, self.layer_kv_format(layer))
+        self._write_rows(dst, rows, WINDOW_SLOT, n=n)
         return dst
 
     def write_compressed(self, source: int, kv_rows_local, index_k_rows_local, length: int):
@@ -668,10 +786,16 @@ class V41PrefillState:
         first, count = self.geometry.new_compressed_rows(self.start, length, ratio)
         if count == 0:
             return
+        if self.index_format == "bfp8":
+            assert not self.generic
+            keys = ttnn.to_layout(self._gather_sp(index_k_rows_local), ttnn.ROW_MAJOR_LAYOUT)
+            self._write_bfp8_keys(source, keys, first, count)
         for cache, local, offset, fmt in (
             (self.kv[source], kv_rows_local, self.geometry.kv_row_of_compressed(first), self.kv_format(ratio)),
             (self.index_k[source], index_k_rows_local, first, MlaKvCacheFormat.BF16_RM),
         ):
+            if self.index_format == "bfp8" and cache is self.index_k[source]:
+                continue  # written above
             rows = ttnn.to_layout(self._gather_sp(local), ttnn.ROW_MAJOR_LAYOUT)
             if rows.shape[2] != count:
                 rows = ttnn.slice(rows, [0, 0, 0, 0], [1, 1, count, rows.shape[3]])
@@ -685,13 +809,105 @@ class V41PrefillState:
                 if cache is self.index_k[source] and source in self.index_k_tiled:
                     scatter_rows(encoded, self.index_k_tiled[source], self.tables.row_index(ratio), rows=count)
             else:
-                self._write_rows(cache, self._encode(rows, fmt), offset)
+                self._write_rows(cache, self._encode(rows, fmt), offset, n=count)
+
+    def _write_bfp8_keys(self, source: int, rows, first: int, n: int | None = None):
+        """The first ``n`` (default all) of index keys ``rows`` [1, 1, m, 128] bf16 row-major into the bfp8 stores from
+        key ``first``, a tile and page boundary (chunks start on one): encoded as whole tiles (and pages), zeros past
+        ``n`` to the tile's end, and copied in (``pool.copy_pages``); the next chunk starts at the next tile boundary.
+        Every FP4 key is exact in bfp8."""
+        from models.demos.deepseek_v3_d_p.tt.v41.pool import copy_pages, to_bfp8_key_pages, to_bfp8_key_tiles
+
+        assert first % 32 == 0, first
+        m = rows.shape[2] if n is None else n
+        if m == 0:
+            return
+        cap = self.index_k[source].shape[2] - 32
+        m = min(m, cap - first)
+        m32 = _round_up(m, 32)
+        part = rows if m == rows.shape[2] else ttnn.slice(rows, [0, 0, 0, 0], [1, 1, m, rows.shape[3]])
+        if m32 != m:
+            part = ttnn.pad(part, [(0, 0), (0, 0), (0, m32 - m), (0, 0)], 0.0)
+        tiles = to_bfp8_key_tiles(part)
+        copy_pages(
+            tiles,
+            self.index_k[source],
+            self.seq_index,
+            dst_page=first // 32 * 4,
+            row0=0,
+            pages_per_group=4,
+            rows_per_group=32,
+        )
+        ttnn.deallocate(tiles)
+        if source in self.index_k_blocks:
+            pages = to_bfp8_key_pages(part)
+            copy_pages(
+                pages,
+                self.index_k_blocks[source],
+                self.seq_index,
+                dst_page=first // 8,
+                row0=0,
+                pages_per_group=1,
+                rows_per_group=8,
+            )
+            ttnn.deallocate(pages)
+
+    def index_k_rows(self, source: int, first: int, n: int):
+        """Keys ``first .. first + n`` of ``source`` as bf16 row-major ``[1, 1, n, 128]`` in either format (exact)."""
+        k = self.index_k[source]
+        if self.index_format == "bf16":
+            return _owned_slice(k, first, n)
+        a, b = first // 32 * 32, _round_up(first + n, 32)
+        tiles = ttnn.slice(k, [0, 0, a, 0], [1, 1, b, k.shape[3]])  # never the whole store: it has a tile past its rows
+        rm = ttnn.to_layout(ttnn.typecast(tiles, ttnn.bfloat16), ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(tiles)
+        if (a, b) == (first, first + n):
+            return rm
+        out = ttnn.slice(rm, [0, 0, first - a, 0], [1, 1, first - a + n, k.shape[3]])
+        ttnn.deallocate(rm)
+        return out
+
+    def kv_rows_logical(self, source: int, first: int, n: int):
+        """KV rows ``first .. first + n`` (physical rows of ``source``'s tensor) as logical bf16 row-major
+        ``[1, 1, n, 512]`` in either format (exact; a BFP8_ROWS tensor's rows are gathered by scatter, then decoded)."""
+        from models.demos.deepseek_v3_d_p.tt.v41.pool import from_bfp8_rows, is_bfp8_rows, scatter_rows
+
+        t = self.kv[source]
+        if not is_bfp8_rows(t):
+            return _owned_slice(t, first, n)
+        m = n + n % 2
+        tmp = bfp8_zeros(self.mesh_device, (1, 1, 16 * m, 32))
+        scatter_rows(t, tmp, self.seq_index, src_base=first, dst_base=0, stride=0, rows=n)
+        rows = from_bfp8_rows(tmp)
+        ttnn.deallocate(tmp)
+        if m != n:
+            part = ttnn.slice(rows, [0, 0, 0, 0], [1, 1, n, rows.shape[3]])
+            ttnn.deallocate(rows)
+            rows = part
+        return rows
+
+    def write_kv_rows_logical(self, source: int, rows, first: int):
+        """Logical bf16 rows ``[1, 1, n, 512]`` into ``source``'s KV tensor from physical row ``first`` (the receiving
+        half of a crossing), encoded for a BFP8_ROWS tensor."""
+        n = rows.shape[2]
+        self._write_rows(
+            self.kv[source], self._encode(rows, self.kv_format(self.config.compress_ratio(source))), first, n=n
+        )
+
+    def write_index_k_rows(self, source: int, rows, first: int):
+        """bf16 row-major keys ``[1, 1, n, 128]`` into ``source``'s index-key store from key ``first`` (the receiving
+        half of a crossing; a bfp8 store takes ``first`` on a tile boundary)."""
+        if self.index_format == "bfp8":
+            self._write_bfp8_keys(source, rows, first)
+        else:
+            self._write_rows(self.index_k[source], rows, first)
 
     def write_window_rows(self, layer: int, rows):
         """Decode (``tt/v41/decode.py``): place ``layer``'s carry at rows [0, WINDOW_SLOT) and ``rows`` ``[1, 1, n,
         d]`` (the token's window KV on every row, the same on every chip; logical values of
         ``layer_kv_format(layer)``) at WINDOW_SLOT, so row WINDOW_SLOT is the token's and
         ``update_window_carry(layer, 1)`` is the ring shift. Returns the tensor its attention reads."""
+        assert self.compressed_kv_format != MlaKvCacheFormat.BFP8_ROWS, "tt/v41/decode.py: bf16 or scaled-fp8 states"
         dst = self.kv_tensor(layer)
         self._write_rows(dst, self.window_carry[layer], 0)
         self._write_rows(dst, self._encode(rows, self.layer_kv_format(layer)), WINDOW_SLOT)
@@ -702,6 +918,7 @@ class V41PrefillState:
         """Decode: compressed row ``j`` of ``source`` from row 0 of ``kv_rows`` ``[1, 1, n, d]`` (logical values of the
         source's format) and ``index_k_rows`` ``[1, 1, n, index_head_dim]`` (the same on every chip)."""
         ratio = self.config.compress_ratio(source)
+        assert self.compressed_kv_format != MlaKvCacheFormat.BFP8_ROWS and self.index_format == "bf16"
         for cache, rows, offset, fmt in (
             (self.kv[source], kv_rows, self.geometry.kv_row_of_compressed(j), self.kv_format(ratio)),
             (self.index_k[source], index_k_rows, j, MlaKvCacheFormat.BF16_RM),
@@ -711,6 +928,7 @@ class V41PrefillState:
 
     def copy_compressed_row(self, source: int, src: int, dst: int):
         """Decode: copy compressed row ``src`` of ``source`` (KV and index key, as stored) to row ``dst``."""
+        assert self.compressed_kv_format != MlaKvCacheFormat.BFP8_ROWS and self.index_format == "bf16"
         assert source not in self.index_k_tiled, "the tiled index-K twin follows write_compressed only (prefill chunks)"
         for cache, offset in ((self.kv[source], self.geometry.kv_row_of_compressed(0)), (self.index_k[source], 0)):
             row = ttnn.slice(cache, [0, 0, offset + src, 0], [1, 1, offset + src + 1, cache.shape[3]])
@@ -721,6 +939,11 @@ class V41PrefillState:
         """After ``layer``'s attention: its carry becomes the last WINDOW_SLOT rows ending at the chunk's
         last valid token (rows [length, length + WINDOW_SLOT) of the window region)."""
         src = self.kv_tensor(layer)
+        from models.demos.deepseek_v3_d_p.tt.v41.pool import is_bfp8_rows
+
+        if is_bfp8_rows(src):  # rows [length, length + WINDOW_SLOT) scattered, any alignment
+            self._write_rows(self.window_carry[layer], src, 0, n=WINDOW_SLOT, src_first=length)
+            return
         carry = ttnn.slice(src, [0, 0, length, 0], [1, 1, length + WINDOW_SLOT, src.shape[3]])
         self._write_rows(self.window_carry[layer], carry, 0)
 

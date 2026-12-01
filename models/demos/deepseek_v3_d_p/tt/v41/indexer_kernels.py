@@ -21,6 +21,7 @@ import ttnn
 
 _KERNEL_DIR = "models/demos/deepseek_v3_d_p/tt/v41/kernels"
 _TILE_BYTES = 32 * 32 * 2  # bf16 tile
+_BFP8_TILE_BYTES = 1088  # bfloat8_b tile: 64 exponent bytes, 1,024 mantissa bytes
 SEGMAX_BLOCK = 4  # tiles per segment-max chunk: 4096 consecutive row elements
 PIN_PAGE = 8  # entries of the per-chip ``query_first`` pin page (V41ChunkTables.query_first)
 SENTINEL = 0xFFFFFFFF
@@ -243,8 +244,23 @@ def candidate_scores(q, w, k, ids, pin, start: int, rows_visible: int, block_bas
     ``relu(Q @ K^T)`` rounded to bf16 per head, and the heads summed by ``W @ S`` in fp32 (HiFi4). ``base_page``
     (uint32 row-major [1, 1, 1, P], P >= 32): the page of the slot's block 0 is read from its word 1 on device
     instead of ``block_base`` (the one-live-row capture, the live user is a per-step input, not
-    a constant of the capture); ``ids``, ``pin`` and ``rows_visible`` stay the slot's own, as with ``block_base``."""
-    for t, dtype, what in ((q, ttnn.bfloat16, "query"), (w, ttnn.bfloat16, "weights"), (k, ttnn.bfloat16, "index-K")):
+    a constant of the capture); ``ids``, ``pin`` and ``rows_visible`` stay the slot's own, as with ``block_base``.
+
+    ``k`` may also be bfloat8_b block pages ``[1, P, 32, 32]`` TILE (the decode pool under
+    ``TT_V41_POOL_INDEX_FORMAT=bfp8``, ``pool.to_bfp8_key_pages``: one 1,088-byte tile a block of 8 keys, key ``kk``'s
+    dims ``32 j ..`` at tile row ``8 j + kk``). The reader then reads a block as one page and copies its 8-byte exponent
+    and 128-byte mantissa runs into the bfp8 K tiles itself (bytes only), and compute takes them without a tilize: the
+    same arithmetic on the same values as bf16 pages holding them."""
+    bfp8_pages = k.dtype == ttnn.bfloat8_b
+    if bfp8_pages:
+        memory = k.memory_config()
+        assert k.layout == ttnn.TILE_LAYOUT and tuple(k.shape)[2:] == (32, 32) and k.shape[0] == 1, tuple(k.shape)
+        assert (
+            memory.buffer_type == ttnn.BufferType.DRAM and not memory.is_sharded()
+        ), "index-K must be DRAM-interleaved"
+    for t, dtype, what in ((q, ttnn.bfloat16, "query"), (w, ttnn.bfloat16, "weights")) + (
+        () if bfp8_pages else ((k, ttnn.bfloat16, "index-K"),)
+    ):
         _check_row_major(t, dtype, f"candidate_scores {what}")
     _check_row_major(ids, ttnn.uint32, "candidate_scores ids")
     dyn = base_page is not None
@@ -264,7 +280,9 @@ def candidate_scores(q, w, k, ids, pin, start: int, rows_visible: int, block_bas
     batch = _largest_divisor(tile_rows)
     per_read = _largest_divisor(tile_rows, (8, 4, 2, 1))
     nblocks = rows_visible // CANDSCORE_BLOCK
-    if k.shape[3] == CANDSCORE_BLOCK * 128:  # block pages already (persistent): no copy
+    if bfp8_pages:  # bfp8 block pages (persistent): a page a block, no copy
+        assert (nblocks if dyn else block_base + nblocks) <= k.shape[1], (block_base, nblocks, tuple(k.shape))
+    elif k.shape[3] == CANDSCORE_BLOCK * 128:  # block pages already (persistent): no copy
         assert (nblocks if dyn else block_base + nblocks) <= k.shape[2], (block_base, nblocks, tuple(k.shape))
     else:
         assert k.shape[3] == 128 and block_base == 0 and rows_visible <= k.shape[2], (tuple(k.shape), rows_visible)
@@ -307,7 +325,7 @@ def candidate_scores(q, w, k, ids, pin, start: int, rows_visible: int, block_bas
         ttnn.KernelDescriptor(
             kernel_source=f"{_KERNEL_DIR}/candscore_reader.cpp",
             core_ranges=cores,
-            compile_time_args=[0, 1, 2, 3, nk, per_read, int(dyn)]
+            compile_time_args=[0, 1, 2, 3, nk, per_read, int(dyn), int(bfp8_pages), 6]
             + ttnn.TensorAccessorArgs(q).get_compile_time_args()
             + ttnn.TensorAccessorArgs(w).get_compile_time_args()
             + ttnn.TensorAccessorArgs(ids).get_compile_time_args()
@@ -329,7 +347,7 @@ def candidate_scores(q, w, k, ids, pin, start: int, rows_visible: int, block_bas
         ttnn.KernelDescriptor(
             kernel_source=f"{_KERNEL_DIR}/candscore_compute.cpp",
             core_ranges=cores,
-            compile_time_args=[nk, batch],
+            compile_time_args=[nk, batch, int(bfp8_pages)],
             runtime_args=compute_args,
             config=ttnn.ComputeConfigDescriptor(
                 math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
@@ -340,11 +358,17 @@ def candidate_scores(q, w, k, ids, pin, start: int, rows_visible: int, block_bas
     cbs = [
         _cb(0, 2 * 4 * _TILE_BYTES, cores),  # query rows (two queries)
         _cb(1, 2 * _TILE_BYTES, cores),  # head-weight row pages (row 0; rows 1-31 zero)
-        _cb(2, 2 * 4 * per_read * _TILE_BYTES, cores),  # gathered index-K rows
+        # gathered index-K rows; bfp8 pages: the reader's page staging (4 * per_read pages, never pushed)
+        _cb(2, 4 * per_read * _BFP8_TILE_BYTES, cores, ttnn.bfloat8_b, _BFP8_TILE_BYTES)
+        if bfp8_pages
+        else _cb(2, 2 * 4 * per_read * _TILE_BYTES, cores),
         _cb(3, nk * 4, cores, dtype=ttnn.uint32, page=nk * 4),  # reader: the query's ids
         _cb(4, 4 * _TILE_BYTES, cores),  # Q tiles [heads, dims]
         _cb(5, _TILE_BYTES, cores),  # W tile
-        _cb(6, 4 * batch * _TILE_BYTES, cores),  # K tiles [rows, dims]
+        # K tiles [rows, dims]; bfp8 pages: bfp8 tiles the reader assembles, double-buffered
+        _cb(6, 2 * 4 * batch * _BFP8_TILE_BYTES, cores, ttnn.bfloat8_b, _BFP8_TILE_BYTES)
+        if bfp8_pages
+        else _cb(6, 4 * batch * _TILE_BYTES, cores),
         _cb(7, batch * _TILE_BYTES, cores),  # S = relu(Q K^T) [heads, rows]
         _cb(16, 2 * batch * _TILE_BYTES, cores),  # O = W S (row 0)
         _cb(8, writer_scratch, cores, page=writer_scratch),  # writer: pin | ids | two output rows
@@ -396,12 +420,22 @@ def range_scores(
     scored by core ``c % rows`` into slot ``c // rows`` of its row; the bound is read on device, so only the visible
     chunks are read and computed and the op is trace-safe. One op (kernels/rangescore_*). ``dyn``: the user and its
     newest row are words 0 and 2 of ``pin`` (a per-step host page; ``user`` is ignored): the one-live-row capture's
-    selection of the live user alone, whichever slot it is."""
+    selection of the live user alone, whichever slot it is.
+
+    ``k`` may also be bfloat8_b tiles of the same shape (the decode pool's ``index_k`` under
+    ``TT_V41_POOL_INDEX_FORMAT=bfp8``, ``pool.to_bfp8_key_tiles``): the reader then reads 1,088-byte tile pages into a
+    bfp8 K buffer and compute reconfigures srcA for Q K^T, the same arithmetic on the same values as bf16 tiles
+    holding them."""
     for t, what in ((q, "query"), (w, "weights")):
         _check_row_major(t, ttnn.bfloat16, f"range_scores {what}")
     _check_row_major(pin, ttnn.uint32, "range_scores pin")
     memory = k.memory_config()
-    assert k.layout == ttnn.TILE_LAYOUT and k.dtype == ttnn.bfloat16, "range_scores index-K must be tiled bf16"
+    assert k.layout == ttnn.TILE_LAYOUT and k.dtype in (
+        ttnn.bfloat16,
+        ttnn.bfloat8_b,
+    ), "range_scores index-K must be tiled bf16 or bfloat8_b"
+    bfp8 = k.dtype == ttnn.bfloat8_b
+    k_tile = _BFP8_TILE_BYTES if bfp8 else _TILE_BYTES
     assert memory.buffer_type == ttnn.BufferType.DRAM and not memory.is_sharded(), "index-K must be DRAM-interleaved"
     assert width % 32 == 0 and (k.shape[2], k.shape[3]) == (width, 128), (width, tuple(k.shape))
     row = user if row is None else row
@@ -436,7 +470,7 @@ def range_scores(
         ttnn.KernelDescriptor(
             kernel_source=f"{_KERNEL_DIR}/rangescore_reader.cpp",
             core_ranges=core_set,
-            compile_time_args=[0, 1, 2, 3, chunk, tile_rows, nrows, pin_rows, int(dyn)]
+            compile_time_args=[0, 1, 2, 3, chunk, tile_rows, nrows, pin_rows, int(dyn), k_tile]
             + ttnn.TensorAccessorArgs(q).get_compile_time_args()
             + ttnn.TensorAccessorArgs(w).get_compile_time_args()
             + ttnn.TensorAccessorArgs(k).get_compile_time_args()
@@ -456,7 +490,7 @@ def range_scores(
         ttnn.KernelDescriptor(
             kernel_source=f"{_KERNEL_DIR}/rangescore_compute.cpp",
             core_ranges=core_set,
-            compile_time_args=[chunk, tile_rows, nrows],
+            compile_time_args=[chunk, tile_rows, nrows, int(bfp8)],
             runtime_args=compute_args,
             config=ttnn.ComputeConfigDescriptor(
                 math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
@@ -468,7 +502,10 @@ def range_scores(
     cbs = [
         _cb(0, 4 * _TILE_BYTES, core_set),  # the query's row-major [32 heads, 128] block (4 tile-sized pages)
         _cb(1, 2 * _TILE_BYTES, core_set),  # head-weight row page (row 0; rows 1-31 zero)
-        _cb(2, 2 * 4 * chunk * _TILE_BYTES, core_set),  # K tiles [rows, dims] of two chunks
+        # K tiles [rows, dims] of two chunks (bf16, or the pool's bfloat8_b tiles)
+        _cb(2, 2 * 4 * chunk * k_tile, core_set, ttnn.bfloat8_b, k_tile)
+        if bfp8
+        else _cb(2, 2 * 4 * chunk * k_tile, core_set),
         _cb(3, meta, core_set, dtype=ttnn.uint32, page=meta),  # reader -> compute: the visible tile rows
         _cb(4, 4 * _TILE_BYTES, core_set),  # Q tiles [heads, dims]
         _cb(5, _TILE_BYTES, core_set),  # W tile

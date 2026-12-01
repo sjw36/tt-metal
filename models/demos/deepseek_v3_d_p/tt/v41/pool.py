@@ -24,6 +24,15 @@ prefill state's rows into one rank's slot with the other ranks' indices set to t
 store its logical rows as row-major rows, as tiled bf16 (each row lands in its tile's faces, so a pool the indexer
 scores stays tiled and is never converted again) or as block pages of ``BLOCK_ROWS`` rows (the pages the candidate
 scorer gathers); a user's rows are addressed as logical rows ``u * (cap + 32) + t`` in every form.
+
+``TT_V41_POOL_INDEX_FORMAT=bfp8``: the index keys in
+``bfloat8_b`` instead of bf16, in both stores. ``index_k[src]`` keeps its shape as standard bfloat8_b tiles (read
+whole by ``indexer_score_dsa``, which takes a bfp8 K); the candidate source's block pages are one bfloat8_b tile a
+page, ``[1, pages, 32, 32]``, block ``p``'s key ``kk`` dims ``32 j .. 32 j + 31`` at tile row ``8 j + kk`` (the order
+``candidate_scores``' bfp8 gather copies whole runs from). 136 B a key in each against 256. Every key is an FP4
+E2M1 QDQ value with a power-of-two scale a 32-group, which bfp8 holds exactly, so the stores change bytes,
+not values. A step's one key a user is written by a read-modify-write of its tile or page (``scatter_bfp8_keys``);
+a join encodes the state's rows and copies whole tiles and pages (``copy_pages``). Unset: bf16, as before.
 """
 
 import os
@@ -43,6 +52,7 @@ ROWS = 32  # the decode tile
 RING = 128  # window ring slots per layer: the sliding window (SLIDING_WINDOW <= 128, asserted)
 SENTINEL = 0xFFFFFFFF
 _KERNEL = "models/demos/deepseek_v3_d_p/tt/v41/kernels/scatter_rows.cpp"
+_COPY_KERNEL = "models/demos/deepseek_v3_d_p/tt/v41/kernels/copy_pages.cpp"
 
 
 BLOCK_ROWS = 8  # logical rows per block page (CANDIDATE_BLOCK_SIZE: the candidate scorer reads a block as one page)
@@ -57,7 +67,215 @@ BFP8_ROW_STAGE = 576  # scatter_rows mode 3: a staged bfp8 half-tile row (the ti
 
 def is_bfp8_rows(t) -> bool:
     """``t`` is a BFP8_ROWS tensor: bfloat8_b TILE ``[1, 1, 16 * rows, 32]``, two 512-wide logical rows a tile."""
-    return t.dtype == ttnn.bfloat8_b and t.layout == ttnn.TILE_LAYOUT and t.shape[3] == 32
+    return t.dtype == ttnn.bfloat8_b and t.layout == ttnn.TILE_LAYOUT and t.shape[3] == 32 and t.shape[1] == 1
+
+
+# --- the index keys in bfp8 (TT_V41_POOL_INDEX_FORMAT=bfp8) --------------------------------------------------------
+POOL_INDEX_FORMAT = "TT_V41_POOL_INDEX_FORMAT"
+BFP8_TILE_BYTES = 1088  # a bfloat8_b 32 x 32 tile: 64 exponent bytes (one a face row), four 256-byte mantissa faces
+
+
+def pool_index_format() -> str:
+    """The decode pool's index-key format: ``bf16`` (unset, the default) or ``bfp8``."""
+    value = os.environ.get(POOL_INDEX_FORMAT, "") or "bf16"
+    assert value in ("bf16", "bfp8"), f"{POOL_INDEX_FORMAT}={value}: bf16 or bfp8"
+    return value
+
+
+def is_bfp8_key_tiles(t) -> bool:
+    """``t`` holds index keys as standard bfloat8_b tiles: ``[..., rows, 128]`` TILE."""
+    return t.dtype == ttnn.bfloat8_b and t.layout == ttnn.TILE_LAYOUT and t.shape[3] == 128
+
+
+def is_bfp8_key_pages(t) -> bool:
+    """``t`` holds index keys as bfloat8_b block pages: ``[1, pages, 32, 32]`` TILE, one tile a block of 8 keys."""
+    return (
+        t.dtype == ttnn.bfloat8_b
+        and t.layout == ttnn.TILE_LAYOUT
+        and tuple(t.shape)[2:] == (32, 32)
+        and t.shape[0] == 1
+        and t.shape[1] > 1
+    )
+
+
+def to_bfp8_key_tiles(keys):
+    """Index keys ``[1, 1, n, 128]`` bf16 (any layout, ``n`` a multiple of 32) -> bfloat8_b TILE ``[1, 1, n, 128]``:
+    each exponent group the 16 dims of one key a face row holds."""
+    assert keys.shape[3] == 128 and keys.shape[2] % 32 == 0, tuple(keys.shape)
+    rm = keys if keys.layout == ttnn.ROW_MAJOR_LAYOUT else ttnn.to_layout(keys, ttnn.ROW_MAJOR_LAYOUT)
+    out = ttnn.to_layout(rm, ttnn.TILE_LAYOUT, dtype=ttnn.bfloat8_b)
+    if rm is not keys:
+        ttnn.deallocate(rm)
+    return out
+
+
+def to_bfp8_key_pages(keys):
+    """Index keys ``[1, 1, n, 128]`` bf16 (``n`` a multiple of 8) -> bfloat8_b block pages ``[1, n / 8, 32, 32]``:
+    page ``p`` the keys ``8 p .. 8 p + 7``, key ``kk``'s dims ``32 j .. 32 j + 31`` at tile row ``8 j + kk`` (each
+    exponent group the same 16 dims of one key as in ``to_bfp8_key_tiles``). The keys are rounded by
+    ``to_bfp8_key_tiles`` first, so both stores hold the same values for any input: the device's bfp8 conversion of a
+    ``[pages, 32, 32]`` tensor was found to round non-exact values differently from that of ``[n, 128]``
+    (test_v41_bfp8_index.py, the ``spread`` keys; the pool's FP4 keys are exact either way)."""
+    n = keys.shape[2]
+    assert keys.shape[3] == 128 and n % BLOCK_ROWS == 0 and n // BLOCK_ROWS > 1, tuple(keys.shape)
+    if n % 32 == 0:
+        tiles = to_bfp8_key_tiles(keys)
+        rm = ttnn.to_layout(ttnn.typecast(tiles, ttnn.bfloat16), ttnn.ROW_MAJOR_LAYOUT)  # bfp8-exact bf16
+        ttnn.deallocate(tiles)
+    else:
+        rm = keys if keys.layout == ttnn.ROW_MAJOR_LAYOUT else ttnn.to_layout(keys, ttnn.ROW_MAJOR_LAYOUT)
+    blocks = ttnn.reshape(rm, (n // BLOCK_ROWS, BLOCK_ROWS, 4, 32))
+    ordered = ttnn.permute(blocks, (0, 2, 1, 3))  # [n / 8, 4 (dims tile j), 8 (key kk), 32]
+    pages = ttnn.reshape(ordered, (1, n // BLOCK_ROWS, 32, 32))
+    out = ttnn.to_layout(pages, ttnn.TILE_LAYOUT, dtype=ttnn.bfloat8_b)
+    ttnn.deallocate(ordered)
+    if rm is not keys:
+        ttnn.deallocate(rm)
+    return out
+
+
+def from_bfp8_key_pages(t):
+    """The inverse of ``to_bfp8_key_pages``: ``[1, 1, 8 pages, 128]`` bf16 row-major (exact)."""
+    assert is_bfp8_key_pages(t), (t.dtype, t.layout, tuple(t.shape))
+    pages = t.shape[1]
+    rm = ttnn.to_layout(ttnn.typecast(t, ttnn.bfloat16), ttnn.ROW_MAJOR_LAYOUT)
+    ordered = ttnn.permute(ttnn.reshape(rm, (pages, 4, BLOCK_ROWS, 32)), (0, 2, 1, 3))
+    return ttnn.reshape(ordered, (1, 1, pages * BLOCK_ROWS, 128))
+
+
+def scatter_bfp8_keys(src, dst, idx, dst_base: int = 0, stride: int = 0, rows: int | None = None):
+    """``scatter_rows`` for bfp8 index keys: key ``i`` of ``src`` (bfloat8_b TILE ``[1, 1, n, 128]``,
+    ``to_bfp8_key_tiles``) to logical row ``dst_base + i * stride + idx[i]`` of ``dst``, an ``index_k`` store
+    (bfloat8_b tiles, ``kernels/scatter_rows.cpp`` mode 4) or block pages (``to_bfp8_key_pages``' layout, mode 5),
+    skipping sentinel entries; in place. A key's exponent bytes are single bytes (tiles) or 8-byte runs (pages) and a
+    Blackhole DRAM write needs 16-byte alignment, so each row is a read-modify-write of its destination tile(s) in
+    L1, all rows on one core in order with a write barrier between them: exact for any index. For the step's one key
+    a user (the join copies pages instead: ``copy_pages``)."""
+    assert is_bfp8_key_tiles(src) and src.shape[2] % 32 == 0, (src.dtype, src.layout, tuple(src.shape))
+    if is_bfp8_key_tiles(dst):
+        mode = 4
+    else:
+        assert is_bfp8_key_pages(dst), (dst.dtype, dst.layout, tuple(dst.shape))
+        mode = 5
+    for t, what in ((src, "src"), (dst, "dst"), (idx, "idx")):
+        memory = t.memory_config()
+        assert memory.buffer_type == ttnn.BufferType.DRAM and not memory.is_sharded(), f"scatter_bfp8_keys {what}"
+    assert idx.dtype == ttnn.uint32 and idx.layout == ttnn.ROW_MAJOR_LAYOUT and idx.shape[2] == 1, tuple(idx.shape)
+    n = idx.shape[3] if rows is None else rows
+    assert 0 < n <= idx.shape[3] and n <= src.shape[2] and n <= 64, (n, tuple(idx.shape), tuple(src.shape))
+    coords, cores = _cores(src.device(), 1)
+    args = ttnn.RuntimeArgs()
+    cx, cy = coords[0]
+    args[cx][cy] = [src.buffer_address(), dst.buffer_address(), idx.buffer_address(), 0, dst_base, stride, 0, n, n]
+    accessors = (
+        ttnn.TensorAccessorArgs(src).get_compile_time_args()
+        + ttnn.TensorAccessorArgs(dst).get_compile_time_args()
+        + ttnn.TensorAccessorArgs(idx).get_compile_time_args()
+    )
+    kernel = ttnn.KernelDescriptor(
+        kernel_source=_KERNEL,
+        core_ranges=cores,
+        compile_time_args=[0, BFP8_TILE_BYTES, mode, BLOCK_ROWS, 4] + accessors,
+        runtime_args=args,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    # the index window (64-byte lines), the source's key tile row (4 tiles), the destination tiles (4, or 1 page)
+    scratch = 64 + (n * 4 + 16 * 4 + 63) // 64 * 64 + 8 * BFP8_TILE_BYTES
+    page = ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=scratch)
+    cbs = [ttnn.CBDescriptor(total_size=scratch, core_ranges=cores, format_descriptors=[page])]
+    return ttnn.generic_op([src, idx, dst], ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=cbs))
+
+
+def copy_pages(src, dst, idx, dst_page: int, row0: int, pages_per_group: int, rows_per_group: int):
+    """Copy every page ``j`` of ``src`` (bfloat8_b tiles, DRAM-interleaved) to page ``dst_page + j`` of ``dst`` unless
+    ``idx[row0 + (j // pages_per_group) * rows_per_group]`` is the sentinel (``kernels/copy_pages.cpp``): the bfp8
+    join's whole tiles (``pages_per_group`` 4, ``rows_per_group`` 32) and block pages (1 and 8), skipped on the ranks
+    whose comp index is the sentinel, as ``scatter_rows`` skips rows. In place on ``dst``."""
+    assert src.dtype == dst.dtype == ttnn.bfloat8_b and src.layout == dst.layout == ttnn.TILE_LAYOUT
+    assert idx.dtype == ttnn.uint32 and idx.layout == ttnn.ROW_MAJOR_LAYOUT and idx.shape[2] == 1
+    total = 1
+    for d in src.shape:
+        total *= d
+    n_pages = total // 1024
+    assert n_pages % pages_per_group == 0, (n_pages, pages_per_group)
+    groups = n_pages // pages_per_group
+    assert row0 + (groups - 1) * rows_per_group < idx.shape[3], (row0, groups, rows_per_group, tuple(idx.shape))
+    coords, cores = _cores(src.device(), min(groups, 64))
+    args = ttnn.RuntimeArgs()
+    for (cx, cy), (first, count) in zip(coords, _split(groups, len(coords))):
+        args[cx][cy] = [src.buffer_address(), dst.buffer_address(), idx.buffer_address(), dst_page, row0, first, count]
+    accessors = (
+        ttnn.TensorAccessorArgs(src).get_compile_time_args()
+        + ttnn.TensorAccessorArgs(dst).get_compile_time_args()
+        + ttnn.TensorAccessorArgs(idx).get_compile_time_args()
+    )
+    kernel = ttnn.KernelDescriptor(
+        kernel_source=_COPY_KERNEL,
+        core_ranges=cores,
+        compile_time_args=[0, BFP8_TILE_BYTES, pages_per_group, rows_per_group] + accessors,
+        runtime_args=args,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    scratch = 64 + 64 + 8 * BFP8_TILE_BYTES  # one index line, then up to eight pages in flight
+    page = ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=scratch)
+    cbs = [ttnn.CBDescriptor(total_size=scratch, core_ranges=cores, format_descriptors=[page])]
+    return ttnn.generic_op([src, idx, dst], ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=cbs))
+
+
+def join_bfp8_keys(state_k, index_k, blocks, comp, u: int, cap: int, n: int, piece: int = 65536):
+    """The join's index keys into a bfp8 pool: rows ``0 .. n`` of the state's bf16 keys ``state_k`` ``[1, 1, T, 128]``
+    row-major, in pieces of ``piece`` rows (a transient of 136 B a row a store), encoded and copied as whole tiles into
+    slot ``u`` of ``index_k`` and, if given, as block pages into ``blocks`` (the slot's rows start at ``u * (cap +
+    32)``, a tile and a page boundary); a tile or page whose first row's ``comp`` entry is the sentinel is skipped (the
+    other ranks' chips). Rows past ``n`` in the last tile are the state's own rows past it (zeros past the state),
+    never visible to the slot's scorers."""
+    total = state_k.shape[2]
+    base = u * (cap + 32)
+    for a in range(0, n, piece):
+        m = -(-(min(a + piece, n) - a) // 32) * 32
+        avail = min(m, total - a)
+        # a slice of the whole tensor is the tensor itself (no copy), so only what this loop made is deallocated
+        part = ttnn.slice(state_k, [0, 0, a, 0], [1, 1, a + avail, 128])
+        own = part is not state_k and part.buffer_address() != state_k.buffer_address()
+        if avail < m:
+            padded = ttnn.pad(part, [(0, 0), (0, 0), (0, m - avail), (0, 0)], 0.0)
+            if own:
+                ttnn.deallocate(part)
+            part, own = padded, True
+        tiles = to_bfp8_key_tiles(part)
+        copy_pages(tiles, index_k, comp, dst_page=(base + a) // 32 * 4, row0=a, pages_per_group=4, rows_per_group=32)
+        ttnn.deallocate(tiles)
+        if blocks is not None:
+            pages = to_bfp8_key_pages(part)
+            copy_pages(
+                pages, blocks, comp, dst_page=(base + a) // BLOCK_ROWS, row0=a, pages_per_group=1, rows_per_group=8
+            )
+            ttnn.deallocate(pages)
+        if own:
+            ttnn.deallocate(part)
+
+
+def join_bfp8_state_keys(state, src: int, index_k, blocks, comp, u: int, cap: int, n: int):
+    """The join's index keys from a bfp8 prefill state (``TT_V41_STATE_INDEX_FORMAT=bfp8``) into a
+    bfp8 pool: the state's own bfp8 tiles (and, for the candidate source, block pages) copied as whole tiles and pages
+    into slot ``u`` (``copy_pages``; a page whose first row's ``comp`` entry is the sentinel skipped), no encode: the
+    same bytes ``join_bfp8_keys`` writes from the bf16 keys of the same values. Rows past ``n`` in the last tile are
+    the state's rows past it, never visible to the slot's scorers."""
+    base = u * (cap + 32)
+    m = -(-n // 32) * 32
+    if m == 0:
+        return
+    store = state.index_k[src]
+    tiles = ttnn.slice(store, [0, 0, 0, 0], [1, 1, m, store.shape[3]])  # never the whole store (a tile past its rows)
+    copy_pages(tiles, index_k, comp, dst_page=base // 32 * 4, row0=0, pages_per_group=4, rows_per_group=32)
+    ttnn.deallocate(tiles)
+    if blocks is not None:
+        sp = state.index_k_blocks[src]
+        whole = m // BLOCK_ROWS == sp.shape[1]  # a full-range slice is the store itself: never freed
+        pages = sp if whole else ttnn.slice(sp, [0, 0, 0, 0], [1, m // BLOCK_ROWS, 32, 32])
+        copy_pages(pages, blocks, comp, dst_page=base // BLOCK_ROWS, row0=0, pages_per_group=1, rows_per_group=8)
+        if not whole:
+            ttnn.deallocate(pages)
 
 
 def to_bfp8_rows(rows):
@@ -207,6 +425,7 @@ class V41DecodePool:
         kv_format,
         ring_slots: int = RING,
         parking: bool = False,
+        index_format: str | None = None,
     ):
         """The pool of ``users_per_rank`` slots per mesh row for the layer schedule ``layers`` (all of a model's
         layers in serving) up to ``max_seq_len`` positions per user, compressed rows in ``kv_format``.
@@ -216,7 +435,8 @@ class V41DecodePool:
         ``parking`` (``TT_V41_DEFER_FINAL``): one replicated copy of the 40 window carries per
         slot, the state a parked request's final chunk restores from (``park_carries`` / ``unpark_carries``),
         allocated here, before any capture; the slot's rings are not a durable copy, since every decode step writes
-        every slot's ring at ``step % RING``, live or idle."""
+        every slot's ring at ``step % RING``, live or idle. ``index_format``: the index keys' format, ``bf16`` or
+        ``bfp8`` (default ``TT_V41_POOL_INDEX_FORMAT``, unset bf16; the module docstring)."""
         assert 0 < users_per_rank <= ROWS, users_per_rank
         assert config.SLIDING_WINDOW <= RING and WINDOW_SLOT == RING
         assert ring_slots >= RING, ring_slots
@@ -250,6 +470,11 @@ class V41DecodePool:
         # TT_V41_POOL_KV_FORMAT=bfp8_rows: the compressed sources' rows as bfp8 half-tiles, a TILE
         # tensor of 16 rows of 32 a logical row; the prefill states stay bf16 and the join encodes their rows
         assert kv_format != MlaKvCacheFormat.BFP8_ROWS or not parking, "BFP8_ROWS pool: no parking"
+        # TT_V41_POOL_INDEX_FORMAT=bfp8: both index-key stores in bfloat8_b; no parking (the
+        # restore reads the keys back into a bf16 state)
+        self.index_format = index_format or pool_index_format()
+        assert self.index_format in ("bf16", "bfp8"), self.index_format
+        assert self.index_format == "bf16" or not parking, "bfp8 index keys: no parking"
         for src, slot in self.slots.items():
             fmt = kv_format if src >= 0 else MlaKvCacheFormat.BF16_RM
             w = fmt.storage_width(self.kv_geometry) if src >= 0 else config.HEAD_DIM
@@ -272,12 +497,28 @@ class V41DecodePool:
                 # (never written, zero keys) is what it scores there
                 assert (slot.cap + 32) % 32 == 0, slot.cap  # a user's rows start on a tile and a block page
                 rows = users_per_rank * (slot.cap + 32)
-                tiled = replicated_zeros(mesh_device, rows, idim, ttnn.bfloat16, ttnn.TILE_LAYOUT)
-                self.index_k[src] = ttnn.reshape(tiled, (users_per_rank, 1, slot.cap + 32, idim))
-                if src == config.CANDIDATE_SOURCE_LAYER:
-                    self.index_k_blocks[src] = replicated_zeros(
-                        mesh_device, rows // BLOCK_ROWS, BLOCK_ROWS * idim, ttnn.bfloat16
-                    )
+                if self.index_format == "bfp8":
+                    # zeros filled on device (replicated_zeros' slice_write would relabel a bfp8 tensor bf16)
+                    def zeros(shape):
+                        return ttnn.zeros(
+                            shape,
+                            dtype=ttnn.bfloat8_b,
+                            layout=ttnn.TILE_LAYOUT,
+                            device=mesh_device,
+                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        )
+
+                    self.index_k[src] = zeros([users_per_rank, 1, slot.cap + 32, idim])
+                    if src == config.CANDIDATE_SOURCE_LAYER:
+                        self.index_k_blocks[src] = zeros([1, rows // BLOCK_ROWS, 32, 32])
+                    assert all(t.dtype == ttnn.bfloat8_b for t in (self.index_k[src], *self.index_k_blocks.values()))
+                else:
+                    tiled = replicated_zeros(mesh_device, rows, idim, ttnn.bfloat16, ttnn.TILE_LAYOUT)
+                    self.index_k[src] = ttnn.reshape(tiled, (users_per_rank, 1, slot.cap + 32, idim))
+                    if src == config.CANDIDATE_SOURCE_LAYER:
+                        self.index_k_blocks[src] = replicated_zeros(
+                            mesh_device, rows // BLOCK_ROWS, BLOCK_ROWS * idim, ttnn.bfloat16
+                        )
         # fp32 (kv, score) projections of every ratio-2 source's last token per slot row (the compressor carry)
         self.carry = {
             src: tuple(self._replicated(torch.zeros(1, 1, ROWS, config.HEAD_DIM), ttnn.float32) for _ in range(2))
@@ -416,7 +657,18 @@ class V41DecodePool:
     # --- joining ----------------------------------------------------------------------------------------------
     def write_index_keys(self, source: int, keys, idx, dst_base: int = 0, stride: int = 0, rows: int | None = None):
         """``scatter_rows`` of row-major index keys into every representation of ``source``'s pool (the tiled slots,
-        and the block pages of the candidate source): logical row ``dst_base + i * stride + idx[i]``."""
+        and the block pages of the candidate source): logical row ``dst_base + i * stride + idx[i]``. In a bfp8 pool the
+        keys (bf16, at most a step's tile of them) are encoded once and written by ``scatter_bfp8_keys``."""
+        if self.index_format == "bfp8":
+            assert keys.shape[2] <= 64, ("bfp8 index keys: the step's rows; a join copies pages", tuple(keys.shape))
+            encoded = to_bfp8_key_tiles(keys)
+            scatter_bfp8_keys(encoded, self.index_k[source], idx, dst_base=dst_base, stride=stride, rows=rows)
+            if source in self.index_k_blocks:
+                scatter_bfp8_keys(
+                    encoded, self.index_k_blocks[source], idx, dst_base=dst_base, stride=stride, rows=rows
+                )
+            ttnn.deallocate(encoded)
+            return
         scatter_rows(keys, self.index_k[source], idx, dst_base=dst_base, stride=stride, rows=rows)
         if source in self.index_k_blocks:
             scatter_rows(keys, self.index_k_blocks[source], idx, dst_base=dst_base, stride=stride, rows=rows)
@@ -454,11 +706,17 @@ class V41DecodePool:
         """The device ops of ``join`` on the index buffers ``idx`` (as ``join_inputs``, on device): the same graph
         for every state of the geometry and every step (capturable per state, slot and index width)."""
         bfp8 = self.kv_format == MlaKvCacheFormat.BFP8_ROWS
-        # a BFP8_ROWS pool joins bf16 states (their rows encoded here); every other pool joins its own format
-        assert state.compressed_kv_format == (MlaKvCacheFormat.BF16_RM if bfp8 else self.kv_format), (
+        # a BFP8_ROWS pool joins bf16 states (their rows encoded here) or BFP8_ROWS states (their rows copied as they
+        # are); every other pool joins its own format
+        state_bfp8 = state.compressed_kv_format == MlaKvCacheFormat.BFP8_ROWS
+        assert state.compressed_kv_format == self.kv_format or (
+            bfp8 and state.compressed_kv_format == MlaKvCacheFormat.BF16_RM
+        ), (
             state.compressed_kv_format,
             self.kv_format,
         )
+        state_keys_bfp8 = getattr(state, "index_format", "bf16") == "bfp8"
+        assert not state_keys_bfp8 or self.index_format == "bfp8", "a bfp8 state's keys join a bfp8-key pool"
         assert state.geometry.max_seq_len <= self.max_seq_len, (state.geometry.max_seq_len, self.max_seq_len)
         cfg, g = self.config, state.geometry
         u = slot % self.users
@@ -467,7 +725,18 @@ class V41DecodePool:
             comp, cap = idx[f"comp{ratio}"], self.slots[src].cap
             n = min(cap, g.compressed_rows(ratio), comp.shape[3])  # the index width bounds the rows copied
             base = u * self.slots[src].rows + self.comp_row(src)
-            if bfp8:
+            if state_bfp8:
+                # the state's rows are the pool's format already: a row copy (mode 3), sentinel rows skipped
+                scatter_rows(
+                    state.kv[src],
+                    self.kv[src],
+                    comp,
+                    src_base=g.kv_row_of_compressed(0),
+                    dst_base=base,
+                    stride=1,
+                    rows=n,
+                )
+            elif bfp8:
                 self._join_bfp8_rows(state.kv[src], self.kv[src], comp, g.kv_row_of_compressed(0), base, n)
             else:
                 scatter_rows(
@@ -479,12 +748,20 @@ class V41DecodePool:
                     stride=1,
                     rows=n,
                 )
-            self.write_index_keys(src, state.index_k[src], comp, dst_base=u * (cap + 32), stride=1, rows=n)
-        assert state.window_carry[self.layers[0]].shape[2] == RING
+            if state_keys_bfp8:
+                join_bfp8_state_keys(state, src, self.index_k[src], self.index_k_blocks.get(src), comp, u, cap, n)
+            elif self.index_format == "bfp8":
+                join_bfp8_keys(state.index_k[src], self.index_k[src], self.index_k_blocks.get(src), comp, u, cap, n)
+            else:
+                self.write_index_keys(src, state.index_k[src], comp, dst_base=u * (cap + 32), stride=1, rows=n)
+        carry0 = state.window_carry[self.layers[0]]
+        assert carry0.shape[2] // (16 if is_bfp8_rows(carry0) else 1) == RING, tuple(carry0.shape)  # logical rows
         for layer in self.layers:
             base = u * self.slot_rows(layer) + self.ring_row(layer)
             carry = state.window_carry[layer]
-            if bfp8 and self.source_of(layer) >= 0:
+            if state_bfp8 and self.source_of(layer) >= 0:
+                scatter_rows(carry, self.kv_tensor(layer), idx["ring"], dst_base=base)  # bfp8 rows to bfp8 rings
+            elif bfp8 and self.source_of(layer) >= 0:
                 encoded = to_bfp8_rows(carry)
                 scatter_rows(encoded, self.kv_tensor(layer), idx["ring"], dst_base=base)
                 ttnn.deallocate(encoded)
@@ -553,6 +830,7 @@ class V41DecodePool:
         (so the ops can be captured per width and replayed for any prefix in the bucket). ``probe(tag)`` is called
         after each gather (a memory probe). Returns the op counts."""
         assert state.compressed_kv_format == self.kv_format, (state.compressed_kv_format, self.kv_format)
+        assert self.index_format == "bf16", "a restore reads bf16 index keys back (TT_V41_POOL_INDEX_FORMAT unset)"
         assert state.geometry.max_seq_len <= self.max_seq_len, (state.geometry.max_seq_len, self.max_seq_len)
         assert length % 32 == 0 and 0 < length <= state.geometry.max_seq_len, length
         cfg, g = self.config, state.geometry

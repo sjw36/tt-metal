@@ -60,7 +60,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.layout import TP_AXIS
 from models.demos.deepseek_v3_d_p.tt.v41.moe import TtV41Moe
 from models.demos.deepseek_v3_d_p.tt.v41.moe_c1 import _SENTINEL as C1_ONEHOT_SENTINEL
 from models.demos.deepseek_v3_d_p.tt.v41.moe_c1 import C1Moe
-from models.demos.deepseek_v3_d_p.tt.v41.pool import RING, V41DecodePool, scatter_rows, to_bfp8_rows
+from models.demos.deepseek_v3_d_p.tt.v41.pool import RING, V41DecodePool, pool_index_format, scatter_rows, to_bfp8_rows
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_post
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_check
 from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import SK_MHC, take_prenormed, take_qdq
@@ -616,7 +616,12 @@ class TtV41BatchDecoder(TtV41Decoder):
         # ``bfp8_rows`` keeps the states bf16 and the pool's rows bfp8 half-tiles. Unset: the states' format.
         pool_format = os.environ.get("TT_V41_POOL_KV_FORMAT")
         pool_format = MlaKvCacheFormat(pool_format) if pool_format else model.kv_format
-        assert pool_format != MlaKvCacheFormat.BFP8_ROWS or model.kv_format == MlaKvCacheFormat.BF16_RM, model.kv_format
+        # a BFP8_ROWS pool joins bf16 states (encoded at the join) or BFP8_ROWS states (copied)
+        assert pool_format != MlaKvCacheFormat.BFP8_ROWS or model.kv_format in (
+            MlaKvCacheFormat.BF16_RM,
+            MlaKvCacheFormat.BFP8_ROWS,
+        ), model.kv_format
+        assert model.kv_format != MlaKvCacheFormat.BFP8_ROWS or pool_format == MlaKvCacheFormat.BFP8_ROWS, pool_format
         self.pool = V41DecodePool(
             self.mesh_device,
             self.config,
@@ -626,6 +631,7 @@ class TtV41BatchDecoder(TtV41Decoder):
             pool_format,
             ring_slots=self.POOL_RING_SLOTS,
             parking=parking,
+            index_format=pool_index_format(),
         )
         self.slots: dict[int, _User] = {}
         self.last_restore: dict = {}
@@ -686,6 +692,10 @@ class TtV41BatchDecoder(TtV41Decoder):
         # select in published candidate blocks builds none of that ratio. ``all`` (the default): as before.
         self.stage_masks = os.environ.get("V41_DECODE_STAGE_MASKS", "all")
         assert self.stage_masks in ("all", "read"), self.stage_masks
+        # TT_V41_POOL_INDEX_FORMAT=bfp8: the pool's index
+        # keys in bfloat8_b, read by indexer_score_dsa (a bfp8 K), candidate_scores (bfp8 block pages) and, with
+        # V41_DECODE_SINGLE_QUERY=1, range_scores (bfp8 K tiles); the c1 selection
+        # (V41_DECODE_C1_INDEX, which PP4 does not run) is refused below
         # V41_DECODE_SDPA=local: the SDPA of both captures on the chip's own heads;
         # ``flash``: those heads through the flash-decode program (its constants allocated
         # here, before any capture; one merge slot a core: the c1 capture's live rows are 1 + K <= 8)
@@ -727,6 +737,7 @@ class TtV41BatchDecoder(TtV41Decoder):
         # ``c1pin`` per ratio, ``c1all``), read on device by the scorers, so the capture carries no slot; the
         # selection is placed into the tile's row by the ``c1put`` page (``c1_place``), the other rows sentinels
         self.c1_index = os.environ.get("V41_DECODE_C1_INDEX", "0") == "1"
+        assert not (self.pool.index_format == "bfp8" and self.c1_index), "bfp8 index keys: no V41_DECODE_C1_INDEX"
         if self.c1_index:
             assert (
                 self.c1 and self.single_query

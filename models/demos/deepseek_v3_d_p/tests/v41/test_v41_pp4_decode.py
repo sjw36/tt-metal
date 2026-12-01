@@ -22,6 +22,10 @@ token, the validate skill's full-depth decode check.
 * ``V41_PP4_DEC_DUMP``  ``torch.save`` destination for every step's logits of one slot a mesh row (slots 0 and
   ``USERS``, fp32 on the host) and every slot's argmax, so two runs in two processes (a bf16 and a bfp8 pool) can
   be compared on the logits themselves
+* ``V41_PP4_SEL_DUMP``  ``torch.save`` destination for every step's selections, read from the stages' exported
+  buffers (``pp4_decode.StageDecoder.selections``): per index source the top-k rows of every
+  slot, and the candidate source's published blocks, so two runs (a bf16 and a bfp8 index pool) can be compared on
+  which rows and blocks were selected, layer by layer
 * ``V41_PP4_PROFILE_STAGE``  under the device profiler (``TT_METAL_DEVICE_PROFILER=1``): after the ``STEPS`` steps
   (which must include the capture, so at least three), ``V41_PP4_PROFILE_REPLAYS`` (3) more steps of that stage
   alone, its captured step replayed on the in-buffers the last step left (kernel durations do not depend on their
@@ -115,6 +119,10 @@ STEPS = int(os.environ.get("V41_PP4_STEPS", 32))
 TRACE = os.environ.get("V41_PP4_DEC_TRACE", "0") == "1"
 OUT = os.environ.get("V41_PP4_OUT")
 DUMP = os.environ.get("V41_PP4_DEC_DUMP")
+SEL_DUMP = os.environ.get("V41_PP4_SEL_DUMP")
+# The selection dump was not ported onto this test's restructured step
+# loop: refused rather than silently ignored
+assert not SEL_DUMP, "V41_PP4_SEL_DUMP is not ported onto this tree's PP4 decode test"
 TEXT_REPEAT = os.environ.get("V41_PP4_TEXT_REPEAT", "0") == "1"
 TEXT_BASE = 150000  # tokens of the text taken as the repeated unit (it has ~180K)
 PROMPTS = os.environ.get("V41_PP4_PROMPTS", "same")
@@ -276,6 +284,7 @@ def test_v41_pp4_decode(mesh_device, device_params):
         "prompts": PROMPTS,
         "distinct_prompts": NDIST,
         "stride": STRIDE if NDIST > 1 else None,
+        "pool_index_format": os.environ.get("TT_V41_POOL_INDEX_FORMAT", "") or "bf16",
     }
 
     def build(mesh, layers, embedding, head):

@@ -130,6 +130,7 @@ def test_large_cache_zeroed_on_device(mesh_device, device_params):
     for fmt in V41PrefillState.FORMATS:
         state = V41PrefillState(mesh_device, C, max_seq, chunk, [0, 2, 3, 20], kv_format=fmt)
         kv = state.kv[20]
-        assert kv.shape[2] == state.geometry.kv_rows(1) and kv.shape[2] * kv.shape[3] > ZERO_BLOCK_BYTES
+        per_row = fmt.rows_per_row  # BFP8_ROWS: 16 tensor rows of 32 a logical row
+        assert kv.shape[2] == per_row * state.geometry.kv_rows(1) and kv.shape[2] * kv.shape[3] > ZERO_BLOCK_BYTES
         for t in (kv, state.kv[2], state.index_k[20], state.swa_scratch, state.window_carry[20]):
             assert bool((_all_chips(mesh_device, t) == 0).all()), fmt

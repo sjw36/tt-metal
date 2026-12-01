@@ -364,7 +364,13 @@ class TtV41Indexer(LightweightModule):
         q_rows = q.shape[2]
         assert masked or (tables.generic and index_k_tiled is not None), "an unmasked score needs the generic path"
         mask = tables.chunk_mask(self.ratio, width + 32) if tables.generic and masked else None
-        if (mask is not None or not masked) and index_k_tiled is not None:
+        if index_k.dtype == ttnn.bfloat8_b:
+            # a bfp8 prefill state (TT_V41_STATE_INDEX_FORMAT=bfp8): its keys are bfloat8_b
+            # tiles with a tile past the rows, read as the scorer's bfp8 K with no tilize (ratio 2: the tile past
+            # ``width`` is the pad, whose columns the visibility tail masks, as the zero pad's are)
+            assert not tables.generic and index_k.layout == ttnn.TILE_LAYOUT, "bfp8 state keys: position-specific graph"
+            k = ttnn.slice(index_k, [0, 0, 0, 0], [1, 1, width + (32 if self.ratio != 1 else 0), self.head_dim])
+        elif (mask is not None or not masked) and index_k_tiled is not None:
             # the tiled prefix with its pad tile in one slice (TT_V41_PREFILL_MASK_ONCE)
             k = ttnn.slice(index_k_tiled, [0, 0, 0, 0], [1, 1, width + 32, self.head_dim])
         else:
@@ -397,7 +403,8 @@ class TtV41Indexer(LightweightModule):
         # which masks nothing real); rows before the chunk's own are visible to all its queries, and the chunk's
         # own rows (and the pad tile) follow the start-independent pattern of the tables' visibility tail, which
         # is added to that region only and written back in place
-        k = ttnn.pad(k, [(0, 0), (0, 0), (0, 32), (0, 0)], 0.0)
+        if k.dtype != ttnn.bfloat8_b:  # a bfp8 state's slice carries its pad tile already
+            k = ttnn.pad(k, [(0, 0), (0, 0), (0, 32), (0, 0)], 0.0)
         score = self._score(q, k, w, chunk_start_idx=width)  # [1, 1, q_rows, width + 32]
         first, end = start // self.ratio, score.shape[3]
         tail = ttnn.to_layout(ttnn.slice(score, [0, 0, 0, first], [1, 1, q_rows, end]), ttnn.TILE_LAYOUT)
@@ -449,7 +456,8 @@ class TtV41Indexer(LightweightModule):
     def candidate_rows(self, x, qr, index_k, tables, start: int, ids):
         """A candidate index source's score over its queries' candidate rows only (``candidate_scores``): [1, 1, R,
         K * block] bf16 row-major, rank r's rows at [r * block, (r + 1) * block), -inf for sentinels and rows past the
-        query; the layout ``gather_runs`` makes of the full score."""
+        query; the layout ``gather_runs`` makes of the full score. ``index_k`` may be a bfp8 state's block pages
+        (``V41PrefillState.index_k_blocks``), read from page 0."""
         assert self.uses_candidates and self.ratio == 1
         q, w = self._query(x, qr, tables, start)
         q = ttnn.to_layout(ttnn.experimental.nlp_concat_heads(q), ttnn.ROW_MAJOR_LAYOUT)
@@ -786,11 +794,15 @@ class TtV41Indexer(LightweightModule):
         length: int,
         candidates: CandidateBlocks | None = None,
         index_k_tiled=None,
+        index_k_pages=None,
     ):
-        """-> (top-k rows [1, 1, S/(sp*tp), k] uint32 row-major (sentinel tail), published CandidateBlocks or None)."""
+        """-> (top-k rows [1, 1, S/(sp*tp), k] uint32 row-major (sentinel tail), published CandidateBlocks or None).
+        ``index_k_pages``: a bfp8 state's block pages of the candidate source, which the candidate rows read."""
         visible, width = self._width(start, length, tables)
         if self.uses_candidates and candidates.ids is not None and width >= SPARSE_SCORE_MIN_WIDTH:
-            rows = self.candidate_rows(x, qr, index_k, tables, start, candidates.ids)
+            pages = index_k_pages if index_k.dtype == ttnn.bfloat8_b else index_k
+            assert pages is not None, "a bfp8 state's candidate rows read its block pages"
+            rows = self.candidate_rows(x, qr, pages, tables, start, candidates.ids)
             return self._topk_in_rows(rows, candidates.ids, min(self.config.INDEX_TOPK, visible)), None
         bounded = self._bounded(tables, width, visible, index_k_tiled)
         score, visible = self.scores(x, qr, index_k, tables, start, length, index_k_tiled, masked=not bounded)

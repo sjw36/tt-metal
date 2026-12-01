@@ -41,6 +41,12 @@ issues every stage before it waits for any: ``prepare`` (the host inputs, staged
 whatever it runs), ``launch`` (the replay, not awaited) and, once the caller has synchronized the stage, ``finish``
 (the logits read on the last stage, the slots advanced). Together they are ``decode()``'s replay path without its two
 synchronizations, which the stage's one command queue makes unnecessary for ordering.
+
+``V41_PP4_SEL_DUMP``: every index source of the
+stage copies its step's top-k ``[1, 1, 32, INDEX_TOPK]`` and the candidate source its users' published lists (row
+``u`` of ``[1, 1, 32, CANDIDATE_TOPK_BLOCKS]``) into out-buffers allocated before any capture, inside the step, so a
+traced step exports its selections with no host work; the test reads them back between steps (``selections``) to
+compare two runs' selections layer by layer.
 """
 
 import os
@@ -253,6 +259,37 @@ class StageDecoder(TtV41BatchDecoder):
         # what a stage before the last returns from its step: a tile per rank, so that a step reading ids
         # (``DeviceSampler.rows_to_host``) parses it; its values are never used
         self.dummy = _alloc(mesh, (1, 1, ROWS * self.sp, 32), ttnn.float32, tile)
+        # V41_PP4_SEL_DUMP: the step's selections, layer by layer (the module docstring)
+        self.sel_dump: dict[int, Any] = {}
+        self.cand_dump = None
+        if os.environ.get("V41_PP4_SEL_DUMP"):
+            for layer in model.layers:
+                if layer in C.INDEX_SOURCE_LAYERS:
+                    self.sel_dump[layer] = _alloc(mesh, (1, 1, ROWS, C.INDEX_TOPK), ttnn.uint32, rm)
+            if C.CANDIDATE_SOURCE_LAYER in model.layers:
+                self.cand_dump = _alloc(mesh, (1, 1, ROWS, C.CANDIDATE_TOPK_BLOCKS), ttnn.uint32, rm)
+            index = self._index
+
+            def index_dumping(indexer, *a, **k):
+                topk, published = index(indexer, *a, **k)
+                if self.stepping and indexer.layer in self.sel_dump:
+                    ttnn.copy(topk, self.sel_dump[indexer.layer])
+                    if (
+                        self.cand_dump is not None
+                        and indexer.layer == C.CANDIDATE_SOURCE_LAYER
+                        and not _empty(published)
+                    ):
+                        kb = C.CANDIDATE_TOPK_BLOCKS
+                        for u in range(self.users):
+                            ids = published[u].ids  # the tile's [1, 1, ROWS, kb] (row u the user's) or [1, 1, 1, kb]
+                            row = ids if int(ids.shape[2]) == 1 else ttnn.slice(ids, [0, 0, u, 0], [1, 1, u + 1, kb])
+                            ttnn.experimental.slice_write(
+                                row, self.cand_dump, [0, 0, u, 0], [1, 1, u + 1, kb], [1, 1, 1, 1]
+                            )
+                return topk, published
+
+            self._index = index_dumping
+
         if plan_out is not None:
             for src in plan_out["kv"]:
                 _EXPORT_ROWS[id(self.pool.kv[src])] = (self, self._export_key(src), self.outb[f"rows{src}"])
@@ -265,6 +302,22 @@ class StageDecoder(TtV41BatchDecoder):
                 return write(source, keys, idx, *a, **k)
 
             self.pool.write_index_keys = write_exporting
+
+    def selections(self) -> dict:
+        """The last step's exported selections (``V41_PP4_SEL_DUMP``) on the host: per index source ``[sp, users,
+        INDEX_TOPK]`` and, for the candidate source, ``"cand"`` ``[sp, users, CANDIDATE_TOPK_BLOCKS]``, int64 uint32
+        values (the sentinel 0xFFFFFFFF), chip ``(r, 0)`` of each mesh row (TP chips hold the same selection)."""
+        from models.demos.deepseek_v3_d_p.tests.v41.pp4_pipeline import chip_tensors
+
+        sp, tp = tuple(self.mesh_device.shape)
+        out = {}
+        named = dict(self.sel_dump)
+        if self.cand_dump is not None:
+            named["cand"] = self.cand_dump
+        for name, buf in named.items():
+            chips = chip_tensors(buf).reshape(sp, tp, ROWS, -1)
+            out[name] = chips[:, 0, : self.users].clone()
+        return out
 
     @staticmethod
     def _export_key(src: int) -> str:

@@ -64,10 +64,7 @@ from models.demos.deepseek_v3_d_p.reference.deepseek_v41_flash_config import (
 from models.demos.deepseek_v3_d_p.tests.v41.weight_cache import routed_expert_dtype  # type: ignore[import-not-found]
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand  # type: ignore[import-not-found]
 from models.demos.deepseek_v3_d_p.tt.v41.block import TtV41Block  # type: ignore[import-not-found]
-from models.demos.deepseek_v3_d_p.tt.v41.cache import (  # type: ignore[import-not-found]
-    V41PrefillState,
-    replicated_zeros,
-)
+from models.demos.deepseek_v3_d_p.tt.v41.cache import V41PrefillState  # type: ignore[import-not-found]
 from models.demos.deepseek_v3_d_p.tt.v41.engram_checkpoint import build_engram_modules  # type: ignore[import-not-found]
 from models.demos.deepseek_v3_d_p.tt.v41.head import TtV41Embedding, TtV41Head  # type: ignore[import-not-found]
 from models.demos.deepseek_v3_d_p.tt.v41.mhc import initial_pre_mix  # type: ignore[import-not-found]
@@ -181,15 +178,15 @@ class PP4StageState(V41PrefillState):  # type: ignore[misc]
 
     def __init__(self, mesh_device: Any, config: Any, max_seq_len: int, chunk: int, layers: Sequence[int], **kw: Any):
         super().__init__(mesh_device, config, max_seq_len, chunk, list(layers), **kw)
-        g, idim = self.geometry, config.INDEX_HEAD_DIM
+        g = self.geometry
         self.external_sources = external_sources(layers)
         for source in self.external_sources:
             ratio = config.compress_ratio(source)
-            fmt = self.kv_format(ratio)
-            self.kv[source] = replicated_zeros(
-                mesh_device, g.kv_rows(ratio), fmt.storage_width(self.kv_geometry), fmt.storage_dtype
-            )
-            self.index_k[source] = replicated_zeros(mesh_device, g.compressed_rows(ratio), idim, ttnn.bfloat16)
+            # in the state's formats (a bfp8 state's replicas are bfp8 too)
+            self.kv[source] = self.kv_zeros_like(source)
+            self.index_k[source] = self.index_zeros(g.compressed_rows(ratio))
+            if self.index_format == "bfp8" and source == config.CANDIDATE_SOURCE_LAYER:
+                self.index_k_blocks[source] = self.page_zeros(g.compressed_rows(ratio))
 
 
 def carve_stages(

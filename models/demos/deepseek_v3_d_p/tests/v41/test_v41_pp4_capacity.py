@@ -98,7 +98,9 @@ def pool_bytes(layers, users: int, ctx: int, fmt) -> dict:
         consumers = [l for l in layers if C.compress_ratio(l) and C.kv_source(l) == src]
         cap = ctx // ratio
         kv = int(users * (128 * len(consumers) + cap) * width * elem)
-        keys = users * (cap + 32) * C.INDEX_HEAD_DIM * 2
+        # TT_V41_POOL_INDEX_FORMAT=bfp8: 1,088-byte bfloat8_b tiles, 136 B a 128-dim key
+        key_bytes = C.INDEX_HEAD_DIM * (136 / 128 if os.environ.get("TT_V41_POOL_INDEX_FORMAT") == "bfp8" else 2)
+        keys = int(users * (cap + 32) * key_bytes)
         blocks = keys if src == C.CANDIDATE_SOURCE_LAYER else 0
         out[f"source{src}"] = {"kv": kv, "index_k": keys, "index_k_blocks": blocks, "consumers": len(consumers)}
     swa = [l for l in layers if C.compress_ratio(l) == 0]
@@ -147,6 +149,7 @@ def test_v41_pp4_capacity(mesh_device, device_params):
     result = {
         "label": "PP4_STAGE_CAPACITY",
         "trace_region_size": TRACE_REGION,
+        "pool_index_format": os.environ.get("TT_V41_POOL_INDEX_FORMAT", "") or "bf16",
         "chunk": CHUNK,
         "weight_cache": str(root),
         "kv_format": str(fmt),

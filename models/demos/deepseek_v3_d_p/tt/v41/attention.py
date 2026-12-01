@@ -308,9 +308,10 @@ class TtV41Attention(LightweightModule):
             weight=self.kv_norm,
             epsilon=self.eps,
         )
-        # stage 1 (BF16) stores the reference's QDQ values; SCALED_FP8 quantizes the unrounded KV itself
+        # stage 1 (BF16) stores the reference's QDQ values; SCALED_FP8 quantizes the unrounded KV itself; BFP8_ROWS
+        # stores the reference's QDQ values rounded to bfp8, as the decode pool does
         kv_format = state.layer_kv_format(self.layer)
-        reference_values = kv_format == MlaKvCacheFormat.BF16_RM
+        reference_values = kv_format in (MlaKvCacheFormat.BF16_RM, MlaKvCacheFormat.BFP8_ROWS)
         kv = self._rope(kv, cos, sin)
         kv_tensor = state.write_window(self.layer, fp8_qdq(kv) if reference_values else kv)
 
@@ -334,6 +335,7 @@ class TtV41Attention(LightweightModule):
                     length,
                     state.selection.get("candidates"),
                     index_k_tiled=state.index_k_tiled.get(src),
+                    index_k_pages=getattr(state, "index_k_blocks", {}).get(src),
                 )
                 state.selection["topk"] = compressed
                 if candidates is not None:

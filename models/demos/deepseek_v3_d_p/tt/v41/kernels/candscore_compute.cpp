@@ -12,7 +12,11 @@
 // which is the reference's score order (per head a bf16 q . k, relu, weighted sum over the heads). The writer takes
 // row 0 of every O tile. Tile-rows are processed in batches of BATCH (one tilize / matmul / matmul phase each).
 //
-// compile_time_args = [K, BATCH]; runtime args = [row_count].
+// BFP8 (bfloat8_b block pages): the reader assembles the bfp8 K tiles in cb_k itself, so there
+// is no K tilize; srcA is reconfigured between the bf16 tilizes, the bfp8 K of Q K^T and the bf16 S of W S (srcB stays
+// bf16 throughout). HiFi4 on the same values: the same products as bf16 K tiles holding them.
+//
+// compile_time_args = [K, BATCH, BFP8]; runtime args = [row_count].
 
 #include <cstdint>
 
@@ -20,6 +24,7 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
+#include "api/compute/reconfig_data_format.h"
 #include "api/compute/tilize.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
@@ -42,6 +47,7 @@ ALWI void tilize_blocks(uint32_t blocks) {
 void kernel_main() {
     constexpr uint32_t K = get_compile_time_arg_val(0);
     constexpr uint32_t BATCH = get_compile_time_arg_val(1);
+    constexpr bool BFP8 = get_compile_time_arg_val(2) != 0;
     const uint32_t row_count = get_arg_val<uint32_t>(0);
 
     constexpr uint32_t cb_qrm = tt::CBIndex::c_0;
@@ -67,14 +73,22 @@ void kernel_main() {
     MATH((llk_math_reconfig_remap(true)));
 
     for (uint32_t row = 0; row < row_count; ++row) {
+        if constexpr (BFP8) {
+            reconfig_data_format_srca(cb_qrm);  // the tilizes read bf16 rows through srcA
+        }
         tilize_blocks<DIM_TILES, cb_qrm, cb_q>(1);
         tilize_blocks<1, cb_wrm, cb_w>(1);
         q.wait_front(DIM_TILES);
         w.wait_front(1);
         for (uint32_t c0 = 0; c0 < TILE_ROWS; c0 += BATCH) {
-            tilize_blocks<DIM_TILES, cb_krm, cb_k>(BATCH);
+            if constexpr (!BFP8) {
+                tilize_blocks<DIM_TILES, cb_krm, cb_k>(BATCH);
+            }
 
             matmul_init(cb_q, cb_k, 1);
+            if constexpr (BFP8) {
+                reconfig_data_format_srca(cb_k);
+            }
             pack_relu_config(ReluConfig::zero());
             kt.wait_front(DIM_TILES * BATCH);
             s.reserve_back(BATCH);
@@ -93,6 +107,9 @@ void kernel_main() {
             pack_relu_config(ReluConfig::none());
 
             matmul_init(cb_w, cb_s, 0);
+            if constexpr (BFP8) {
+                reconfig_data_format_srca(cb_s);
+            }
             s.wait_front(BATCH);
             out.reserve_back(BATCH);
             for (uint32_t b = 0; b < BATCH; ++b) {

@@ -15,7 +15,11 @@
 // a chunk at or past the bound is not computed. CB traffic is in whole chunks (CHUNK result tiles pushed, the
 // first n meaningful) so the pointers never straddle the wrap.
 //
-// compile_time_args = [CHUNK, TR, NCORES]; runtime args = [core_index].
+// BFP8 (the pool's index keys as bfloat8_b tiles, TT_V41_POOL_INDEX_FORMAT=bfp8): cb_k holds
+// bfp8 K tiles, so srcA is reconfigured between the bf16 tilizes, the bfp8 K of Q K^T and the bf16 S of W S (srcB stays
+// bf16 throughout), as candscore_compute.cpp does for its bfp8 pages. HiFi4 on the same values: the same products.
+//
+// compile_time_args = [CHUNK, TR, NCORES, BFP8]; runtime args = [core_index].
 
 #include <cstdint>
 
@@ -23,6 +27,7 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
+#include "api/compute/reconfig_data_format.h"
 #include "api/compute/tilize.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
@@ -46,6 +51,7 @@ void kernel_main() {
     constexpr uint32_t CHUNK = get_compile_time_arg_val(0);
     constexpr uint32_t TR = get_compile_time_arg_val(1);
     constexpr uint32_t NCORES = get_compile_time_arg_val(2);
+    constexpr bool BFP8 = get_compile_time_arg_val(3) != 0;
     const uint32_t core = get_arg_val<uint32_t>(0);
 
     constexpr uint32_t cb_qrm = tt::CBIndex::c_0;
@@ -74,6 +80,9 @@ void kernel_main() {
     const uint32_t vt = meta.read_tile_value(0, 0);
     meta.pop_front(1);
 
+    if constexpr (BFP8) {
+        reconfig_data_format_srca(cb_qrm);  // the tilizes read bf16 rows through srcA
+    }
     tilize_blocks<DIM_TILES, cb_qrm, cb_q>(1);
     tilize_blocks<1, cb_wrm, cb_w>(1);
     q.wait_front(DIM_TILES);
@@ -91,6 +100,9 @@ void kernel_main() {
         const uint32_t n = t1 - t0;
 
         matmul_init(cb_q, cb_k, 1);
+        if constexpr (BFP8) {
+            reconfig_data_format_srca(cb_k);
+        }
         pack_relu_config(ReluConfig::zero());
         kt.wait_front(DIM_TILES * CHUNK);
         s.reserve_back(CHUNK);
@@ -109,6 +121,9 @@ void kernel_main() {
         pack_relu_config(ReluConfig::none());
 
         matmul_init(cb_w, cb_s, 0);
+        if constexpr (BFP8) {
+            reconfig_data_format_srca(cb_s);
+        }
         s.wait_front(CHUNK);
         out.reserve_back(CHUNK);
         for (uint32_t b = 0; b < n; ++b) {
