@@ -800,6 +800,11 @@ class TtMoe(LightweightModule):
             else:
                 padding_config = self.gate.build_padding_config(actual_isl, padding_side, actual_start or 0)
 
+        # V41_SK_MOE=...,shared: the router's program also takes the expert input
+        sk_expert_x = getattr(self, "sk_expert_x", None)
+        if sk_expert_x is not None:
+            assert expert_x is not None, "V41_SK_MOE=shared needs the expert input"
+            sk_expert_x(expert_x)
         scores, indices, gate_logits = self.gate(
             ttnn.view(x, (x.shape[0] * x.shape[1], x.shape[2])),
             actual_isl=actual_isl,
@@ -858,7 +863,10 @@ class TtMoe(LightweightModule):
         # Input x is sharded: (dispatch_group_size/axis0, seq_len_per_chip, emb_dim/axis1)
         # Both shared_expert and dispatch need full emb_dim, so all-gather first
         # Only needed if there are multiple devices in TP axis (axis 1)
-        if self.mesh_device.shape[1] > 1:
+        sk_gathered = getattr(self, "sk_gathered", None)  # gathered by the router
+        if sk_gathered is not None:
+            x = sk_gathered()
+        elif self.mesh_device.shape[1] > 1:
             x = ttnn.experimental.all_gather_async(
                 x,
                 dim=-1,  # Gather along emb_dim
