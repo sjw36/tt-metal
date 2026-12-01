@@ -1237,7 +1237,8 @@ class TtV41BatchDecoder(TtV41Decoder):
             if layer in model.engram:
                 x = model.engram[layer](x, self.inputs["engram"][layer])
             attn_norm, ffn_norm = self.decode_norms.get(layer, (block.attn_norm, block.ffn_norm))
-            if "norm" in SK_MHC and isinstance(attn_norm, DecodeRmsNorm):
+            # the baseline's arm keeps the block's TtDistributedRmsNorm
+            if "norm" in SK_MHC and (hasattr(attn_norm, "epsilon") or isinstance(attn_norm, DecodeRmsNorm)):
                 block.residual._sk_norms = (attn_norm, ffn_norm)
             x, pre = block.residual(
                 x,

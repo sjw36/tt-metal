@@ -375,14 +375,16 @@ def decode_norm_params(norm, site):
         return norm
     import torch
 
-    n = norm._norm
+    # a DecodeRmsNorm wraps the block's TtDistributedRmsNorm; the baseline's arm uses the latter directly
+    n = getattr(norm, "_norm", norm)
+    width = getattr(norm, "width", None) or n.emb_dim // int(site.device.shape[1])
     tp = int(site.device.shape[1])
     chips = [ttnn.to_torch(d).float().reshape(-1) for d in ttnn.get_device_tensors(n.weight)]
-    if chips[0].numel() == norm.width * tp:  # replicated whole
+    if chips[0].numel() == width * tp:  # replicated whole
         g = chips[0]
     else:
-        assert chips[0].numel() >= norm.width, (chips[0].numel(), norm.width)
-        g = torch.cat([c[: norm.width] for c in chips[:tp]])
+        assert chips[0].numel() >= width, (chips[0].numel(), width)
+        g = torch.cat([c[:width] for c in chips[:tp]])
     return g, float(n.epsilon)
 
 
