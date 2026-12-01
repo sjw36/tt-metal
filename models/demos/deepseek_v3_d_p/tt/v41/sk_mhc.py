@@ -67,6 +67,14 @@ class SkSplit:
         self.cn_coords = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(self.n_cores, self.n_cores + self.NCN)]
         self.cn = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in self.cn_coords]) if self.NCN else None
         self.gamma = None
+        self.E = None
+        if self.NCN:  # the ones column, E[c, 0] = 1: a tile's row sums are its product with E
+            import torch
+
+            e = torch.zeros(1, 1, 32, 32)
+            e[0, 0, :, 0] = 1.0
+            self.E = ttnn.from_torch(e, device=self.mesh, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+                                     memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))
         self.hub = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
         split_cores = [ttnn.CoreCoord(i % self.gx, i // self.gx) for i in range(1, self.n_cores)]
         self.splits = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in split_cores])
@@ -221,7 +229,7 @@ class SkSplit:
                 cmodes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
             cn_compute.unpack_to_dest_mode = cmodes
             cn_rd_ct = [cb_x, cb_w, cb_const, cb_t, cb_p, cb_hi, cb_lo, self.C // 32, n, self.NU, self.NCN, SCOL]
-            cn_rd_ct += acc(x) + acc(pre_prev) + acc(gamma)
+            cn_rd_ct += acc(x) + acc(pre_prev) + acc(gamma) + acc(self.E)
             cn_cp_ct = [cb_x, cb_w, cb_h, cb_out, cb_const, cb_mix, cb_p, cb_nsb, cb_lo, cb_t, cb_o, n, self.NU, self.NCN]
             cn_cp_ct += [_f32(1.0 / (self.C * self.tp)), _f32(self.norm[1])]
             cn_wr_ct = [cb_mix, cb_p, cb_nsb, cb_o, self.NU] + acc(h_out)
@@ -298,7 +306,8 @@ class SkSplit:
                     cr, cw, cc = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
                     for j, c in enumerate(self.cn_coords):
                         col0 = j * self.NU
-                        cr[c.x][c.y] = [x.buffer_address(), pre_prev.buffer_address(), gamma.buffer_address(), col0, int(j == 0), 0, 1]
+                        cr[c.x][c.y] = [x.buffer_address(), pre_prev.buffer_address(), gamma.buffer_address(), col0, int(j == 0), 0, 1,
+                                        self.E.buffer_address(), j, 2] + cn_xy
                         cw[c.x][c.y] = [h_out.buffer_address(), col0, j, head.x, head.y, h.x, h.y, int(j == 0), 0, 1]
                         cc[c.x][c.y] = [int(j == 0)]
                     kernels += [
@@ -327,6 +336,7 @@ class SkSplit:
                 sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=self.cores, initial_value=0)]
                 if NORM:
                     sems.append(ttnn.SemaphoreDescriptor(id=1, core_ranges=self.cores, initial_value=0))
+                    sems.append(ttnn.SemaphoreDescriptor(id=2, core_ranges=self.cores, initial_value=0))
                 prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
                 ref = prog.kernels[3].runtime_args[0][0]
                 for nb_col, has in ((col + 1, col + 1 < self.tp), (col - 1, col > 0)):

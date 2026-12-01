@@ -6,17 +6,19 @@
 // part; tt/v41/sk_mhc.py SkSplit with norm): the collapse cores' reader. Collapse core j owns column tiles
 // [col0, col0 + NU) of every stream.
 //
-// 1. the ones column E (E[c, 0] = 1): the row sum of a tile is its product with E;
+// 1. the ones column E (E[c, 0] = 1, a DRAM constant): the row sum of a tile is its product with E;
 // 2. the core's NU column tiles of each of the N streams (unit-major: tile b * N + i), the gamma tiles;
-// 3. pre_prev's tile and from it the N coefficient tiles of the collapse (tile i: every column = pre_prev[:, i]),
-//    as mhc_mix_reader.cpp builds them;
+// 3. the N coefficient tiles of the collapse (tile i: every column = pre_prev[:, i], as mhc_mix_reader.cpp builds
+//    them): collapse core i < N builds tile i from pre_prev's tile and writes it to every collapse core's slot i
+//    (sem_k), so a core stores one tile's words, not N (5,000 scalar stores cost ~36 us);
 // 4. the head core (j = 0): the NCORES partial row sums the collapse cores' writers put in its cb_np2 (sem_p);
 // 5. the hub's TP-summed projection tile (written by the hub into cb_nr, then sem_c): its column SCOL (the norm's
 //    sum of squares over the full width) broadcast along each row into cb_nc.
 //
 // compile_time_args = [cb_in, cb_coef, cb_e, cb_g, cb_np2, cb_nr, cb_nc, CT, N, NU, NCORES, SCOL,
-//                      TensorAccessorArgs(x), TensorAccessorArgs(pre), TensorAccessorArgs(gamma)]
-// runtime args      = [x_addr, pre_addr, gamma_addr, col0, is_head, sem_p_id, sem_c_id]
+//                      TensorAccessorArgs(x), TensorAccessorArgs(pre), TensorAccessorArgs(gamma), TensorAccessorArgs(E)]
+// runtime args      = [x_addr, pre_addr, gamma_addr, col0, is_head, sem_p_id, sem_c_id, e_addr, my_index, sem_k_id,
+//                      NCORES x (noc x, noc y)]
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -30,6 +32,9 @@ void kernel_main() {
     const bool is_head = get_arg_val<uint32_t>(4) != 0;
     const uint32_t sem_p_id = get_arg_val<uint32_t>(5);
     const uint32_t sem_c_id = get_arg_val<uint32_t>(6);
+    const uint32_t e_addr = get_arg_val<uint32_t>(7);
+    const uint32_t me = get_arg_val<uint32_t>(8);
+    const uint32_t sem_k_id = get_arg_val<uint32_t>(9);
 
     constexpr uint32_t cb_in = get_compile_time_arg_val(0);
     constexpr uint32_t cb_coef = get_compile_time_arg_val(1);
@@ -46,12 +51,14 @@ void kernel_main() {
     constexpr auto x_args = TensorAccessorArgs<12>();
     constexpr auto pre_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto g_args = TensorAccessorArgs<pre_args.next_compile_time_args_offset()>();
+    constexpr auto e_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
     constexpr uint32_t F_TILE = 4096;
     constexpr uint32_t ONE = 0x3F800000u;
 
     const auto s_x = TensorAccessor(x_args, x_addr, F_TILE);
     const auto s_pre = TensorAccessor(pre_args, pre_addr, F_TILE);
     const auto s_g = TensorAccessor(g_args, gamma_addr, F_TILE);
+    const auto s_e = TensorAccessor(e_args, e_addr, F_TILE);
 
     // element (r, c) of an fp32 tile: four 16 x 16 faces, row-major within a face
     auto at = [](uint32_t r, uint32_t c) { return ((r / 16) * 2 + c / 16) * 256 + (r % 16) * 16 + (c % 16); };
@@ -73,19 +80,16 @@ void kernel_main() {
     // pre_prev's tile into the coefficient CB's slot N (scratch; the CB holds more than N + 1 tiles)
     cf.reserve_back(N);
     const uint32_t cf_base = cf.get_write_ptr();
-    noc_async_read(s_pre.get_noc_addr(0), cf_base + N * F_TILE, F_TILE);
+    if (me < N) {
+        noc_async_read(s_pre.get_noc_addr(0), cf_base + N * F_TILE, F_TILE);
+    }
 
     // 1. E
     {
         DataflowBuffer eb(cb_e);
         eb.reserve_back(1);
-        volatile tt_l1_ptr uint32_t* e = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(eb.get_write_ptr());
-        for (uint32_t i = 0; i < F_TILE / 4; ++i) {
-            e[i] = 0;
-        }
-        for (uint32_t c = 0; c < 32; ++c) {
-            e[at(c, 0)] = ONE;
-        }
+        noc_async_read(s_e.get_noc_addr(0), eb.get_write_ptr(), F_TILE);
+        noc_async_read_barrier();
         eb.push_back(1);
     }
 
@@ -93,18 +97,33 @@ void kernel_main() {
     in.push_back(NU * N);
     gb.push_back(NU);
 
-    // 3. the coefficients
-    {
+    // 3. the coefficients: this core's tile (if any) to every collapse core, then all N awaited
+    if (me < N) {
         volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cf_base + N * F_TILE);
-        for (uint32_t i = 0; i < N; ++i) {
-            volatile tt_l1_ptr uint32_t* k = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cf_base + i * F_TILE);
-            for (uint32_t r = 0; r < 32; ++r) {
-                const uint32_t v = p[at(r, i)];
-                for (uint32_t c = 0; c < 32; ++c) {
-                    k[at(r, c)] = v;
-                }
+        volatile tt_l1_ptr uint32_t* k = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cf_base + me * F_TILE);
+        for (uint32_t r = 0; r < 32; ++r) {
+            const uint32_t v = p[at(r, me)];
+            volatile tt_l1_ptr uint32_t* row0 = k + ((r / 16) * 2) * 256 + (r % 16) * 16;
+            volatile tt_l1_ptr uint32_t* row1 = row0 + 256;
+            for (uint32_t c = 0; c < 16; ++c) {
+                row0[c] = v;
+                row1[c] = v;
             }
         }
+        const uint32_t src = cf_base + me * F_TILE;
+        for (uint32_t i = 0; i < NCORES; ++i) {
+            const uint32_t nx = get_arg_val<uint32_t>(10 + 2 * i), ny = get_arg_val<uint32_t>(11 + 2 * i);
+            noc_async_write(src, get_noc_addr(nx, ny, src), F_TILE);
+        }
+        noc_async_write_barrier();
+        for (uint32_t i = 0; i < NCORES; ++i) {
+            const uint32_t nx = get_arg_val<uint32_t>(10 + 2 * i), ny = get_arg_val<uint32_t>(11 + 2 * i);
+            noc_semaphore_inc(get_noc_addr(nx, ny, get_semaphore(sem_k_id)), 1);
+        }
+    }
+    {
+        volatile tt_l1_ptr uint32_t* sem_k = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_k_id));
+        noc_semaphore_wait_min(sem_k, N);
         cf.push_back(N);
     }
 
