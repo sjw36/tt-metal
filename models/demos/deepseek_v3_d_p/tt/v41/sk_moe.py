@@ -170,7 +170,7 @@ class SkMoeTail:
                 cb(cb_coef, f32, 20, F_TILE),
                 cb(cb_csrc, f32, 2, F_TILE),
                 cb(cb_h, bf, self.TPC, X_TILE),
-                cb(cb_new, f32, 2, F_TILE),
+                cb(cb_new, f32, 4 * self.TPC, F_TILE),
             ]
         h = self.noc[0]
         c00, c11 = self.noc[0], self.noc[-1]
