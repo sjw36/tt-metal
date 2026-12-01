@@ -32,6 +32,7 @@ void kernel_main() {
     constexpr auto dbg_args = TensorAccessorArgs<sp_args.next_compile_time_args_offset()>();
     constexpr uint32_t DBG = get_compile_time_arg_val(dbg_args.next_compile_time_args_offset());
     constexpr uint32_t cb_shdr = get_compile_time_arg_val(dbg_args.next_compile_time_args_offset() + 1);
+    constexpr uint32_t SKIP = get_compile_time_arg_val(dbg_args.next_compile_time_args_offset() + 2);
     constexpr uint32_t X_TILE = 2048, F_TILE = 4096;
 
     const uint32_t role = get_arg_val<uint32_t>(0);
@@ -62,9 +63,11 @@ void kernel_main() {
             const uint32_t ko = j % GXS, p = j / GXS;
             const uint32_t ox = get_arg_val<uint32_t>(OX + ko);
             spb.wait_front(1);
-            noc_async_write(spb.get_read_ptr(), get_noc_addr(ox, oy, recv + ((p * 2 + up) * 4 + s) * F_TILE), F_TILE);
-            noc_async_write_barrier();
-            noc_semaphore_inc(get_noc_addr(ox, oy, get_semaphore(SEM_SOWN)), 1);
+            if (!(SKIP & 4)) {
+                noc_async_write(spb.get_read_ptr(), get_noc_addr(ox, oy, recv + ((p * 2 + up) * 4 + s) * F_TILE), F_TILE);
+                noc_async_write_barrier();
+                noc_semaphore_inc(get_noc_addr(ox, oy, get_semaphore(SEM_SOWN)), 1);
+            }
             spb.pop_front(1);
         }
         noc_async_atomic_barrier();
@@ -75,14 +78,16 @@ void kernel_main() {
         for (uint32_t p = 0; p < n_pairs; ++p) {
             const uint32_t j = get_arg_val<uint32_t>(PR + p);
             ao.wait_front(1);
-            noc_async_write(ao.get_read_ptr(), get_noc_addr(cx, cy, act + j * X_TILE), X_TILE);
-            noc_async_write_barrier();
-            noc_semaphore_inc(get_noc_addr(cx, cy, get_semaphore(SEM_ACTC)), 1);
+            if (!(SKIP & 8)) {
+                noc_async_write(ao.get_read_ptr(), get_noc_addr(cx, cy, act + j * X_TILE), X_TILE);
+                noc_async_write_barrier();
+                noc_semaphore_inc(get_noc_addr(cx, cy, get_semaphore(SEM_ACTC)), 1);
+            }
             ao.pop_front(1);
         }
         noc_async_atomic_barrier();
     }
-    if (is_coll) {  // the activated row to every phase core, then SEM_ACT = 1 there and here
+    if (is_coll && !(SKIP & 8)) {  // the activated row to every phase core, then SEM_ACT = 1 there and here
         if constexpr (DBG) {
             uint32_t n = 0;
             do {

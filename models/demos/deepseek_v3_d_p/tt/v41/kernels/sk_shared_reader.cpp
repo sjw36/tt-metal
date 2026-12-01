@@ -60,6 +60,8 @@ void kernel_main() {
     // written to the debug page of this core (row-major uint32 [cores, 64], words 0..31 the reader's) at the end
     constexpr auto dbg_args = TensorAccessorArgs<wd_args.next_compile_time_args_offset() + 1>();
     constexpr uint32_t DBG = get_compile_time_arg_val(dbg_args.next_compile_time_args_offset());
+    // V41_SK_SHARED_SKIP (a probe's bisection, wrong results): 2 no x distribution, 4 no partial sends, 8 no act row
+    constexpr uint32_t SKIP = get_compile_time_arg_val(dbg_args.next_compile_time_args_offset() + 1);
     constexpr uint32_t X_TILE = 2048;
     static_assert(TP == 4, "four quarters");
     (void)NT_DOWN;
@@ -142,7 +144,10 @@ void kernel_main() {
 
     if (role == 0) {
         sx.reserve_back(XQ);
-        if (s == my_pos) {  // this chip's quarter: a share of it from DRAM, to the row and to the x hub
+        if (s == my_pos && (SKIP & 2)) {
+            issue_weights();
+        }
+        if (s == my_pos && !(SKIP & 2)) {  // this chip's quarter: a share of it from DRAM, to the row and to the x hub
             for (uint32_t t = k; t < XQ; t += GXS) {
                 noc_async_read(xq.get_noc_addr(t), sx_l1 + t * X_TILE, X_TILE);
             }
@@ -163,7 +168,7 @@ void kernel_main() {
         }
     }
 
-    if (is_xhub && FAKEX) {
+    if (is_xhub && FAKEX && !(SKIP & 2)) {
         const uint32_t recv_l1 = DataflowBuffer(cb_xrecv).get_write_ptr();
         swait(sem(SEM_SXH), GXS, 1);
         stage = 1;
@@ -261,7 +266,9 @@ void kernel_main() {
     }
 
     if (role == 0) {  // the quarter is in: to the compute, and this core's share of it into the gathered x
-        swait(sem(SEM_SX), s == my_pos ? GXS : 1, 2);
+        if (!(SKIP & 2)) {
+            swait(sem(SEM_SX), s == my_pos ? GXS : 1, 2);
+        }
         stage = 2;
         sx.push_back(XQ);
         for (uint32_t t = k; t < XQ; t += GXS) {
@@ -274,13 +281,17 @@ void kernel_main() {
     }
     if (n_pairs > 0) {  // an owner: its pairs' 8 segment partials each
         srecv.reserve_back(8 * n_pairs);
-        swait(sem(SEM_SOWN), 8 * n_pairs, 3);
+        if (!(SKIP & 4)) {
+            swait(sem(SEM_SOWN), 8 * n_pairs, 3);
+        }
         stage = 3;
         srecv.push_back(8 * n_pairs);
     }
     // the activated row (the collector's multicast), then the down columns
     sact.reserve_back(NI);
-    swait(sem(SEM_ACT), 1, 4);
+    if (!(SKIP & 8)) {
+        swait(sem(SEM_ACT), 1, 4);
+    }
     stage = 4;
     sact.push_back(NI);
     noc_async_read_barrier();

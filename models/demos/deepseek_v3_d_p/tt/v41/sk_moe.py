@@ -657,10 +657,11 @@ class SkTopk:
         for t in (xq, xg, self.wg, self.wu, self.wd):
             ct_rd += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ct_rd += [int(self.fakex)]
-        ct_rd += list(ttnn.TensorAccessorArgs(dbg).get_compile_time_args()) + [int(self.dbg is not None)]
+        skip = int(os.environ.get("V41_SK_SHARED_SKIP", "0"))  # a probe's bisection (wrong results)
+        ct_rd += list(ttnn.TensorAccessorArgs(dbg).get_compile_time_args()) + [int(self.dbg is not None), skip]
         ct_wr = [cb_sp, cb_sacto, cb_sact, cb_sout, cb_srecv, NI, gx, nc]
         ct_wr += list(ttnn.TensorAccessorArgs(sp).get_compile_time_args())
-        ct_wr += list(ttnn.TensorAccessorArgs(dbg).get_compile_time_args()) + [int(self.dbg is not None), cb_shdr]
+        ct_wr += list(ttnn.TensorAccessorArgs(dbg).get_compile_time_args()) + [int(self.dbg is not None), cb_shdr, skip]
         ct_cm = [cb_sx, cb_sw, cb_sp, cb_srecv, cb_sgu, cb_sacto, cb_sact, cb_sdw, cb_sout, NI, XQ]
         cfg = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, math_approx_mode=False
