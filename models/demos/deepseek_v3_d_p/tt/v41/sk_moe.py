@@ -39,6 +39,10 @@ over TP (the x all-gather the dispatch reads) and runs the shared expert on five
 (kernels/sk_shared_*.cpp): the gate / up columns by K quarter, the GLU on owner cores, the down columns on every core,
 the chip partial left for the tail (``TtMoe``'s all-gather and the shared expert's three matmuls and GLU replaced).
 
+``V41_SK_MOE=rmout`` (with ``route``): the out core also writes the virtual indices row-major (the
+dispatch's layout: ``TtMoe``'s untilize skipped) and the SP all-gather of the virtual index tiles (the stationary
+pipe's: ``StashRoutingSetup``'s all-gather replaced), word for word what those programs make.
+
 ``V41_SK_MOE_CHECK=<n>``: the first ``n`` calls a layer also run the reference tail and log the difference over
 the real rows (eager steps only: a host read)."""
 
@@ -47,7 +51,8 @@ import os
 import ttnn
 
 SK_MOE = frozenset(p for p in os.environ.get("V41_SK_MOE", "").split(",") if p)
-assert SK_MOE <= {"tail", "topk", "route", "gate", "shared"}, SK_MOE
+assert SK_MOE <= {"tail", "topk", "route", "gate", "shared", "rmout"}, SK_MOE
+assert "rmout" not in SK_MOE or "route" in SK_MOE, "V41_SK_MOE=rmout is the route's out core"
 assert "shared" not in SK_MOE or {"gate", "tail"} <= SK_MOE, "V41_SK_MOE=shared needs gate and tail"
 assert "gate" not in SK_MOE or "route" in SK_MOE, "V41_SK_MOE=gate is folded into the route's program"
 CHECK = int(os.environ.get("V41_SK_MOE_CHECK", "0"))
@@ -459,6 +464,8 @@ class SkTopk:
         grid = self.mesh.compute_with_storage_grid_size()
         self.gx = grid.x
         self.fold = fold
+        self.rmout = "rmout" in SK_MOE if route is not None else False
+        self.rm_out = None
         self.n = self.NC + 32 + 1
         if fold:
             assert route is not None, "the gate fold runs in the route's mesh program"
@@ -759,6 +766,20 @@ class SkTopk:
             ct_dm += list(ttnn.TensorAccessorArgs(self.gate.weight).get_compile_time_args())
         else:
             ct_dm += [0, 2, 1, 4] + gcb + [4096] + list(ttnn.TensorAccessorArgs(weights).get_compile_time_args())
+        cb_vrm = 27
+        vrm = vg = None
+        if self.rmout:
+            vrm = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([rows, self.K]), ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
+            )
+            vg = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, self.sp * rows, self.K]), ttnn.uint16, ttnn.TILE_LAYOUT, self.mesh,
+                ttnn.DRAM_MEMORY_CONFIG,
+            )
+            ct_dm += [1, cb_vrm] + list(ttnn.TensorAccessorArgs(vrm).get_compile_time_args())
+            ct_dm += list(ttnn.TensorAccessorArgs(vg).get_compile_time_args())
+        else:
+            ct_dm += [0, cb_vrm] + list(ttnn.TensorAccessorArgs(weights).get_compile_time_args()) * 2
         G = int(self.fold)
         ct_sig = [cb_u, cb_b, G, cb_gp, cb_gc, cb_gsum, cb_grecv, cb_gsend]
         ct_cm = [cb_l, cb_bias, cb_u, cb_b, G, cb_gx, cb_gw, cb_gp, cb_grecv, cb_gc, cb_gsum]
@@ -790,6 +811,8 @@ class SkTopk:
             cb(cb_stage, ttnn.uint32, 32 * 64),
             cb(cb_tiles, ttnn.uint32, 2 * X_TILE + 64 + 512),
         ]
+        if self.rmout:
+            cbs.append(cb(cb_vrm, ttnn.uint16, 64 * rows))
         if self.fold:
             NC, TP = self.NC, self.TP
             cbs += [
@@ -867,6 +890,8 @@ class SkTopk:
                 q = 1 - r
                 _, pchip, pmesh = self._node(q, c)
                 extra = [t.buffer_address() for t in rt] + [r, pchip, pmesh, int(q > r), gready, grx, out.x, out.y]
+                if self.rmout:  # before the out core's fabric connection arguments
+                    extra = extra + [vrm.buffer_address(), vg.buffer_address()]
                 d2 = ttnn.RuntimeArgs()
                 if self.fold:
                     s2, c2 = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
@@ -929,7 +954,10 @@ class SkTopk:
                 coord = ttnn.MeshCoordinate(r, c)
                 mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
         gio = [self.gate.weight] if self.fold else []
-        ttnn.generic_op(io + [virtual, offsets, totals, region, self.packed, R._mask] + gio + sio, mpd)
+        rio = [vrm, vg] if self.rmout else []
+        ttnn.generic_op(io + [virtual, offsets, totals, region, self.packed, R._mask] + gio + sio + rio, mpd)
+        if self.rmout:
+            self.rm_out = (vrm, vg)
         if self.shared is not None:
             self.out = (xg, sp)
         self.calls += 1
@@ -1044,13 +1072,21 @@ def install_sk_route(v41_moe) -> None:
     def choose(indices):
         virtual, pages = stash.pop("v")
         rg.drop_pending()
+        if sk.rmout:  # the row-major virtual indices go on (TtMoe's to_layout is then a no-op)
+            virtual = sk.rm_out[0]
         rg.pending = (virtual, pages)
         return virtual
 
     stock.__dict__["_device_grouped_gate_fp32"] = topk
     rg.__dict__["_choose"] = choose
+    if sk.rmout:  # the stationary pipe's SP all-gather of the virtual index tiles is the program's
+        from models.demos.deepseek_v3_d_p.tt.v41.moe_c1 import StashRoutingSetup
+
+        assert isinstance(moe.routing_setup, StashRoutingSetup), type(moe.routing_setup)
+        moe.routing_setup.__dict__["gather"] = lambda idx: sk.rm_out[1]
     stock._sk_route = sk
-    gate_note = f", the gate folded (KS {sk.KS}, LQ {sk.LQ}, {sk.n} cores)" if fold else ""
+    gate_note = ", row-major and gathered indices out" if sk.rmout else ""
+    gate_note += f", the gate folded (KS {sk.KS}, LQ {sk.LQ}, {sk.n} cores)" if fold else ""
     if shared_w is not None:
         gate_note += f", the x exchange and the shared expert (NI {sk.NI}, rows {sk.Y0} to {sk.Y0 + 4})"
     logger.info(f"SkTopk with the replica route installed: E {sk.E}, EV {sk.EV}, K {sk.K}, PAYLOAD {sk.PAYLOAD}{gate_note}")

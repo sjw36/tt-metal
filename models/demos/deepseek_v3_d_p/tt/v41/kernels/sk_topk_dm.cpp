@@ -121,6 +121,13 @@ void kernel_main() {
     constexpr uint32_t cb_ghdr = get_compile_time_arg_val(GO + 10);
     constexpr uint32_t GPAYLOAD = get_compile_time_arg_val(GO + 11);
     constexpr auto gw_args = TensorAccessorArgs<GO + 12>();
+    // V41_SK_MOE=...,rmout: the out core also writes the virtual indices row-major ([ROWS, K] uint16, the
+    // dispatch's layout) and the SP all-gather of the virtual index tiles ([2 ROWS, K] uint16 TILE, rank order: the
+    // stationary pipe's), their addresses at RA + 14 and RA + 15 (the fabric connection args then at RA + 16)
+    constexpr uint32_t RMOUT = get_compile_time_arg_val(gw_args.next_compile_time_args_offset());
+    constexpr uint32_t cb_vrm = get_compile_time_arg_val(gw_args.next_compile_time_args_offset() + 1);
+    constexpr auto vrm_args = TensorAccessorArgs<gw_args.next_compile_time_args_offset() + 2>();
+    constexpr auto vg_args = TensorAccessorArgs<vrm_args.next_compile_time_args_offset()>();
     constexpr uint32_t SEM_GP = 2, SEM_GOWN = 3, SEM_GX = 4, SEM_GPARTS = 5;
     uint32_t ts[12] = {0};
     uint32_t nts = 0;
@@ -383,7 +390,7 @@ void kernel_main() {
         grx = get_arg_val<uint32_t>(RA + 11);
         me_x = get_arg_val<uint32_t>(RA + 12);
         me_y = get_arg_val<uint32_t>(RA + 13);
-        size_t arg_idx = RA + 14;
+        size_t arg_idx = RA + 14 + (RMOUT ? 2 : 0);
         fabric = FabricConnectionManager::build_from_args<
             FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
         const uint32_t h0 = tl.get_write_ptr() + 2 * U16_TILE + 64;  // two header slots past the scratch
@@ -612,6 +619,39 @@ void kernel_main() {
         }
         noc_async_write(out_l1, region.get_noc_addr(0, 0), WORDS);
         noc_async_write(local_l1, offsets.get_noc_addr(0, 0), WORDS);
+        if constexpr (RMOUT) {
+            // the peer's pad rows as the peer writes them (EV), then both ranks' tiles in rank order
+            for (uint32_t h = 0; h < H; ++h) {
+                if (h == my_rank) {
+                    continue;
+                }
+                for (uint32_t t = live[h]; t < TPC * 32; ++t) {
+                    uint16_t* row = row_of(h, t);
+                    for (uint32_t j = 0; j < K; ++j) {
+                        row[j] = static_cast<uint16_t>(EV);
+                    }
+                }
+            }
+            const auto vg = TensorAccessor(vg_args, get_arg_val<uint32_t>(RA + 15), U16_TILE);
+            const auto vrm = TensorAccessor(vrm_args, get_arg_val<uint32_t>(RA + 14));
+            DataflowBuffer rmb(cb_vrm);
+            uint16_t* st16 = reinterpret_cast<uint16_t*>(rmb.get_write_ptr());
+            for (uint32_t t = 0; t < TPC * 32; ++t) {  // a 64-byte slot a row, then one write a row
+                const uint16_t* row = row_of(my_rank, t);
+                for (uint32_t j = 0; j < K; ++j) {
+                    st16[t * 32 + j] = row[j];
+                }
+            }
+            asm volatile("" ::: "memory");
+            for (uint32_t h = 0; h < H; ++h) {
+                for (uint32_t p = 0; p < TPC; ++p) {
+                    noc_async_write(route_l1 + (h * TPC + p) * U16_TILE, vg.get_noc_addr(h * TPC + p), U16_TILE);
+                }
+            }
+            for (uint32_t t = 0; t < TPC * 32; ++t) {
+                noc_async_write(rmb.get_write_ptr() + t * 64, vrm.get_noc_addr(t), K * 2);
+            }
+        }
         stamp();  // 7 the pages issued
         noc_async_write_barrier();
         stamp();  // 8 written

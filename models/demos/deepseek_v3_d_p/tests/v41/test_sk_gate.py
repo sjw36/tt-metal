@@ -131,6 +131,15 @@ def test_sk_gate(mesh_device, device_params):
                 "weights_words_differ": words(w, rw),
                 "weights": compare_topk(w, i, rw, ri, real=real),
             }
+            if skf.rmout:  # the row-major and the SP-gathered virtual indices, against the ops they replace
+                vrm, vg = skf.rm_out
+                ref_rm = ttnn.to_layout(v, ttnn.ROW_MAJOR_LAYOUT)
+                ref_g = ttnn.all_gather(
+                    ttnn.reshape(v, (1, 1, rows, K)), dim=2, cluster_axis=0, memory_config=ttnn.DRAM_MEMORY_CONFIG
+                )
+                entry["rmout_words_differ"] = [words(vrm, ref_rm), words(vg, ref_g)]
+                for t in (vrm, vg, ref_rm, ref_g):
+                    ttnn.deallocate(t)
             res["trials"].append(entry)
             logger.info(f"V41_SK_GATE ks {ks} {json.dumps(entry)}")
             for t in [x, lg, w, i, v, rw, ri, rv] + list(pages) + list(rpages):
