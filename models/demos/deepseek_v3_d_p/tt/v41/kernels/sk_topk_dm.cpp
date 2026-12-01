@@ -301,25 +301,42 @@ void kernel_main() {
         noc_semaphore_inc(get_noc_addr(me_x, me_y, grx), (uint32_t)(0u - 1u));
         fabric.close();
         constexpr uint32_t NONE = 0xFFFFFFFFu;
-        volatile tt_l1_ptr uint16_t* rtiles = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(route_l1);
-        volatile tt_l1_ptr uint32_t* first = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(table_l1);
-        volatile tt_l1_ptr uint32_t* second = first + E;
-        volatile tt_l1_ptr uint32_t* order = first + 2 * E;
-        volatile tt_l1_ptr int32_t* in_group = reinterpret_cast<volatile tt_l1_ptr int32_t*>(mask_l1);
-        volatile tt_l1_ptr uint32_t* choice = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(choice_l1);
-        volatile tt_l1_ptr uint8_t* sel = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(sel_l1);
-        volatile tt_l1_ptr uint32_t* total = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(total_l1);
-        volatile tt_l1_ptr uint32_t* local = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(local_l1);
-        volatile tt_l1_ptr uint32_t* outw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_l1);
-        auto row_of = [&](uint32_t h, uint32_t t) {
+        asm volatile("" ::: "memory");  // no plain load below moves above the waits
+        // plain (not volatile) pointers: every NoC transfer into these areas is complete (barriers above), and the
+        // compiler may then keep values in registers (replica_route.cpp's volatile loop took ~55 us)
+        uint16_t* rtiles = reinterpret_cast<uint16_t*>(route_l1);
+        const uint32_t* first = reinterpret_cast<const uint32_t*>(table_l1);
+        const uint32_t* second = first + E;
+        const uint32_t* order = first + 2 * E;
+        const int32_t* in_group = reinterpret_cast<const int32_t*>(mask_l1);
+        uint32_t* choice = reinterpret_cast<uint32_t*>(choice_l1);
+        uint8_t* sel = reinterpret_cast<uint8_t*>(sel_l1);
+        uint32_t* total = reinterpret_cast<uint32_t*>(total_l1);
+        uint32_t* local = reinterpret_cast<uint32_t*>(local_l1);
+        uint32_t* outw = reinterpret_cast<uint32_t*>(out_l1);
+        // right padding: a chip's rows past its first sentinel row are all pad; the peer's are only counted, so
+        // its scan stops there; this chip's own rows are all remapped (a pad row's ids go to EV)
+        uint32_t live[H];
+        for (uint32_t h = 0; h < H; ++h) {
+            live[h] = TPC * 32;
+            if (h != my_rank) {
+                for (uint32_t t = 0; t < TPC * 32; ++t) {
+                    if (rtiles[h * TPC * (U16_TILE / 2) + ((t >> 5) << 10) + (((t >> 4) & 1) << 9) + ((t & 15) << 4)] >= E) {
+                        live[h] = t;
+                        break;
+                    }
+                }
+            }
+        }
+        auto row_of = [&](uint32_t h, uint32_t t) -> uint16_t* {
             return rtiles + h * TPC * (U16_TILE / 2) + ((t >> 5) << 10) + (((t >> 4) & 1) << 9) + ((t & 15) << 4);
         };
         for (uint32_t e = 0; e < E; ++e) {
             sel[e] = 0;
         }
         for (uint32_t h = 0; h < H; ++h) {
-            for (uint32_t t = 0; t < TPC * 32; ++t) {
-                volatile tt_l1_ptr uint16_t* row = row_of(h, t);
+            for (uint32_t t = 0; t < live[h]; ++t) {
+                uint16_t* row = row_of(h, t);
                 for (uint32_t j = 0; j < K; ++j) {
                     const uint32_t e = row[j];
                     if (e < E) {
@@ -355,8 +372,8 @@ void kernel_main() {
             local[v] = 0;
         }
         for (uint32_t h = 0; h < H; ++h) {
-            for (uint32_t t = 0; t < TPC * 32; ++t) {
-                volatile tt_l1_ptr uint16_t* row = row_of(h, t);
+            for (uint32_t t = 0; t < live[h]; ++t) {
+                uint16_t* row = row_of(h, t);
                 for (uint32_t j = 0; j < K; ++j) {
                     const uint32_t e = row[j];
                     const uint32_t v = (e < E) ? choice[e] : EV;
