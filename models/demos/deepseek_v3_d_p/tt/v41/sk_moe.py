@@ -28,6 +28,12 @@ a call on stage 0) as :class:`SkTopk`, a program over 45 cores (``kernels/sk_top
 ``V41_SK_MOE=route`` (implies ``topk``): the same program also does the replica gate's SP index all-gather and
 ``replica_route`` (``expert_replica.py``) on its out core, with a fabric exchange between the column's SP chips.
 
+``V41_SK_MOE=gate`` (with ``route``): the gate's matvec and its TP all-reduce in the same program
+(``_device_matmul``'s ``ttnn.matmul`` and ``all_reduce_async`` replaced): column core n and ``KS - 1`` helpers each
+take a K segment of logits column n (rows 0 to 31), the column core sums them (fp32) into the bf16 chip partial, a
+hub sends the 12 chip partials to the TP peers over the fabric, and each column core sums the four in a fixed order
+(fp32), so every chip gets the same logits. ``V41_SK_GATE_KS`` sets ``KS`` (default 4).
+
 ``V41_SK_MOE_CHECK=<n>``: the first ``n`` calls a layer also run the reference tail and log the difference over
 the real rows (eager steps only: a host read)."""
 
@@ -36,7 +42,8 @@ import os
 import ttnn
 
 SK_MOE = frozenset(p for p in os.environ.get("V41_SK_MOE", "").split(",") if p)
-assert SK_MOE <= {"tail", "topk", "route"}, SK_MOE
+assert SK_MOE <= {"tail", "topk", "route", "gate"}, SK_MOE
+assert "gate" not in SK_MOE or "route" in SK_MOE, "V41_SK_MOE=gate is folded into the route's program"
 CHECK = int(os.environ.get("V41_SK_MOE_CHECK", "0"))
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_post  # noqa: E402
 
@@ -409,8 +416,9 @@ class SkTopk:
     writes the weights (bf16 row-major ``[ROWS, K]``) and the indices (uint16 TILE ``[ROWS, K]``, the sentinel E past
     the padding config's real rows). Rows 32 and on repeat rows 0 to 31 (the tile is the 32-row one concatenated)."""
 
-    def __init__(self, gate, route=None):
-        """``route``: the layer's ``ReplicaGate`` (fused) whose choice and routing setup the program takes over."""
+    def __init__(self, gate, route=None, fold=False):
+        """``route``: the layer's ``ReplicaGate`` (fused) whose choice and routing setup the program takes over.
+        ``fold``: the program takes ``x`` instead of the logits and does the gate's matvec and all-reduce."""
         import struct
 
         cfg = gate.config
@@ -424,7 +432,24 @@ class SkTopk:
         assert self.NC * _TILE == self.E, self.E
         grid = self.mesh.compute_with_storage_grid_size()
         self.gx = grid.x
+        self.fold = fold
         self.n = self.NC + 32 + 1
+        if fold:
+            assert route is not None, "the gate fold runs in the route's mesh program"
+            w = gate.weight
+            assert w.dtype == ttnn.bfloat16 and w.layout == ttnn.TILE_LAYOUT, (w.dtype, w.layout)
+            mc = w.memory_config()
+            assert not mc.is_sharded() and mc.buffer_type == ttnn.BufferType.DRAM, mc
+            ws = tuple(int(d) for d in w.padded_shape)
+            assert ws[-1] == self.E, ws
+            self.KT = ws[-2] // _TILE
+            self.KS = int(os.environ.get("V41_SK_GATE_KS", "4"))
+            assert self.KS >= 2 and self.KT % self.KS == 0, (self.KT, self.KS)
+            self.LQ = self.KT // self.KS
+            self.TP = int(self.mesh.shape[1])
+            self.n_help = self.NC * (self.KS - 1)
+            self.n += self.n_help + 1  # the helpers, then the gate hub
+            assert self.n <= grid.x * grid.y, (self.n, grid)
         self.cores = ttnn.num_cores_to_corerangeset(self.n, grid, row_wise=True)
         noc = lambda i: self.mesh.worker_core_from_logical_core(ttnn.CoreCoord(i % self.gx, i // self.gx))
         self.noc = [noc(i) for i in range(self.n)]
@@ -450,6 +475,17 @@ class SkTopk:
                 self.packed_table(p), device=self.mesh, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
             )
+        if fold:
+            hub = ttnn.CoreRangeSet([ttnn.CoreRange(self._hub_logical(), self._hub_logical())])
+            key = ("gate", id(self.mesh))
+            if key not in _GSEMS:
+                _GSEMS[key] = (
+                    ttnn.create_global_semaphore(self.mesh, hub, 0),
+                    ttnn.create_global_semaphore(self.mesh, hub, 0),
+                )
+            self.gsem_gready, self.gsem_grx = _GSEMS[key]
+            max_payload = int(ttnn.get_tt_fabric_max_payload_size_bytes())
+            self.GPAYLOAD = max(p for p in (4096, 2048) if p <= max_payload)
         self.timer = None
         if os.environ.get("V41_SK_TOPK_TIMERS", "0") == "1":  # the out core's phase stamps (route), a page a chip
             import torch
@@ -481,6 +517,21 @@ class SkTopk:
         i = self.NC + 32
         return ttnn.CoreCoord(i % self.gx, i // self.gx)
 
+    def _compute(self, cb_gp, cb_grecv):
+        """HiFi4, fp32 DST; with the gate fold its fp32 partials unpacked straight to DST (exact SFPU sums)."""
+        c = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+        )
+        if self.fold:
+            modes = [ttnn.UnpackToDestMode.Default] * 64
+            modes[cb_gp] = modes[cb_grecv] = ttnn.UnpackToDestMode.UnpackToDestFp32
+            c.unpack_to_dest_mode = modes
+        return c
+
+    def _hub_logical(self):
+        i = self.n - 1
+        return ttnn.CoreCoord(i % self.gx, i // self.gx)
+
     def _node(self, r, c):
         n = self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
         return n, int(n.chip_id), int(n.mesh_id)
@@ -491,7 +542,9 @@ class SkTopk:
             padding_config = g.build_padding_config(actual_isl, padding_side, actual_start)
         assert padding_side == "right", padding_side
         rows = int(logits.padded_shape[-2])
-        assert rows % _TILE == 0 and int(logits.padded_shape[-1]) == self.E, tuple(logits.padded_shape)
+        width = self.KT * _TILE if self.fold else self.E  # fold: ``logits`` is the gate's x
+        assert rows % _TILE == 0 and int(logits.padded_shape[-1]) == width, tuple(logits.padded_shape)
+        assert not logits.memory_config().is_sharded(), logits.memory_config()
         assert logits.dtype == ttnn.bfloat16 and logits.layout == ttnn.TILE_LAYOUT, (logits.dtype, logits.layout)
         bias = g.bias
         assert bias.dtype == ttnn.bfloat16 and bias.layout == ttnn.TILE_LAYOUT, (bias.dtype, bias.layout)
@@ -527,6 +580,17 @@ class SkTopk:
         for t in rt:
             ct_dm += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ct_dm += [self.timer.buffer_address() if self.timer is not None else 0]
+        cb_gx, cb_gw, cb_gp, cb_grecv, cb_gc, cb_gsum, cb_gsend, cb_grecvh, cb_ghdr = range(7, 16)
+        gcb = [cb_gx, cb_gw, cb_grecv, cb_gsum, cb_gsend, cb_grecvh, cb_ghdr]
+        if self.fold:
+            ct_dm += [1, self.KS, self.LQ, self.TP] + gcb + [self.GPAYLOAD]
+            ct_dm += list(ttnn.TensorAccessorArgs(self.gate.weight).get_compile_time_args())
+        else:
+            ct_dm += [0, 2, 1, 4] + gcb + [4096] + list(ttnn.TensorAccessorArgs(weights).get_compile_time_args())
+        G = int(self.fold)
+        ct_sig = [cb_u, cb_b, G, cb_gp, cb_gc, cb_gsum, cb_grecv, cb_gsend]
+        ct_cm = [cb_l, cb_bias, cb_u, cb_b, G, cb_gx, cb_gw, cb_gp, cb_grecv, cb_gc, cb_gsum]
+        ct_cm += [self.LQ, self.KS, self.TP] if self.fold else [1, 2, 4]
         out = self.noc[self.NC + 32]
         cx = [self.noc[i].x for i in range(self.NC)]
         cy = [self.noc[i].y for i in range(self.NC)]
@@ -554,12 +618,25 @@ class SkTopk:
             cb(cb_stage, ttnn.uint32, 32 * 64),
             cb(cb_tiles, ttnn.uint32, 2 * X_TILE + 64 + 512),
         ]
+        if self.fold:
+            NC, TP = self.NC, self.TP
+            cbs += [
+                cb(cb_gx, ttnn.bfloat16, X_TILE, self.LQ),
+                cb(cb_gw, ttnn.bfloat16, X_TILE, self.LQ),
+                cb(cb_gp, ttnn.float32, F_TILE),
+                cb(cb_grecv, ttnn.float32, F_TILE, self.KS - 1),
+                cb(cb_gc, ttnn.bfloat16, X_TILE),
+                cb(cb_gsum, ttnn.bfloat16, X_TILE, TP),
+                cb(cb_gsend, ttnn.bfloat16, X_TILE, NC),
+                cb(cb_grecvh, ttnn.bfloat16, X_TILE, (TP - 1) * NC),
+                cb(cb_ghdr, ttnn.uint32, 256, 3),
+            ]
         if R is not None:
             p = R._plan
             route_bytes = 64 + 2 * (rows // _TILE) * X_TILE + (2 * p.E * 4 + 63) // 64 * 64
             route_bytes += (mask_bytes + 63) // 64 * 64 + p.E * 4 + (p.E + 63) // 64 * 64 + 3 * self.EV * 4
             cbs.append(cb(cb_route, ttnn.uint32, route_bytes))
-        make = lambda dm: [
+        make = lambda dm, sig=sig, cm=cm: [
             ttnn.KernelDescriptor(
                 kernel_source=f"{_KERNELS}/sk_topk_dm.cpp",
                 core_ranges=self.cores,
@@ -570,22 +647,20 @@ class SkTopk:
             ttnn.KernelDescriptor(
                 kernel_source=f"{_KERNELS}/sk_topk_sig.cpp",
                 core_ranges=self.cores,
-                compile_time_args=[cb_u, cb_b],
+                compile_time_args=ct_sig,
                 runtime_args=sig,
                 config=ttnn.WriterConfigDescriptor(),
             ),
             ttnn.KernelDescriptor(
                 kernel_source=f"{_KERNELS}/sk_topk_compute.cpp",
                 core_ranges=self.cores,
-                compile_time_args=[cb_l, cb_bias, cb_u, cb_b],
+                compile_time_args=ct_cm,
                 runtime_args=cm,
-                config=ttnn.ComputeConfigDescriptor(
-                    math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
-                ),
+                config=self._compute(cb_gp, cb_grecv),
             ),
         ]
         kernels = make(dm)
-        sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=self.cores, initial_value=0) for s in range(2)]
+        sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=self.cores, initial_value=0) for s in range(6 if self.fold else 2)]
         io = [logits, bias, weights, indices] + ([padding_config] if padding_config is not None else [])
         if R is None:
             ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs))
@@ -604,11 +679,47 @@ class SkTopk:
                 _, pchip, pmesh = self._node(q, c)
                 extra = [t.buffer_address() for t in rt] + [r, pchip, pmesh, int(q > r), gready, grx, out.x, out.y]
                 d2 = ttnn.RuntimeArgs()
+                if self.fold:
+                    s2, c2 = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+                    hub = self.noc[self.n - 1]
+                    gargs = [self.gate.weight.buffer_address(), c, hub.x, hub.y]
+                    gtail = [ttnn.get_global_semaphore_address(self.gsem_gready)]
+                    gtail += [ttnn.get_global_semaphore_address(self.gsem_grx)]
+                    for qq in range(self.TP):
+                        if qq == c:
+                            gtail += [0, 0, 0]
+                        else:
+                            _, qchip, qmesh = self._node(r, qq)
+                            gtail += [qchip, qmesh, int(qq > c)]
                 for i in range(self.n):
                     x, y = i % self.gx, i // self.gx
                     role, idx = (0, i) if i < self.NC else (1, i - self.NC) if i < self.NC + 32 else (2, 0)
-                    d2[x][y] = [role, idx] + addrs + cx + cy + (extra if role == 2 else [])
-                prog = ttnn.ProgramDescriptor(kernels=make(d2), semaphores=sems, cbs=cbs)
+                    if self.fold and i > self.NC + 32:  # the gate's helpers, then its hub
+                        h = i - self.NC - 33
+                        role, idx = (4, h // (self.KS - 1)) if h < self.n_help else (5, 0)
+                    row = [role, idx] + addrs + cx + cy + (extra if role == 2 else [])
+                    if self.fold:
+                        q_seg = h % (self.KS - 1) + 1 if role == 4 else 0
+                        if role in (0, 4, 5):  # the gate's arguments (the out core's are unchanged)
+                            row = row + gargs + [q_seg] + (gtail if role == 5 else [])
+                    d2[x][y] = row
+                    if self.fold:
+                        grole = {0: 1, 4: 2}.get(role, 0)
+                        dst = hub if role == 0 else self.noc[idx] if role == 4 else hub
+                        me_noc = self.noc[i]
+                        s2[x][y] = [int(role == 0), 32] + rx + ry + [grole, idx, q_seg, dst.x, dst.y, c, me_noc.x, me_noc.y]
+                        c2[x][y] = [int(role == 0), grole]
+                prog = ttnn.ProgramDescriptor(
+                    kernels=make(d2, s2, c2) if self.fold else make(d2), semaphores=sems, cbs=cbs
+                )
+                if self.fold:  # the gate hub's fabric connections to its TP neighbours (after all its arguments)
+                    hl = self._hub_logical()
+                    href = prog.kernels[0].runtime_args[hl.x][hl.y]
+                    for nb_col, has in ((c + 1, c + 1 < self.TP), (c - 1, c > 0)):
+                        href.append(int(has))
+                        if has:
+                            nb, _, _ = self._node(r, nb_col)
+                            href.extend(ttnn.setup_fabric_connection(me, nb, 0, prog, hl))
                 ref = prog.kernels[0].runtime_args[ol.x][ol.y]
                 for has in (q > r, q < r):  # forward, then backward
                     ref.append(int(has))
@@ -617,7 +728,8 @@ class SkTopk:
                         ref.extend(ttnn.setup_fabric_connection(me, nb, 0, prog, ol))
                 coord = ttnn.MeshCoordinate(r, c)
                 mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
-        ttnn.generic_op(io + [virtual, offsets, totals, region, self.packed, R._mask], mpd)
+        gio = [self.gate.weight] if self.fold else []
+        ttnn.generic_op(io + [virtual, offsets, totals, region, self.packed, R._mask] + gio, mpd)
         self.calls += 1
         return weights, indices, virtual, (offsets, totals, region)
 
@@ -699,7 +811,14 @@ def install_sk_route(v41_moe) -> None:
     stock = rg._gate
     if stock.__dict__.get("_sk_route") is not None:
         return
-    sk = SkTopk(stock, route=rg)
+    fold = "gate" in SK_MOE
+    if fold:  # the gate's matvec and all-reduce in the program; the stock gate hands x through
+        from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
+
+        assert stock.fallback_mode == GateComputeMode.DEVICE_FP32, stock.fallback_mode
+    sk = SkTopk(stock, route=rg, fold=fold)
+    if fold:
+        stock.__dict__["_device_matmul"] = lambda x: x
     stash = {}
 
     def topk(logits, **kwargs):
@@ -716,4 +835,5 @@ def install_sk_route(v41_moe) -> None:
     stock.__dict__["_device_grouped_gate_fp32"] = topk
     rg.__dict__["_choose"] = choose
     stock._sk_route = sk
-    logger.info(f"SkTopk with the replica route installed: E {sk.E}, EV {sk.EV}, K {sk.K}, PAYLOAD {sk.PAYLOAD}")
+    gate_note = f", the gate folded (KS {sk.KS}, LQ {sk.LQ}, {sk.n} cores)" if fold else ""
+    logger.info(f"SkTopk with the replica route installed: E {sk.E}, EV {sk.EV}, K {sk.K}, PAYLOAD {sk.PAYLOAD}{gate_note}")

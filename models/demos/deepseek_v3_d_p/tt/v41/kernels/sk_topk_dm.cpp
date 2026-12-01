@@ -104,6 +104,24 @@ void kernel_main() {
     constexpr uint32_t H = 2, TPC = ROWS / 32;
     // 0: none; else a DRAM page (bank 0) for the out core's phase timestamps (V41_SK_TOPK_TIMERS=1)
     constexpr uint32_t TIMER_ADDR = get_compile_time_arg_val(mask_args.next_compile_time_args_offset());
+    // V41_SK_MOE=...,gate: the gate matvec and its TP all-reduce in this program. The
+    // logits accessor is then x's ([ROWS, KT * 32] bf16, this chip's K quarter of the hidden width); column core n
+    // also does K segment 0 of logits column n, helper (n, q) segment q; the hub exchanges the chip partials.
+    constexpr uint32_t GO = mask_args.next_compile_time_args_offset() + 1;
+    constexpr uint32_t GATE = get_compile_time_arg_val(GO);
+    constexpr uint32_t KS = get_compile_time_arg_val(GO + 1);  // K segments a column (column core + KS - 1 helpers)
+    constexpr uint32_t LQ = get_compile_time_arg_val(GO + 2);  // K tiles a segment
+    constexpr uint32_t TP = get_compile_time_arg_val(GO + 3);
+    constexpr uint32_t cb_gx = get_compile_time_arg_val(GO + 4);
+    constexpr uint32_t cb_gw = get_compile_time_arg_val(GO + 5);
+    constexpr uint32_t cb_grecv = get_compile_time_arg_val(GO + 6);
+    constexpr uint32_t cb_gsum = get_compile_time_arg_val(GO + 7);
+    constexpr uint32_t cb_gsend = get_compile_time_arg_val(GO + 8);
+    constexpr uint32_t cb_grecvh = get_compile_time_arg_val(GO + 9);
+    constexpr uint32_t cb_ghdr = get_compile_time_arg_val(GO + 10);
+    constexpr uint32_t GPAYLOAD = get_compile_time_arg_val(GO + 11);
+    constexpr auto gw_args = TensorAccessorArgs<GO + 12>();
+    constexpr uint32_t SEM_GP = 2, SEM_GOWN = 3, SEM_GX = 4, SEM_GPARTS = 5;
     uint32_t ts[12] = {0};
     uint32_t nts = 0;
     auto stamp = [&]() {
@@ -117,6 +135,131 @@ void kernel_main() {
     static_assert(K <= 16, "a staging row is 32 bytes of weights and 32 of indices");
     static_assert(NC * 32 == E, "the column tiles cover the experts");
 
+    // the gate's arguments (roles 0, 4, 5) after the column coordinates: [gate weight, my_pos, hub x, hub y, q (4),
+    // gready, grx (5), (chip, mesh, fwd) * TP (5), the hub's fabric connection args (5)]
+    constexpr uint32_t GA = COLS + 2 * NC;
+    auto sem_of = [](uint32_t id) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id)); };
+    (void)sem_of;
+    if constexpr (GATE) {
+        // K segment q of logits column n: x tiles q * LQ .. of tile row 0 and the weight's tiles (k, n)
+        auto gate_reads = [&](uint32_t q, uint32_t n) {
+            const auto xa = TensorAccessor(logits_args, logits_addr, X_TILE);
+            const auto wa = TensorAccessor(gw_args, get_arg_val<uint32_t>(GA), X_TILE);
+            DataflowBuffer gx(cb_gx), gw(cb_gw);
+            gx.reserve_back(LQ);
+            gw.reserve_back(LQ);
+            for (uint32_t t = 0; t < LQ; ++t) {
+                const uint32_t k = q * LQ + t;
+                noc_async_read(wa.get_noc_addr(k * NC + n), gw.get_write_ptr() + t * X_TILE, X_TILE);
+                noc_async_read(xa.get_noc_addr(k), gx.get_write_ptr() + t * X_TILE, X_TILE);
+            }
+            noc_async_read_barrier();
+            gx.push_back(LQ);
+            gw.push_back(LQ);
+        };
+        if (role == 4) {  // helper (idx, q): its segment's reads; its compute and writer do the rest
+            gate_reads(get_arg_val<uint32_t>(GA + 4), idx);
+            return;
+        }
+        if (role == 0) {
+            const auto bias = TensorAccessor(bias_args, bias_addr, X_TILE);
+            DataflowBuffer bb(cb_bias);
+            bb.reserve_back(1);
+            noc_async_read(bias.get_noc_addr(idx), bb.get_write_ptr(), X_TILE);
+            gate_reads(0, idx);
+            bb.push_back(1);
+            // the helpers' fp32 partials (written into cb_grecv by their writers)
+            DataflowBuffer gr(cb_grecv), gs(cb_gsum);
+            gr.reserve_back(KS - 1);
+            noc_semaphore_wait_min(sem_of(SEM_GP), KS - 1);
+            gr.push_back(KS - 1);
+            // the four chip partials: this chip's (written into slot my_pos by this core's writer) and the peers'
+            // from the hub's receive area once the exchange is done
+            const uint32_t my_pos = get_arg_val<uint32_t>(GA + 1);
+            const uint32_t hx = get_arg_val<uint32_t>(GA + 2), hy = get_arg_val<uint32_t>(GA + 3);
+            const uint32_t recv = DataflowBuffer(cb_grecvh).get_write_ptr();
+            gs.reserve_back(TP);
+            noc_semaphore_wait_min(sem_of(SEM_GOWN), 1);
+            noc_semaphore_wait_min(sem_of(SEM_GX), 1);
+            for (uint32_t q = 0; q < TP; ++q) {
+                if (q != my_pos) {
+                    const uint32_t slot = q < my_pos ? q : q - 1;
+                    noc_async_read(get_noc_addr(hx, hy, recv + (slot * NC + idx) * X_TILE), gs.get_write_ptr() + q * X_TILE, X_TILE);
+                }
+            }
+            noc_async_read_barrier();
+            gs.push_back(TP);
+            return;
+        }
+        if (role == 5) {  // the gate hub: the chip partials to the three peers (SkMoeTail's hub exchange)
+            const uint32_t my_pos = get_arg_val<uint32_t>(GA + 1);
+            const uint32_t hx = get_arg_val<uint32_t>(GA + 2), hy = get_arg_val<uint32_t>(GA + 3);
+            const uint32_t gready_addr = get_arg_val<uint32_t>(GA + 5), grx_addr = get_arg_val<uint32_t>(GA + 6);
+            constexpr uint32_t PEERS = GA + 7;
+            volatile tt_l1_ptr uint32_t* gready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gready_addr);
+            volatile tt_l1_ptr uint32_t* grx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(grx_addr);
+            size_t arg_idx = PEERS + 3 * TP;
+            FabricConnectionManager fabric = FabricConnectionManager::build_from_args<
+                FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
+            DataflowBuffer hb(cb_ghdr);
+            const uint32_t h0 = hb.get_write_ptr();
+            constexpr uint32_t HSZ = (sizeof(PACKET_HEADER_TYPE) + 63) & ~63u;
+            static_assert(HSZ <= 256, "a header a cb_ghdr page");
+            volatile PACKET_HEADER_TYPE* hdr[2] = {
+                reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0), reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + HSZ)};
+            volatile PACKET_HEADER_TYPE* hdr_sem = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + 2 * HSZ);
+            fabric.open_finish();
+            auto send = [&](uint32_t q, uint32_t src, uint64_t dst_noc, uint32_t size, bool sem) {
+                const uint32_t chip = get_arg_val<uint32_t>(PEERS + 3 * q), mesh = get_arg_val<uint32_t>(PEERS + 3 * q + 1);
+                const bool fwd = get_arg_val<uint32_t>(PEERS + 3 * q + 2) != 0;
+                auto& conn = fwd ? fabric.get_forward_connection() : fabric.get_backward_connection();
+                volatile PACKET_HEADER_TYPE* h = sem ? hdr_sem : hdr[fwd ? 0 : 1];
+                fabric_set_unicast_route(h, chip, mesh);
+                if (sem) {
+                    h->to_noc_unicast_atomic_inc(tt::tt_fabric::NocUnicastAtomicIncCommandHeader{dst_noc, 1});
+                    conn.wait_for_empty_write_slot();
+                    conn.send_payload_flush_blocking_from_address((uint32_t)h, sizeof(PACKET_HEADER_TYPE));
+                } else {
+                    h->to_noc_unicast_write(tt::tt_fabric::NocUnicastCommandHeader{dst_noc}, size);
+                    conn.wait_for_empty_write_slot();
+                    conn.send_payload_without_header_non_blocking_from_address(src, size);
+                    conn.send_payload_blocking_from_address((uint32_t)h, sizeof(PACKET_HEADER_TYPE));
+                }
+            };
+            for (uint32_t q = 0; q < TP; ++q) {  // ready: this hub's receive area is free
+                if (q != my_pos) {
+                    send(q, 0, safe_get_noc_addr(hx, hy, gready_addr, 0), 0, true);
+                }
+            }
+            const uint32_t send_l1 = DataflowBuffer(cb_gsend).get_write_ptr();
+            const uint32_t recv_l1 = DataflowBuffer(cb_grecvh).get_write_ptr();
+            noc_semaphore_wait_min(sem_of(SEM_GPARTS), NC);
+            noc_semaphore_wait_min(gready, TP - 1);
+            noc_semaphore_inc(get_noc_addr(hx, hy, gready_addr), (uint32_t)(0u - (TP - 1)));
+            constexpr uint32_t BYTES = NC * X_TILE;
+            for (uint32_t q = 0; q < TP; ++q) {
+                if (q == my_pos) {
+                    continue;
+                }
+                const uint32_t dst = recv_l1 + (my_pos < q ? my_pos : my_pos - 1) * BYTES;  // on chip q
+                for (uint32_t off = 0; off < BYTES; off += GPAYLOAD) {
+                    const uint32_t n = BYTES - off < GPAYLOAD ? BYTES - off : GPAYLOAD;
+                    send(q, send_l1 + off, safe_get_noc_addr(hx, hy, dst + off, 0), n, false);
+                }
+                send(q, 0, safe_get_noc_addr(hx, hy, grx_addr, 0), 0, true);
+            }
+            noc_semaphore_wait_min(grx, TP - 1);
+            for (uint32_t n = 0; n < NC; ++n) {
+                const uint32_t cx = get_arg_val<uint32_t>(COLS + n), cy = get_arg_val<uint32_t>(COLS + NC + n);
+                noc_semaphore_inc(get_noc_addr(cx, cy, get_semaphore(SEM_GX)), 1);
+            }
+            noc_semaphore_inc(get_noc_addr(hx, hy, grx_addr), (uint32_t)(0u - (TP - 1)));
+            fabric.close();
+            noc_async_write_barrier();
+            noc_async_atomic_barrier();
+            return;
+        }
+    }
     if (role == 0) {  // a column core
         const auto logits = TensorAccessor(logits_args, logits_addr, X_TILE);
         const auto bias = TensorAccessor(bias_args, bias_addr, X_TILE);
