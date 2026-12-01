@@ -134,7 +134,7 @@ class SkMoeTail:
             assert vg.dtype == ttnn.uint16 and vg.layout == ttnn.TILE_LAYOUT, (vg.dtype, vg.layout)
             assert (int(vg.padded_shape[-2]) // _TILE) % self.mrows == 0, (tuple(vg.padded_shape), self.mrows)
             combine, scores, indices, table = ycol, ycol, vg, ycol
-            K = 2
+            K, TT, H = 2, self.T, self.H
         else:
             cs = tuple(int(d) for d in combine.shape)
             TT, K, H = cs[-3], cs[-2], cs[-1]
