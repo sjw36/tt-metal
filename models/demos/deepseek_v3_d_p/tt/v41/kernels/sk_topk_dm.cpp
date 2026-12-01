@@ -296,6 +296,13 @@ void kernel_main() {
         const uint32_t out_l1 = local_l1 + WORDS;
         noc_async_read(table.get_noc_addr(0, 0), table_l1, 3 * E * 4);
         noc_async_read(mask.get_noc_addr(0, 0), mask_l1, MASK_BYTES);
+        {
+            const uint64_t z = get_noc_addr(my_x[noc_index], my_y[noc_index], MEM_ZEROS_BASE);
+            for (uint32_t off = 0; off < 2 * WORDS; off += MEM_ZEROS_SIZE) {
+                const uint32_t n = 2 * WORDS - off < MEM_ZEROS_SIZE ? 2 * WORDS - off : MEM_ZEROS_SIZE;
+                noc_async_read(z, total_l1 + off, n);
+            }
+        }
         noc_async_read_barrier();
         noc_semaphore_wait_min(gx, 1);
         noc_semaphore_inc(get_noc_addr(me_x, me_y, grx), (uint32_t)(0u - 1u));
@@ -311,6 +318,8 @@ void kernel_main() {
         const int32_t* in_group = reinterpret_cast<const int32_t*>(mask_l1);
         uint32_t* choice = reinterpret_cast<uint32_t*>(choice_l1);
         uint8_t* sel = reinterpret_cast<uint8_t*>(sel_l1);
+        (void)choice;
+        (void)sel;
         uint32_t* total = reinterpret_cast<uint32_t*>(total_l1);
         uint32_t* local = reinterpret_cast<uint32_t*>(local_l1);
         uint32_t* outw = reinterpret_cast<uint32_t*>(out_l1);
@@ -331,16 +340,24 @@ void kernel_main() {
         auto row_of = [&](uint32_t h, uint32_t t) -> uint16_t* {
             return rtiles + h * TPC * (U16_TILE / 2) + ((t >> 5) << 10) + (((t >> 4) & 1) << 9) + ((t & 15) << 4);
         };
-        for (uint32_t e = 0; e < E; ++e) {
-            sel[e] = 0;
+        // the distinct selected slots (a bitset and a list), then the choice (replica_route.cpp's, kept as a bitset
+        // of the slots sent to their second home)
+        constexpr uint32_t EW = (E + 31) / 32;
+        uint32_t selb[EW], twob[EW];
+        for (uint32_t w = 0; w < EW; ++w) {
+            selb[w] = 0;
+            twob[w] = 0;
         }
+        uint16_t* list = reinterpret_cast<uint16_t*>(choice_l1);  // the distinct slots, at most E
+        uint32_t nsel = 0;
         for (uint32_t h = 0; h < H; ++h) {
             for (uint32_t t = 0; t < live[h]; ++t) {
                 uint16_t* row = row_of(h, t);
                 for (uint32_t j = 0; j < K; ++j) {
                     const uint32_t e = row[j];
-                    if (e < E) {
-                        sel[e] = 1;
+                    if (e < E && !(selb[e >> 5] & (1u << (e & 31)))) {
+                        selb[e >> 5] |= 1u << (e & 31);
+                        list[nsel++] = e;
                     }
                 }
             }
@@ -349,34 +366,33 @@ void kernel_main() {
         for (uint32_t c = 0; c < CHIPS; ++c) {
             load[c] = 0;
         }
-        for (uint32_t e = 0; e < E; ++e) {
-            choice[e] = first[e];
-            if (sel[e] && second[e] == NONE) {
+        for (uint32_t i = 0; i < nsel; ++i) {
+            const uint32_t e = list[i];
+            if (second[e] == NONE) {
                 load[first[e] / EPCV] += 1;
             }
         }
         for (uint32_t i = 0; i < E; ++i) {
             const uint32_t e = order[i];
-            if (e < E && sel[e] && second[e] != NONE) {
+            if (e < E && (selb[e >> 5] & (1u << (e & 31))) && second[e] != NONE) {
                 const uint32_t a = first[e] / EPCV, b = second[e] / EPCV;
                 if (load[b] < load[a]) {
                     load[b] += 1;
-                    choice[e] = second[e];
+                    twob[e >> 5] |= 1u << (e & 31);
                 } else {
                     load[a] += 1;
                 }
             }
         }
-        for (uint32_t v = 0; v < EV; ++v) {
-            total[v] = 0;
-            local[v] = 0;
-        }
+        // total / local were zeroed by the NoC (above); the remap and the counts
+        noc_async_read_barrier();
+        asm volatile("" ::: "memory");
         for (uint32_t h = 0; h < H; ++h) {
             for (uint32_t t = 0; t < live[h]; ++t) {
                 uint16_t* row = row_of(h, t);
                 for (uint32_t j = 0; j < K; ++j) {
                     const uint32_t e = row[j];
-                    const uint32_t v = (e < E) ? choice[e] : EV;
+                    const uint32_t v = (e < E) ? ((twob[e >> 5] & (1u << (e & 31))) ? second[e] : first[e]) : EV;
                     row[j] = static_cast<uint16_t>(v);
                     if (v < EV && in_group[v] >= 0) {
                         total[v] += 1;
@@ -394,25 +410,18 @@ void kernel_main() {
         for (uint32_t p = 0; p < TPC; ++p) {
             noc_async_write(route_l1 + (my_rank * TPC + p) * U16_TILE, vout.get_noc_addr(p, 0), U16_TILE);
         }
-        for (uint32_t v = 0; v < EV; ++v) {
-            outw[v] = total[v];
-        }
-        noc_async_write(out_l1, totals.get_noc_addr(0, 0), WORDS);
-        noc_async_write_barrier();
+        noc_async_write(total_l1, totals.get_noc_addr(0, 0), WORDS);
         for (uint32_t g = 0; g < EV / EPCV; ++g) {
             uint32_t prefix = 0;
             for (uint32_t i = 0; i < EPCV; ++i) {
                 const uint32_t v = g * EPCV + i;
                 outw[v] = prefix;
+                local[v] += prefix;  // the offsets, in place
                 prefix += (total[v] + 31) / 32 * 32;
             }
         }
         noc_async_write(out_l1, region.get_noc_addr(0, 0), WORDS);
-        noc_async_write_barrier();
-        for (uint32_t v = 0; v < EV; ++v) {
-            outw[v] += local[v];
-        }
-        noc_async_write(out_l1, offsets.get_noc_addr(0, 0), WORDS);
+        noc_async_write(local_l1, offsets.get_noc_addr(0, 0), WORDS);
         noc_async_write_barrier();
         noc_async_atomic_barrier();
     }
