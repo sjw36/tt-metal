@@ -26,6 +26,7 @@ from models.demos.deepseek_v3_d_p.reference.mhc.mhc_reference import MHCConfig
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import TtMHCWrap
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_check
+from models.demos.deepseek_v3_d_p.tt.v41 import sk_post
 from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import SK_MHC, prenormed, sk_split_for
 
 SUBLAYER_DTYPE = ttnn.bfloat16
@@ -211,11 +212,14 @@ class TtV41HyperConnections(LightweightModule):
 
         if norms is not None and self.ffn_site.sk_norm_ok(x):
             ffn_pre, ffn_post, ffn_comb, hn = self.ffn_site.split_norm(x, attn_pre, norms[1])
+            if sk_post.SK_POST:  # the tail's epilogue builds the new streams
+                sk_post.offer(x, ffn_post, ffn_comb)
             h = ffn(prenormed(hn))
         else:
             ffn_pre, ffn_post, ffn_comb = self.ffn_site.split(x)
             h = ffn(self.ffn_site.collapse(x, attn_pre))
-        x = self.ffn_site.hc_post(h, x, ffn_post, ffn_comb)
+        streams = sk_post.collect() if sk_post.SK_POST else None
+        x = streams if streams is not None else self.ffn_site.hc_post(h, x, ffn_post, ffn_comb)
         return x, ffn_pre
 
     def final_collapse(self, x, pre_mix):

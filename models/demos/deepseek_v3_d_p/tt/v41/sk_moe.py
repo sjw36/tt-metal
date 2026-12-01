@@ -38,6 +38,7 @@ import ttnn
 SK_MOE = frozenset(p for p in os.environ.get("V41_SK_MOE", "").split(",") if p)
 assert SK_MOE <= {"tail", "topk", "route"}, SK_MOE
 CHECK = int(os.environ.get("V41_SK_MOE_CHECK", "0"))
+from models.demos.deepseek_v3_d_p.tt.v41 import sk_post  # noqa: E402
 
 _KERNELS = "models/demos/deepseek_v3_d_p/tt/v41/kernels"
 _TILE = 32
@@ -81,11 +82,15 @@ class SkMoeTail:
         n = self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
         return n, int(n.chip_id), int(n.mesh_id)
 
-    def __call__(self, combine, scores, indices, table, shared):
+    def __call__(self, combine, scores, indices, table, shared, post=None):
         """``combine``: row-major bf16 ``[1, 1, TT, K, H]`` (TT >= 32, the first 32 token rows used); ``scores``
         row-major bf16 ``[.., TT, K]``; ``indices`` row-major uint16, the same; ``table`` this chip's dispatch
         table row, int32 row-major; ``shared`` the shared expert's chip partial, bf16 TILE ``[.., TT, H]`` DRAM.
-        Returns bf16 TILE ``[1, 1, 32, H / TP]`` DRAM: the routed and shared outputs reduce-scattered."""
+        Returns bf16 TILE ``[1, 1, 32, H / TP]`` DRAM: the routed and shared outputs reduce-scattered.
+
+        ``post``: ``(residual, post, comb)`` of the FFN site's ``hc_post`` (``V41_SK_MHC=...,post``):
+        then returns ``(y, streams)``, ``streams`` = ``fused_hc_post(y, residual, post, comb, 4)``, fp32 TILE
+        ``[1, 1, 32, 4 H / TP]``, built by the final owners as an epilogue."""
         cs = tuple(int(d) for d in combine.shape)
         TT, K, H = cs[-3], cs[-2], cs[-1]
         assert H == self.H and TT >= self.T and all(d == 1 for d in cs[:-3]), cs
@@ -105,6 +110,23 @@ class SkMoeTail:
         )
         cb_act, cb_score, cb_scratch, cb_sum, cb_send, cb_recv, cb_hdr, cb_info = 0, 1, 2, 3, 4, 5, 6, 7
         cb_out, cb_t32, cb_y = 16, 17, 18
+        cb_res, cb_coef, cb_csrc, cb_h, cb_new = 8, 9, 10, 19, 20  # post only
+        streams = None
+        if post is not None:
+            res, pst, cmb = post
+            for t in (res, pst, cmb):
+                assert t.dtype == ttnn.float32 and t.layout == ttnn.TILE_LAYOUT, (t.dtype, t.layout)
+                mc = t.memory_config()
+                assert not mc.is_sharded() and mc.buffer_type == ttnn.BufferType.DRAM, mc
+            assert tuple(int(d) for d in res.padded_shape)[-2:] == (_TILE, 4 * self.NF * _TILE), tuple(res.padded_shape)
+            assert self.NF // self.TPC == 20, (self.NF, self.TPC)  # owner o builds coefficient tile o
+            streams = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, _TILE, 4 * self.NF * _TILE]), ttnn.float32, ttnn.TILE_LAYOUT, self.mesh,
+                ttnn.DRAM_MEMORY_CONFIG,
+            )
+            post_t = (res, pst, cmb)
+        else:
+            post_t = (shared, shared, shared)
         gready = ttnn.get_global_semaphore_address(self.gsem_ready)
         grx = ttnn.get_global_semaphore_address(self.gsem_rx)
         ct_reader = [cb_act, cb_score, cb_scratch, cb_sum, cb_send, cb_recv, cb_hdr, cb_info]
@@ -112,9 +134,15 @@ class SkMoeTail:
         ct_reader += [int(shared.padded_shape[-1]) // _TILE]
         for t in (combine, scores, indices, table, shared):
             ct_reader += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_reader += [int(post is not None), cb_res, cb_coef, cb_csrc, F_TILE]
+        for t in post_t:
+            ct_reader += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ct_writer = [cb_out, cb_sum, cb_y, cb_info, self.TPC, self.NF, self.tp, X_TILE]
         ct_writer += list(ttnn.TensorAccessorArgs(y).get_compile_time_args())
+        ct_writer += [int(post is not None), cb_new, F_TILE]
+        ct_writer += list(ttnn.TensorAccessorArgs(streams if streams is not None else y).get_compile_time_args())
         ct_compute = [self.TPC, K1, cb_act, cb_score, cb_out, cb_sum, cb_t32, cb_y, self.tp]
+        ct_compute += [int(post is not None), cb_res, cb_coef, cb_h, cb_new]
 
         def cb(index, fmt, pages, page, cores=None):
             f = ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=page)
@@ -135,6 +163,15 @@ class SkMoeTail:
             cb(cb_recv, bf, (self.tp - 1) * self.NF, X_TILE, self.hub),
             cb(cb_hdr, ttnn.uint32, 3, 256, self.hub),
         ]
+        if post is not None:
+            f32 = ttnn.float32
+            cbs += [
+                cb(cb_res, f32, 4 * self.TPC, F_TILE),
+                cb(cb_coef, f32, 20, F_TILE),
+                cb(cb_csrc, f32, 2, F_TILE),
+                cb(cb_h, bf, self.TPC, X_TILE),
+                cb(cb_new, f32, 2, F_TILE),
+            ]
         h = self.noc[0]
         c00, c11 = self.noc[0], self.noc[-1]
         mpd = ttnn.MeshProgramDescriptor()
@@ -150,6 +187,15 @@ class SkMoeTail:
                         _, chip, mesh = self._node(r, q)
                         peers += [chip, mesh, int(q > pos)]
                 rd, wr, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+                owners = [i for i in range(1, self.NW + 1) if ((i - 1) * self.TPC) // self.NF == pos]
+                owner_xy = [v for i in owners for v in (self.noc[i].x, self.noc[i].y)]
+
+                def post_args(i, fin):  # the owners' epilogue arguments, after the peers
+                    if post is None or not fin:
+                        return []
+                    addrs = [res.buffer_address(), pst.buffer_address(), cmb.buffer_address()]
+                    return addrs + [owners.index(i), len(owners)] + owner_xy
+
                 for i in range(self.n_cores):
                     cx, cy = i % self.gx, i // self.gx
                     worker = 1 <= i <= self.NW
@@ -161,8 +207,11 @@ class SkMoeTail:
                         + [table.buffer_address(), shared.buffer_address(), int(i == 0), int(worker), j0, pos]
                         + [h.x, h.y, c00.x, c00.y, c11.x, c11.y, gready, grx, mn.x, mn.y]
                         + peers
+                        + post_args(i, fin)
                     )
-                    wr[cx][cy] = [y.buffer_address(), h.x, h.y, j0, pos, int(worker)]
+                    wr[cx][cy] = [y.buffer_address(), h.x, h.y, j0, pos, int(worker)] + [
+                        streams.buffer_address() if streams is not None else 0
+                    ]
                     cm[cx][cy] = [int(worker), int(fin)]
                 kernels = [
                     ttnn.KernelDescriptor(
@@ -184,10 +233,10 @@ class SkMoeTail:
                         core_ranges=self.cores,
                         compile_time_args=ct_compute,
                         runtime_args=cm,
-                        config=self.compute,
+                        config=self.compute if post is None else self._post_compute(cb_res, cb_coef),
                     ),
                 ]
-                sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=self.cores, initial_value=0) for s in range(3)]
+                sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=self.cores, initial_value=0) for s in range(4)]
                 prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
                 ref = prog.kernels[0].runtime_args[0][0]
                 for nb_col, has in ((col + 1, pos + 1 < self.tp), (col - 1, pos > 0)):
@@ -197,8 +246,21 @@ class SkMoeTail:
                         ref.extend(ttnn.setup_fabric_connection(me, nb, 0, prog, ttnn.CoreCoord(0, 0)))
                 coord = ttnn.MeshCoordinate(r, col)
                 mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+        if post is not None:
+            ttnn.generic_op([combine, scores, indices, table, shared, res, pst, cmb, y, streams], mpd)
+            return y, streams
         ttnn.generic_op([combine, scores, indices, table, shared, y], mpd)
         return y
+
+    def _post_compute(self, cb_res, cb_coef):
+        """The compute config with the epilogue's fp32 operands unpacked straight to DST (as ``_stream_mix``)."""
+        c = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+        )
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        modes[cb_res] = modes[cb_coef] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        c.unpack_to_dest_mode = modes
+        return c
 
 
 class SkSharedPartial:
@@ -285,7 +347,14 @@ class SkTailReduce:
             ttnn.deallocate(shared)
             shared = s2
         idx = indices if indices.dtype == ttnn.uint16 else ttnn.typecast(indices, ttnn.uint16)
-        y = self.sk(combine_output, weights, idx, expert_dispatch_table, shared)
+        offered = sk_post.claim()  # the FFN site's hc_post as the epilogue
+        if offered is not None:
+            y, streams = self.sk(combine_output, weights, idx, expert_dispatch_table, shared, post=offered)
+            sk_post.deliver(streams)
+            if self.checking():
+                sk_post.check("tail", y, offered, streams)
+        else:
+            y = self.sk(combine_output, weights, idx, expert_dispatch_table, shared)
         if self.checking():
             self._check(y, combine_output, weights, indices, expert_dispatch_table)
         self.calls += 1

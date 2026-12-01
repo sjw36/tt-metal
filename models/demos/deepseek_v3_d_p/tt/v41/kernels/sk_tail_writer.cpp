@@ -33,6 +33,11 @@ void kernel_main() {
     constexpr uint32_t TP = get_compile_time_arg_val(6);
     constexpr uint32_t X_TILE = get_compile_time_arg_val(7);
     constexpr auto y_args = TensorAccessorArgs<8>();
+    constexpr uint32_t PW = y_args.next_compile_time_args_offset();  // hc_post's new streams
+    constexpr uint32_t POST = get_compile_time_arg_val(PW);
+    constexpr uint32_t cb_new = get_compile_time_arg_val(PW + 1);
+    constexpr uint32_t F_TILE = get_compile_time_arg_val(PW + 2);
+    constexpr auto new_args = TensorAccessorArgs<PW + 3>();
     if (!is_worker) {
         return;
     }
@@ -60,6 +65,18 @@ void kernel_main() {
             noc_async_write(yb.get_read_ptr(), y.get_noc_addr((j0 + jj) % NF), X_TILE);
             noc_async_write_barrier();
             yb.pop_front(1);
+        }
+        if constexpr (POST) {  // stream j's tile of column c at page j * NF + c, unit-major as computed
+            const auto st = TensorAccessor(new_args, get_arg_val<uint32_t>(6), F_TILE);
+            DataflowBuffer nw(cb_new);
+            for (uint32_t jj = 0; jj < TPC; ++jj) {
+                for (uint32_t j = 0; j < 4; ++j) {
+                    nw.wait_front(1);
+                    noc_async_write(nw.get_read_ptr(), st.get_noc_addr(j * NF + (j0 + jj) % NF), F_TILE);
+                    noc_async_write_barrier();
+                    nw.pop_front(1);
+                }
+            }
         }
     } else {
         noc_semaphore_inc(get_noc_addr(hub_nx, hub_ny, get_semaphore(SEM_PARTS)), TPC);

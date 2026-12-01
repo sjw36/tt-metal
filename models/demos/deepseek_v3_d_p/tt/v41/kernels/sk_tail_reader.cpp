@@ -30,7 +30,7 @@
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 
-constexpr uint32_t SEM_GO = 0, SEM_PARTS = 1, SEM_OWN = 2;
+constexpr uint32_t SEM_GO = 0, SEM_PARTS = 1, SEM_OWN = 2, SEM_COEF = 3;
 
 void kernel_main() {
     const uint32_t combine_addr = get_arg_val<uint32_t>(0);
@@ -75,6 +75,17 @@ void kernel_main() {
     constexpr auto indices_args = TensorAccessorArgs<scores_args.next_compile_time_args_offset()>();
     constexpr auto table_args = TensorAccessorArgs<indices_args.next_compile_time_args_offset()>();
     constexpr auto shared_args = TensorAccessorArgs<table_args.next_compile_time_args_offset()>();
+    // V41_SK_MHC=...,post: hc_post as the owners' epilogue
+    constexpr uint32_t PO = shared_args.next_compile_time_args_offset();
+    constexpr uint32_t POST = get_compile_time_arg_val(PO);
+    constexpr uint32_t cb_res = get_compile_time_arg_val(PO + 1);
+    constexpr uint32_t cb_coef = get_compile_time_arg_val(PO + 2);
+    constexpr uint32_t cb_csrc = get_compile_time_arg_val(PO + 3);
+    constexpr uint32_t F_TILE = get_compile_time_arg_val(PO + 4);
+    constexpr auto res_args = TensorAccessorArgs<PO + 5>();
+    constexpr auto post_args = TensorAccessorArgs<res_args.next_compile_time_args_offset()>();
+    constexpr auto comb_args = TensorAccessorArgs<post_args.next_compile_time_args_offset()>();
+    constexpr uint32_t NS = 4, NJ = 4, NK = NS + 1, NCOEF = NJ * NK;  // hc_post: 4 streams, h first
     constexpr uint32_t K1 = K + 1;
     static_assert((NF * X_TILE) % PAYLOAD == 0, "a peer's slice must be whole packets");
     static_assert(T <= 32, "one tile of tokens");
@@ -165,6 +176,27 @@ void kernel_main() {
         return;
     }
 
+    // a final owner's residual tiles (stream i, column c: page i * NF + c) and the post / comb tiles
+    const bool fin_owner = j0 / NF == my_pos;
+    constexpr uint32_t PA = PEERS + 3 * TP;  // the post arguments (a worker's; the hub's fabric args here)
+    if constexpr (POST) {
+        if (fin_owner) {
+            const auto resA = TensorAccessor(res_args, get_arg_val<uint32_t>(PA), F_TILE);
+            const auto postA = TensorAccessor(post_args, get_arg_val<uint32_t>(PA + 1), F_TILE);
+            const auto combA = TensorAccessor(comb_args, get_arg_val<uint32_t>(PA + 2), F_TILE);
+            DataflowBuffer res(cb_res), csrc(cb_csrc);
+            res.reserve_back(NS * TPC);
+            for (uint32_t jj = 0; jj < TPC; ++jj) {
+                for (uint32_t i = 0; i < NS; ++i) {
+                    noc_async_read(resA.get_noc_addr(i * NF + (j0 + jj) % NF), res.get_write_ptr() + (jj * NS + i) * F_TILE, F_TILE);
+                }
+            }
+            csrc.reserve_back(2);
+            noc_async_read(postA.get_noc_addr(0), csrc.get_write_ptr(), F_TILE);
+            noc_async_read(combA.get_noc_addr(0), csrc.get_write_ptr() + F_TILE, F_TILE);
+        }
+    }
+
     // a worker: the weighted sum's operands (moe_tail_reader.cpp's, with the shared partial as slot K)
     const auto combine = TensorAccessor(combine_args, combine_addr);
     const auto scores = TensorAccessor(scores_args, scores_addr);
@@ -242,8 +274,64 @@ void kernel_main() {
     act.push_back(K1 * TPC);
     score.push_back(K1);
 
+    // the coefficient tiles, once a chip. Owner o builds tiles o, o + n_own, .. as mhc_mix_reader.cpp
+    // does (tile j * NK + k: term k of output j in every column of its row; faces 0 and 2 by stores, 1 and 3 by
+    // local NOC copies), writes them into every owner's cb_coef at the same offset and counts them there
+    if constexpr (POST) {
+        if (fin_owner) {
+            DataflowBuffer res(cb_res), csrc(cb_csrc), cf(cb_coef);
+            res.push_back(NS * TPC);  // the reads above are complete (the barrier before the act tiles)
+            const uint32_t o = get_arg_val<uint32_t>(PA + 3), n_own = get_arg_val<uint32_t>(PA + 4);
+            constexpr uint32_t TILE_U32 = 32 * 32, FACE_U32 = 16 * 16;
+            cf.reserve_back(NCOEF);
+            const uint32_t cbase = cf.get_write_ptr();
+            volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(csrc.get_write_ptr());
+            uint32_t built = 0;
+            for (uint32_t t = o; t < NCOEF; t += n_own) {
+                const uint32_t j = t / NK, k = t % NK;
+                const uint32_t which = k == 0 ? 0 : 1, col = k == 0 ? j : (k - 1) * NJ + j;
+                volatile tt_l1_ptr uint32_t* s = src + which * TILE_U32 + (col >> 4) * FACE_U32 + (col & 15u);
+                tt_l1_ptr uint32_t* d = reinterpret_cast<tt_l1_ptr uint32_t*>(cbase) + t * TILE_U32;
+                for (uint32_t tr = 0; tr < 32; ++tr) {
+                    const uint32_t face = (tr >> 4) * 2;
+                    const uint32_t off = (tr & 15u) * 16;
+                    const uint32_t v = s[face * FACE_U32 + off];
+                    tt_l1_ptr uint32_t* d0 = d + face * FACE_U32 + off;
+#pragma GCC unroll 16
+                    for (uint32_t kk = 0; kk < 16; ++kk) {
+                        d0[kk] = v;
+                    }
+                }
+                ++built;
+            }
+            asm volatile("" ::: "memory");  // the stores complete before the NOC copies read them
+            for (uint32_t t = o; t < NCOEF; t += n_own) {
+                const uint32_t tile = cbase + t * F_TILE;
+                noc_async_write(tile, get_noc_addr(tile + FACE_U32 * 4), FACE_U32 * 4);
+                noc_async_write(tile + 2 * FACE_U32 * 4, get_noc_addr(tile + 3 * FACE_U32 * 4), FACE_U32 * 4);
+            }
+            noc_async_write_barrier();
+            for (uint32_t q = 0; q < n_own; ++q) {
+                if (q == o) {
+                    continue;
+                }
+                const uint32_t qx = get_arg_val<uint32_t>(PA + 5 + 2 * q), qy = get_arg_val<uint32_t>(PA + 6 + 2 * q);
+                for (uint32_t t = o; t < NCOEF; t += n_own) {
+                    noc_async_write(cbase + t * F_TILE, get_noc_addr(qx, qy, cbase + t * F_TILE), F_TILE);
+                }
+            }
+            noc_async_write_barrier();
+            for (uint32_t q = 0; q < n_own; ++q) {
+                const uint32_t qx = get_arg_val<uint32_t>(PA + 5 + 2 * q), qy = get_arg_val<uint32_t>(PA + 6 + 2 * q);
+                noc_semaphore_inc(get_noc_addr(qx, qy, get_semaphore(SEM_COEF)), built);
+            }
+            noc_semaphore_wait_min(sem_ptr(SEM_COEF), NCOEF);
+            cf.push_back(NCOEF);
+        }
+    }
+
     // a final owner: the peers' partials from the hub's receive area once the exchange is done
-    if (j0 / NF == my_pos) {
+    if (fin_owner) {
         sum.reserve_back(TP * TPC);  // slots jj * TP + my_pos are written by this core's writer
         noc_semaphore_wait_min(go, 2);
         const uint32_t recv = inf[1];

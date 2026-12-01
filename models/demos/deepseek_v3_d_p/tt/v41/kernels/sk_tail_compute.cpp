@@ -20,6 +20,9 @@
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/reg_api.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/addcmul.h"
 #include "api/dataflow/dataflow_buffer.h"
 
 void kernel_main() {
@@ -35,6 +38,11 @@ void kernel_main() {
     constexpr uint32_t cb_y = get_compile_time_arg_val(7);
     constexpr uint32_t TP = get_compile_time_arg_val(8);
     static_assert(TP == 4, "the sum is (p0 + p1) + (p2 + p3)");
+    constexpr uint32_t POST = get_compile_time_arg_val(9);  // hc_post as the owners' epilogue
+    constexpr uint32_t cb_res = get_compile_time_arg_val(10);
+    constexpr uint32_t cb_coef = get_compile_time_arg_val(11);
+    constexpr uint32_t cb_h = get_compile_time_arg_val(12);
+    constexpr uint32_t cb_new = get_compile_time_arg_val(13);
     if (!is_worker) {
         return;
     }
@@ -91,8 +99,56 @@ void kernel_main() {
         yb.reserve_back(1);
         pack_tile(0, cb_y);
         yb.push_back(1);
+        if constexpr (POST) {  // h again, for the mix (the writer pops cb_y)
+            DataflowBuffer hb(cb_h);
+            hb.reserve_back(1);
+            pack_tile(0, cb_h);
+            hb.push_back(1);
+        }
         tile_regs_release();
         t32.pop_front(2);
     }
     sum.pop_front(TP * TPC);
+    if constexpr (POST) {
+        // new_j = post_j * h + sum_i comb[i][j] * res_i, as mhc_mix_compute.cpp does it at BLOCK 1 (the
+        // bf16 h through SrcA, the fp32 operands unpacked to DST, one multiply then addcmuls in term order)
+        constexpr uint32_t NS = 4, NJ = 4, NK = NS + 1;
+        constexpr uint32_t ONE = 0x3F800000u;
+        constexpr uint32_t IN = 1, COEF = 2;
+        DataflowBuffer res(cb_res), cf(cb_coef), hb(cb_h), nw(cb_new);
+        hb.wait_front(TPC);
+        res.wait_front(NS * TPC);
+        cf.wait_front(NJ * NK);
+        reconfig_data_format_srca(cb_res);
+        copy_init(cb_res);
+        pack_reconfig_data_format(cb_new);
+        for (uint32_t jj = 0; jj < TPC; ++jj) {
+            for (uint32_t j = 0; j < NJ; ++j) {
+                tile_regs_acquire();
+                copy_tile(cb_coef, j * NK, COEF);
+                reconfig_data_format_srca(cb_coef, cb_h);
+                copy_init(cb_h);
+                mul_binary_tile_init();
+                copy_tile(cb_h, jj, IN);
+                mul_binary_tile(IN, COEF, 0);
+                reconfig_data_format_srca(cb_h, cb_res);
+                copy_init(cb_res);
+                addcmul_tile_init();
+                for (uint32_t k = 1; k < NK; ++k) {
+                    copy_tile(cb_coef, j * NK + k, COEF);
+                    copy_tile(cb_res, jj * NS + k - 1, IN);
+                    addcmul_tile<DataFormat::Float32>(0, IN, COEF, 0, ONE);
+                }
+                tile_regs_commit();
+                nw.reserve_back(1);
+                tile_regs_wait();
+                pack_tile(0, cb_new);
+                tile_regs_release();
+                nw.push_back(1);
+            }
+        }
+        hb.pop_front(TPC);
+        res.pop_front(NS * TPC);
+        cf.pop_front(NJ * NK);
+    }
 }
