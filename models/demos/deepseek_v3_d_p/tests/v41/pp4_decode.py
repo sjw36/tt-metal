@@ -358,6 +358,8 @@ class StageDecoder(TtV41BatchDecoder):
         t2 = time.perf_counter()
         self.prepared = dict(tokens)
         self.last = {"mode": "replay", "variant": variant, "inputs_s": round(t1 - t0, 4), "stage_s": round(t2 - t1, 4)}
+        if self.input_timing:  # V41_DECODE_INPUT_TIMING=1: the per-item host times
+            self.last["items"] = dict(self.items)
 
     def launch(self) -> None:
         """The captured step on the staged buffers, not awaited."""

@@ -151,7 +151,7 @@ TICK = os.environ.get("V41_PP4_TICK", "barrier")
 assert TICK in ("barrier", "queued"), f"V41_PP4_TICK must be barrier or queued, not {TICK!r}"
 assert not (TICK == "queued" and CARRY == "paired"), "V41_PP4_TICK=queued carries in turn on the devices"
 TRACE_REGION_MB = int(os.environ.get("V41_PP4_TRACE_REGION_MB", TRACE_REGION // (1024 * 1024)))
-_LAST_KEYS = ("mode", "inputs_s", "stage_s", "sync_s", "issue_s", "device_s", "read_s", "read_issue_s")
+_LAST_KEYS = ("mode", "inputs_s", "stage_s", "sync_s", "issue_s", "device_s", "read_s", "read_issue_s", "items")
 
 
 def _off(u: int) -> int:
@@ -606,6 +606,7 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
             groups[m][s].launch()
             launch[s] = round(time.perf_counter() - k0, 4)
         carry, carries0, carries_s = [None] * (STAGES - 1), time.perf_counter(), None
+        carry_parts = [None] * (STAGES - 1)  # V41_DECODE_INPUT_TIMING=1: each boundary's pairs and copies, ms
 
         def land(b: int, recv: dict) -> None:
             m, _ = busy[b]
@@ -621,8 +622,12 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
             for b in reversed(range(STAGES - 1)):
                 if b in busy:
                     c0 = time.perf_counter()
-                    land(b, pipe.carry_decode(b, groups[busy[b][0]][b].outb, drain=False))
+                    got = pipe.carry_decode(b, groups[busy[b][0]][b].outb, drain=False)
+                    c1 = time.perf_counter()
+                    land(b, got)
                     carry[b] = round(time.perf_counter() - c0, 4)
+                    if os.environ.get("V41_DECODE_INPUT_TIMING", "0") == "1":
+                        carry_parts[b] = dict(pipe.carry_parts, land=round(1e3 * (time.perf_counter() - c1), 3))
             carries_s = round(time.perf_counter() - carries0, 4)
         # the next tick's inputs of stages 1..: their microbatches entered stage 0 a tick or more ago, their tokens
         # are known; staged behind this tick's replays while the devices run (V41_PP4_PREP0=early: stage 0's too, its
@@ -687,6 +692,7 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
             "prepare0_s": prep0,
             "carry_s": carry,
             "carries_s": carries_s,
+            "carry_parts": carry_parts,
             "tick_s": round(time.perf_counter() - k0, 4),
             "late": late,
             "stage_last": last,

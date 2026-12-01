@@ -86,6 +86,9 @@ _FIFO = 16384
 # V41_PP4_CHECK_CROSSING=1: after each carry of a selection, read what was sent and what arrived to the host and
 # compare them bit for bit, chip by chip (a unit check of the crossing inside a real pipeline; costs host reads)
 CHECK_CROSSING = os.environ.get("V41_PP4_CHECK_CROSSING", "0") == "1"
+# V41_DECODE_INPUT_TIMING=1: ``carry_parts`` holds the host time of each pair of the
+# last decode carry (ms), from its packing to its slices back; timing only
+CARRY_TIMING = os.environ.get("V41_DECODE_INPUT_TIMING", "0") == "1"
 # V41_PP4_CROSSING: ``delta`` (default) or ``whole`` (the module docstring, "The crossing form")
 CROSSING = os.environ.get("V41_PP4_CROSSING", "delta")
 # V41_PP4_PREFILL_STEP_LOG=1 (diagnosis): prefill
@@ -903,6 +906,7 @@ class PP4Pipeline:
         received tensors."""
         bd, env = self.boundaries[b], self.decode_envelopes[b]
         dcols = self.delta_cols[b] if getattr(self, "crossing", "whole") == "delta" else {}
+        self.carry_parts, tp0 = {}, time.perf_counter()
         xp = ttnn.concat([outb["x"], outb["pre"]], dim=3)
         handle = bd.carry_start("dxp", xp, "sharded", drain=drain)
         yield
@@ -913,6 +917,8 @@ class PP4Pipeline:
             "x": ttnn.slice(got, [0, 0, 0, 0], [1, 1, rows, width]),
             "pre": ttnn.slice(got, [0, 0, 0, width], [1, 1, rows, width + ttnn.TILE_SIZE]),
         }
+        if CARRY_TIMING:
+            self.carry_parts["dxp"], tp0 = round(1e3 * (time.perf_counter() - tp0), 3), time.perf_counter()
         cols = self.sel_cols[b]
         groups: dict[str, list] = {}  # envelope (its pair's name) -> the out-buffers it carries, at their columns
         for name, t in outb.items():
@@ -949,6 +955,9 @@ class PP4Pipeline:
                 r, w = int(t.shape[-2]), int(t.shape[-1])
                 out[name] = ttnn.slice(got, [0, 0, 0, a], [1, 1, r, a + w])
                 sent[name], recv[name] = (t, a, w), out[name]  # every crossing is checked, in either form
+            if CARRY_TIMING:
+                self.carry_parts[f"{key}x{len(items)}"] = round(1e3 * (time.perf_counter() - tp0), 3)
+                tp0 = time.perf_counter()
         if CHECK_CROSSING and sent:
             self._check(b, sent, recv, "decode")
         self._carried = out
