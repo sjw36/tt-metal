@@ -232,6 +232,8 @@ class TtV41Decoder:
         # tt/v41/sk_moe.py: the tail as one program a chip, over every switch above
         if "tail" in sk_moe.SK_MOE:
             sk_moe.install_sk_moe_tail(moe)
+        if "topk" in sk_moe.SK_MOE:
+            sk_moe.install_sk_topk(moe)
         return moe
 
     def moe_real_rows(self) -> int | None:

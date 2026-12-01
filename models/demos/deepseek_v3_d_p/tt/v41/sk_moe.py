@@ -23,6 +23,9 @@ Not bit-identical: the reference sums the products in ``post_combine_reduce``'s 
 the chips in the collective's order and adds the separately reduced shared output in bf16; here one fp32 sum a
 chip, one bf16 rounding of the chip partial, a fixed chip order.
 
+``V41_SK_MOE=topk``: the router's ``moe_grouped_topk`` (one expert group; two cores, one 32-row tile each, 79.9 us
+a call on stage 0) as :class:`SkTopk`, a program over 45 cores (``kernels/sk_topk_*.cpp``).
+
 ``V41_SK_MOE_CHECK=<n>``: the first ``n`` calls a layer also run the reference tail and log the difference over
 the real rows (eager steps only: a host read)."""
 
@@ -31,7 +34,7 @@ import os
 import ttnn
 
 SK_MOE = frozenset(p for p in os.environ.get("V41_SK_MOE", "").split(",") if p)
-assert SK_MOE <= {"tail"}, SK_MOE
+assert SK_MOE <= {"tail", "topk"}, SK_MOE
 CHECK = int(os.environ.get("V41_SK_MOE_CHECK", "0"))
 
 _KERNELS = "models/demos/deepseek_v3_d_p/tt/v41/kernels"
@@ -324,3 +327,178 @@ def install_sk_moe_tail(v41_moe) -> None:
     moe.reduce_module = tail
     moe.shared_expert = SkSharedPartial(moe.shared_expert, tail)
     logger.info(f"SkMoeTail installed: hidden {hidden}, {tail.sk.NW} workers x {tail.sk.TPC} tiles, PAYLOAD {tail.sk.PAYLOAD}")
+
+
+class SkTopk:
+    """``moe_grouped_topk`` for one expert group on the decode MoE's tile (``TtMoEGatePrefill._device_grouped_gate_fp32``
+    replaced): 12 column cores turn their logits tile into sqrt(softplus(x)) and the biased keys (fp32), 32 row cores
+    each take a row's top K over the 384 keys truncated to TF32 (ties to the lower index) and weight it, one out core
+    writes the weights (bf16 row-major ``[ROWS, K]``) and the indices (uint16 TILE ``[ROWS, K]``, the sentinel E past
+    the padding config's real rows). Rows 32 and on repeat rows 0 to 31 (the tile is the 32-row one concatenated)."""
+
+    def __init__(self, gate):
+        import struct
+
+        cfg = gate.config
+        assert cfg.n_expert_groups == 1 or cfg.n_limited_groups == cfg.n_expert_groups, (
+            cfg.n_expert_groups, cfg.n_limited_groups)
+        assert cfg.score_func == "sqrtsoftplus", cfg.score_func
+        self.gate, self.mesh = gate, gate.mesh_device
+        self.E, self.K = int(cfg.n_routed_experts), int(cfg.n_activated_experts)
+        self.scale = struct.unpack("<I", struct.pack("<f", float(cfg.route_scale)))[0]
+        self.NC = self.E // _TILE
+        assert self.NC * _TILE == self.E, self.E
+        grid = self.mesh.compute_with_storage_grid_size()
+        self.gx = grid.x
+        self.n = self.NC + 32 + 1
+        self.cores = ttnn.num_cores_to_corerangeset(self.n, grid, row_wise=True)
+        noc = lambda i: self.mesh.worker_core_from_logical_core(ttnn.CoreCoord(i % self.gx, i // self.gx))
+        self.noc = [noc(i) for i in range(self.n)]
+        self.calls = 0
+
+    def __call__(self, logits, actual_isl=None, padding_side="right", padding_config=None, actual_start=0):
+        g = self.gate
+        if padding_config is None and actual_isl is not None:
+            padding_config = g.build_padding_config(actual_isl, padding_side, actual_start)
+        assert padding_side == "right", padding_side
+        rows = int(logits.padded_shape[-2])
+        assert rows % _TILE == 0 and int(logits.padded_shape[-1]) == self.E, tuple(logits.padded_shape)
+        assert logits.dtype == ttnn.bfloat16 and logits.layout == ttnn.TILE_LAYOUT, (logits.dtype, logits.layout)
+        bias = g.bias
+        assert bias.dtype == ttnn.bfloat16 and bias.layout == ttnn.TILE_LAYOUT, (bias.dtype, bias.layout)
+        weights = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([rows, self.K]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
+        )
+        indices = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([rows, self.K]), ttnn.uint16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
+        )
+        pad = padding_config if padding_config is not None else weights
+        cb_l, cb_bias, cb_u, cb_b, cb_stage, cb_tiles = 0, 1, 2, 3, 4, 5
+        ct_dm = [cb_l, cb_bias, cb_u, cb_b, cb_stage, cb_tiles, self.NC, self.K, self.E, self.scale, rows]
+        for t in (logits, bias, weights, indices, pad):
+            ct_dm += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        out = self.noc[self.NC + 32]
+        cx = [self.noc[i].x for i in range(self.NC)]
+        cy = [self.noc[i].y for i in range(self.NC)]
+        rx = [self.noc[self.NC + r].x for r in range(32)]
+        ry = [self.noc[self.NC + r].y for r in range(32)]
+        dm, sig, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        addrs = [logits.buffer_address(), bias.buffer_address(), weights.buffer_address(), indices.buffer_address()]
+        addrs += [padding_config.buffer_address() if padding_config is not None else 0, out.x, out.y]
+        for i in range(self.n):
+            x, y = i % self.gx, i // self.gx
+            role, idx = (0, i) if i < self.NC else (1, i - self.NC) if i < self.NC + 32 else (2, 0)
+            dm[x][y] = [role, idx] + addrs + cx + cy
+            sig[x][y] = [int(role == 0), 32] + rx + ry
+            cm[x][y] = [int(role == 0)]
+
+        def cb(index, fmt, page, pages=1):
+            f = ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=page)
+            return ttnn.CBDescriptor(total_size=pages * page, core_ranges=self.cores, format_descriptors=[f])
+
+        cbs = [
+            cb(cb_l, ttnn.bfloat16, X_TILE),
+            cb(cb_bias, ttnn.bfloat16, X_TILE),
+            cb(cb_u, ttnn.float32, F_TILE),
+            cb(cb_b, ttnn.float32, F_TILE),
+            cb(cb_stage, ttnn.uint32, 32 * 64),
+            cb(cb_tiles, ttnn.uint32, 2 * X_TILE + 64),
+        ]
+        kernels = [
+            ttnn.KernelDescriptor(
+                kernel_source=f"{_KERNELS}/sk_topk_dm.cpp",
+                core_ranges=self.cores,
+                compile_time_args=ct_dm,
+                runtime_args=dm,
+                config=ttnn.ReaderConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=f"{_KERNELS}/sk_topk_sig.cpp",
+                core_ranges=self.cores,
+                compile_time_args=[cb_u, cb_b],
+                runtime_args=sig,
+                config=ttnn.WriterConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=f"{_KERNELS}/sk_topk_compute.cpp",
+                core_ranges=self.cores,
+                compile_time_args=[cb_l, cb_bias, cb_u, cb_b],
+                runtime_args=cm,
+                config=ttnn.ComputeConfigDescriptor(
+                    math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+                ),
+            ),
+        ]
+        sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=self.cores, initial_value=0) for s in range(2)]
+        io = [logits, bias, weights, indices] + ([padding_config] if padding_config is not None else [])
+        ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs))
+        if self.calls < CHECK:
+            self._check(weights, indices, logits, padding_config)
+        self.calls += 1
+        return weights, indices
+
+    def _check(self, weights, indices, logits, padding_config):
+        from loguru import logger
+
+        ref_w, ref_i = self.reference(logits, padding_config)
+        res = compare_topk(weights, indices, ref_w, ref_i)
+        logger.info(f"SkTopk check {id(self)} call {self.calls}: {res}")
+        ttnn.deallocate(ref_w)
+        ttnn.deallocate(ref_i)
+
+    def reference(self, logits, padding_config):
+        g, cfg = self.gate, self.gate.config
+        return ttnn.experimental.deepseek_prefill.moe_grouped_topk(
+            logits,
+            g.bias,
+            n_groups=cfg.n_expert_groups,
+            summed_experts_per_group=cfg.n_expert_groups // cfg.n_limited_groups,
+            topk_groups=cfg.n_limited_groups,
+            n_activated_experts=cfg.n_activated_experts,
+            route_scale=cfg.route_scale,
+            stable_sort=True,
+            epsilon=1e-20,
+            score_func=cfg.score_func,
+            padding_config=padding_config,
+            weights_layout=ttnn.ROW_MAJOR_LAYOUT if cfg.n_activated_experts <= 32 else ttnn.TILE_LAYOUT,
+        )
+
+
+def compare_topk(w, i, rw, ri, real=None) -> dict:
+    """Per chip: rows whose index set differs, max |weight diff| over rows with the same set, shapes."""
+    import torch
+
+    out = {"shape": [list(w.shape), list(rw.shape), list(i.shape), list(ri.shape)], "layouts": [str(i.layout), str(ri.layout)]}
+    sets_differ, order_differ, wmax, chips = 0, 0, 0.0, 0
+    for a, b, c, d in zip(*(ttnn.get_device_tensors(t) for t in (w, rw, i, ri))):
+        ta, tb = ttnn.to_torch(a).float().reshape(-1, a.shape[-1]), ttnn.to_torch(b).float().reshape(-1, b.shape[-1])
+        tc = ttnn.to_torch(c).to(torch.int64).reshape(-1, c.shape[-1])
+        td = ttnn.to_torch(d).to(torch.int64).reshape(-1, d.shape[-1])
+        n = tc.shape[0] if real is None else real
+        for r in range(n):
+            if not torch.equal(tc[r], td[r]):
+                order_differ += 1
+                if set(tc[r].tolist()) != set(td[r].tolist()):
+                    sets_differ += 1
+                    continue
+            # weights compared expert by expert
+            ma = dict(zip(tc[r].tolist(), ta[r].tolist()))
+            mb = dict(zip(td[r].tolist(), tb[r].tolist()))
+            wmax = max(wmax, max(abs(ma[e] - mb[e]) for e in ma))
+        chips += 1
+    out.update({"chips": chips, "rows_order_differ": order_differ, "rows_set_differ": sets_differ, "w_max_diff": wmax})
+    return out
+
+
+def install_sk_topk(v41_moe) -> None:
+    """``V41_SK_MOE=topk``: the stock gate's ``_device_grouped_gate_fp32`` replaced by :class:`SkTopk` (the
+    replica gate, when installed, wraps the stock gate and is unchanged)."""
+    from loguru import logger
+
+    gate = v41_moe.moe.gate
+    stock = getattr(gate, "_gate", gate)
+    if isinstance(stock.__dict__.get("_device_grouped_gate_fp32"), SkTopk):
+        return
+    sk = SkTopk(stock)
+    stock._device_grouped_gate_fp32 = sk
+    logger.info(f"SkTopk installed: E {sk.E}, K {sk.K}, {sk.n} cores")
