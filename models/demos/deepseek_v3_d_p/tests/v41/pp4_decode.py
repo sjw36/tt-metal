@@ -101,7 +101,36 @@ assert READ_AT in ("finish", "launch"), f"V41_PP4_READ_AT must be finish or laun
 # is read by ``DecodeStep._forward`` only, never by this stage decoder's ``_forward``.
 STAGE_MASKS = os.environ.get("V41_PP4_STAGE_MASKS", "all")
 # count each layer's device operations and programs on a decoder's first step
-SK_COUNT = os.environ.get("V41_SK_COUNT", "0") == "1"
+SK_COUNT = os.environ.get("V41_SK_COUNT", "0") in ("1", "2")
+SK_COUNT_ORDER = os.environ.get("V41_SK_COUNT", "0") == "2"  # the ordered list as well
+_SK_CALLERS: list = []
+
+
+def _sk_caller() -> str:
+    import sys
+
+    f = sys._getframe(2)
+    while f is not None:
+        name = f.f_code.co_filename
+        if "deepseek_v3_d_p" in name and not name.endswith("sk_check.py"):
+            owner = f.f_locals.get("self")
+            cls = f"{type(owner).__name__}." if owner is not None else ""
+            return f"{os.path.basename(name)}:{cls}{f.f_code.co_name}"
+        f = f.f_back
+    return "?"
+
+
+def _sk_count_begin():
+    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+    if SK_COUNT_ORDER and not hasattr(ttnn, "_sk_generic_op"):
+        ttnn._sk_generic_op = ttnn.generic_op
+
+        def counted(*a, **k):
+            _SK_CALLERS.append(_sk_caller())
+            return ttnn._sk_generic_op(*a, **k)
+
+        ttnn.generic_op = counted
+    _SK_CALLERS.clear()
 
 
 def _sk_count_line(stage, layer, graph) -> str:
@@ -118,9 +147,23 @@ def _sk_count_line(stage, layer, graph) -> str:
                 ops[name.split("::")[-1]] += 1
         elif kind == "circular_buffer_deallocate_all":
             programs += 1
+    if SK_COUNT_ORDER:
+        seq, k = [], 0
+        for node in graph:
+            if node.get("node_type") == "function_start":
+                name = str(node.get("params", {}).get("name", "")).split("::")[-1]
+                if name.endswith("Operation"):
+                    name = name.replace("DeviceOperation", "").replace("Operation", "")
+                    if name == "GenericOp":
+                        name += "@" + (_SK_CALLERS[k] if k < len(_SK_CALLERS) else "?")
+                        k += 1
+                    seq.append(name)
+        order = " order " + json.dumps(seq)
+    else:
+        order = ""
     return (
         f"V41_SK_COUNT stage {stage} layer {layer}: device operations {sum(ops.values())} programs {programs} "
-        f"{json.dumps(dict(sorted(ops.items())))}"
+        f"{json.dumps(dict(sorted(ops.items())))}{order}"
     )
 assert STAGE_MASKS in ("all", "read"), f"V41_PP4_STAGE_MASKS must be all or read, not {STAGE_MASKS!r}"
 
@@ -400,7 +443,7 @@ class StageDecoder(TtV41BatchDecoder):
             counting = SK_COUNT and not getattr(self, "_sk_counted", False)
             for layer, block, moe in zip(model.layers, model.blocks, self.moes):
                 if counting:
-                    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+                    _sk_count_begin()
                 if layer in model.engram:
                     x = model.engram[layer](x, self.inputs["engram"][layer])
                 attn_norm, ffn_norm = self.decode_norms.get(layer, (block.attn_norm, block.ffn_norm))
