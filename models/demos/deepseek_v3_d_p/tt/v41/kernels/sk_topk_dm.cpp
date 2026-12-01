@@ -16,6 +16,11 @@
 // * the out core: once the 32 rows are in, writes the weights row-major (row p from staging row p % 32) and the
 //   two uint16 index tiles, a row past the padding config's real count (right padding) given the sentinel E.
 //
+// With ROUTE (SkRoute, V41_SK_MOE=route) the out core also does replica_route.cpp's work (tt/v41/expert_replica.py,
+// the EP MoE): it sends its slot-id tiles to the out core of the column's other SP chip over the fabric (a ready
+// handshake on gsem_ready, the data, then gsem_rx), and on the two chips' tiles computes the replica choice, the
+// virtual index tiles and the totals / region / offsets pages, exactly as that kernel does.
+//
 // compile_time_args = [cb_l, cb_bias, cb_u, cb_b, cb_stage, cb_tiles, NC, K, E, ROUTE_SCALE bits, ROWS,
 //                      TensorAccessorArgs(logits, bias, weights, indices, padding)...]
 // runtime args      = [role (0 col, 1 row, 2 out, 3 idle), n or r, logits, bias, weights, indices, padding (0:
@@ -25,6 +30,9 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
+#include "tt_metal/fabric/hw/inc/noc_addr.h"
+#include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 
 constexpr uint32_t SEM_COL = 0, SEM_ROW = 1;
 
@@ -79,6 +87,21 @@ void kernel_main() {
     constexpr auto weights_args = TensorAccessorArgs<bias_args.next_compile_time_args_offset()>();
     constexpr auto indices_args = TensorAccessorArgs<weights_args.next_compile_time_args_offset()>();
     constexpr auto padding_args = TensorAccessorArgs<indices_args.next_compile_time_args_offset()>();
+    constexpr uint32_t RC = padding_args.next_compile_time_args_offset();
+    constexpr uint32_t ROUTE = get_compile_time_arg_val(RC);
+    constexpr uint32_t cb_route = get_compile_time_arg_val(RC + 1);
+    constexpr uint32_t EV = get_compile_time_arg_val(RC + 2);
+    constexpr uint32_t EPCV = get_compile_time_arg_val(RC + 3);
+    constexpr uint32_t CHIPS = get_compile_time_arg_val(RC + 4);
+    constexpr uint32_t MASK_BYTES = get_compile_time_arg_val(RC + 5);
+    constexpr uint32_t PAYLOAD = get_compile_time_arg_val(RC + 6);
+    constexpr auto vout_args = TensorAccessorArgs<RC + 7>();
+    constexpr auto offsets_args = TensorAccessorArgs<vout_args.next_compile_time_args_offset()>();
+    constexpr auto totals_args = TensorAccessorArgs<offsets_args.next_compile_time_args_offset()>();
+    constexpr auto region_args = TensorAccessorArgs<totals_args.next_compile_time_args_offset()>();
+    constexpr auto table_args = TensorAccessorArgs<region_args.next_compile_time_args_offset()>();
+    constexpr auto mask_args = TensorAccessorArgs<table_args.next_compile_time_args_offset()>();
+    constexpr uint32_t H = 2, TPC = ROWS / 32;
     constexpr uint32_t F_TILE = 4096, X_TILE = 2048, U16_TILE = 2048;
     static_assert(K <= 16, "a staging row is 32 bytes of weights and 32 of indices");
     static_assert(NC * 32 == E, "the column tiles cover the experts");
@@ -177,8 +200,51 @@ void kernel_main() {
     }
     // the out core
     read_padding();
-    DataflowBuffer tl(cb_tiles);
-    const uint32_t tiles = tl.get_write_ptr();
+    DataflowBuffer tl(cb_tiles), rt(cb_route);
+    constexpr uint32_t RA = COLS + 2 * NC;  // the route arguments
+    const uint32_t my_rank = ROUTE ? get_arg_val<uint32_t>(RA + 6) : 0;
+    const uint32_t route_l1 = (rt.get_write_ptr() + 63) & ~63u;
+    const uint32_t tiles = ROUTE ? route_l1 + my_rank * TPC * U16_TILE : tl.get_write_ptr();
+    // the fabric to the SP peer, opened early (route only)
+    FabricConnectionManager fabric;
+    volatile PACKET_HEADER_TYPE* hdr = nullptr;
+    volatile PACKET_HEADER_TYPE* hdr_sem = nullptr;
+    uint32_t peer_chip = 0, peer_mesh = 0, peer_fwd = 0, gready = 0, grx = 0, me_x = 0, me_y = 0;
+    if constexpr (ROUTE) {
+        peer_chip = get_arg_val<uint32_t>(RA + 7);
+        peer_mesh = get_arg_val<uint32_t>(RA + 8);
+        peer_fwd = get_arg_val<uint32_t>(RA + 9);
+        gready = get_arg_val<uint32_t>(RA + 10);
+        grx = get_arg_val<uint32_t>(RA + 11);
+        me_x = get_arg_val<uint32_t>(RA + 12);
+        me_y = get_arg_val<uint32_t>(RA + 13);
+        size_t arg_idx = RA + 14;
+        fabric = FabricConnectionManager::build_from_args<
+            FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
+        const uint32_t h0 = tl.get_write_ptr() + 2 * U16_TILE + 64;  // two header slots past the scratch
+        constexpr uint32_t HSZ = (sizeof(PACKET_HEADER_TYPE) + 63) & ~63u;
+        hdr = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0);
+        hdr_sem = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + HSZ);
+        fabric.open_finish();
+    }
+    auto send = [&](uint32_t src, uint64_t dst_noc, uint32_t size, bool sem) {
+        auto& conn = peer_fwd ? fabric.get_forward_connection() : fabric.get_backward_connection();
+        volatile PACKET_HEADER_TYPE* h = sem ? hdr_sem : hdr;
+        fabric_set_unicast_route(h, peer_chip, peer_mesh);
+        if (sem) {
+            h->to_noc_unicast_atomic_inc(tt::tt_fabric::NocUnicastAtomicIncCommandHeader{dst_noc, 1});
+            conn.wait_for_empty_write_slot();
+            conn.send_payload_flush_blocking_from_address((uint32_t)h, sizeof(PACKET_HEADER_TYPE));
+        } else {
+            h->to_noc_unicast_write(tt::tt_fabric::NocUnicastCommandHeader{dst_noc}, size);
+            conn.wait_for_empty_write_slot();
+            conn.send_payload_without_header_non_blocking_from_address(src, size);
+            conn.send_payload_blocking_from_address((uint32_t)h, sizeof(PACKET_HEADER_TYPE));
+        }
+    };
+    if constexpr (ROUTE) {
+        send(0, safe_get_noc_addr(me_x, me_y, gready, 0), 0, true);  // ready (the peer's out core is this core)
+    }
     const uint64_t zeros = get_noc_addr(my_x[noc_index], my_y[noc_index], MEM_ZEROS_BASE);
     for (uint32_t o = 0; o < 2 * U16_TILE; o += MEM_ZEROS_SIZE) {
         noc_async_read(zeros, tiles + o, MEM_ZEROS_SIZE < 2 * U16_TILE - o ? MEM_ZEROS_SIZE : 2 * U16_TILE - o);
@@ -202,4 +268,135 @@ void kernel_main() {
         noc_async_write(tiles + t * U16_TILE, indices.get_noc_addr(t), U16_TILE);
     }
     noc_async_write_barrier();
+    if constexpr (!ROUTE) {
+        return;
+    } else {
+        // the exchange: this chip's slot tiles into the peer's area at slot my_rank, then the peer's in
+        volatile tt_l1_ptr uint32_t* gr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gready);
+        volatile tt_l1_ptr uint32_t* gx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(grx);
+        noc_semaphore_wait_min(gr, 1);
+        noc_semaphore_inc(get_noc_addr(me_x, me_y, gready), (uint32_t)(0u - 1u));
+        for (uint32_t off = 0; off < TPC * U16_TILE; off += PAYLOAD) {
+            const uint32_t n = TPC * U16_TILE - off < PAYLOAD ? TPC * U16_TILE - off : PAYLOAD;
+            send(tiles + off, safe_get_noc_addr(me_x, me_y, tiles + off, 0), n, false);
+        }
+        send(0, safe_get_noc_addr(me_x, me_y, grx, 0), 0, true);
+        // the tables while the peer's tiles travel
+        const auto table = TensorAccessor(table_args, get_arg_val<uint32_t>(RA + 4));
+        const auto mask = TensorAccessor(mask_args, get_arg_val<uint32_t>(RA + 5));
+        constexpr uint32_t WORDS = EV * 4;
+        constexpr uint32_t TABLE_L1 = (3 * E * 4 + 63) & ~63u;
+        constexpr uint32_t MASK_L1 = (MASK_BYTES + 63) & ~63u;
+        const uint32_t table_l1 = route_l1 + H * TPC * U16_TILE;
+        const uint32_t mask_l1 = table_l1 + TABLE_L1;
+        const uint32_t choice_l1 = mask_l1 + MASK_L1;
+        const uint32_t sel_l1 = choice_l1 + E * 4;
+        const uint32_t total_l1 = sel_l1 + ((E + 63) & ~63u);
+        const uint32_t local_l1 = total_l1 + WORDS;
+        const uint32_t out_l1 = local_l1 + WORDS;
+        noc_async_read(table.get_noc_addr(0, 0), table_l1, 3 * E * 4);
+        noc_async_read(mask.get_noc_addr(0, 0), mask_l1, MASK_BYTES);
+        noc_async_read_barrier();
+        noc_semaphore_wait_min(gx, 1);
+        noc_semaphore_inc(get_noc_addr(me_x, me_y, grx), (uint32_t)(0u - 1u));
+        fabric.close();
+        constexpr uint32_t NONE = 0xFFFFFFFFu;
+        volatile tt_l1_ptr uint16_t* rtiles = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(route_l1);
+        volatile tt_l1_ptr uint32_t* first = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(table_l1);
+        volatile tt_l1_ptr uint32_t* second = first + E;
+        volatile tt_l1_ptr uint32_t* order = first + 2 * E;
+        volatile tt_l1_ptr int32_t* in_group = reinterpret_cast<volatile tt_l1_ptr int32_t*>(mask_l1);
+        volatile tt_l1_ptr uint32_t* choice = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(choice_l1);
+        volatile tt_l1_ptr uint8_t* sel = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(sel_l1);
+        volatile tt_l1_ptr uint32_t* total = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(total_l1);
+        volatile tt_l1_ptr uint32_t* local = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(local_l1);
+        volatile tt_l1_ptr uint32_t* outw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_l1);
+        auto row_of = [&](uint32_t h, uint32_t t) {
+            return rtiles + h * TPC * (U16_TILE / 2) + ((t >> 5) << 10) + (((t >> 4) & 1) << 9) + ((t & 15) << 4);
+        };
+        for (uint32_t e = 0; e < E; ++e) {
+            sel[e] = 0;
+        }
+        for (uint32_t h = 0; h < H; ++h) {
+            for (uint32_t t = 0; t < TPC * 32; ++t) {
+                volatile tt_l1_ptr uint16_t* row = row_of(h, t);
+                for (uint32_t j = 0; j < K; ++j) {
+                    const uint32_t e = row[j];
+                    if (e < E) {
+                        sel[e] = 1;
+                    }
+                }
+            }
+        }
+        uint32_t load[CHIPS];
+        for (uint32_t c = 0; c < CHIPS; ++c) {
+            load[c] = 0;
+        }
+        for (uint32_t e = 0; e < E; ++e) {
+            choice[e] = first[e];
+            if (sel[e] && second[e] == NONE) {
+                load[first[e] / EPCV] += 1;
+            }
+        }
+        for (uint32_t i = 0; i < E; ++i) {
+            const uint32_t e = order[i];
+            if (e < E && sel[e] && second[e] != NONE) {
+                const uint32_t a = first[e] / EPCV, b = second[e] / EPCV;
+                if (load[b] < load[a]) {
+                    load[b] += 1;
+                    choice[e] = second[e];
+                } else {
+                    load[a] += 1;
+                }
+            }
+        }
+        for (uint32_t v = 0; v < EV; ++v) {
+            total[v] = 0;
+            local[v] = 0;
+        }
+        for (uint32_t h = 0; h < H; ++h) {
+            for (uint32_t t = 0; t < TPC * 32; ++t) {
+                volatile tt_l1_ptr uint16_t* row = row_of(h, t);
+                for (uint32_t j = 0; j < K; ++j) {
+                    const uint32_t e = row[j];
+                    const uint32_t v = (e < E) ? choice[e] : EV;
+                    row[j] = static_cast<uint16_t>(v);
+                    if (v < EV && in_group[v] >= 0) {
+                        total[v] += 1;
+                        if (h < my_rank) {
+                            local[v] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        const auto vout = TensorAccessor(vout_args, get_arg_val<uint32_t>(RA + 0), U16_TILE);
+        const auto offsets = TensorAccessor(offsets_args, get_arg_val<uint32_t>(RA + 1));
+        const auto totals = TensorAccessor(totals_args, get_arg_val<uint32_t>(RA + 2));
+        const auto region = TensorAccessor(region_args, get_arg_val<uint32_t>(RA + 3));
+        for (uint32_t p = 0; p < TPC; ++p) {
+            noc_async_write(route_l1 + (my_rank * TPC + p) * U16_TILE, vout.get_noc_addr(p, 0), U16_TILE);
+        }
+        for (uint32_t v = 0; v < EV; ++v) {
+            outw[v] = total[v];
+        }
+        noc_async_write(out_l1, totals.get_noc_addr(0, 0), WORDS);
+        noc_async_write_barrier();
+        for (uint32_t g = 0; g < EV / EPCV; ++g) {
+            uint32_t prefix = 0;
+            for (uint32_t i = 0; i < EPCV; ++i) {
+                const uint32_t v = g * EPCV + i;
+                outw[v] = prefix;
+                prefix += (total[v] + 31) / 32 * 32;
+            }
+        }
+        noc_async_write(out_l1, region.get_noc_addr(0, 0), WORDS);
+        noc_async_write_barrier();
+        for (uint32_t v = 0; v < EV; ++v) {
+            outw[v] += local[v];
+        }
+        noc_async_write(out_l1, offsets.get_noc_addr(0, 0), WORDS);
+        noc_async_write_barrier();
+        noc_async_atomic_barrier();
+    }
 }

@@ -25,6 +25,8 @@ chip, one bf16 rounding of the chip partial, a fixed chip order.
 
 ``V41_SK_MOE=topk``: the router's ``moe_grouped_topk`` (one expert group; two cores, one 32-row tile each, 79.9 us
 a call on stage 0) as :class:`SkTopk`, a program over 45 cores (``kernels/sk_topk_*.cpp``).
+``V41_SK_MOE=route`` (implies ``topk``): the same program also does the replica gate's SP index all-gather and
+``replica_route`` (``expert_replica.py``) on its out core, with a fabric exchange between the column's SP chips.
 
 ``V41_SK_MOE_CHECK=<n>``: the first ``n`` calls a layer also run the reference tail and log the difference over
 the real rows (eager steps only: a host read)."""
@@ -34,7 +36,7 @@ import os
 import ttnn
 
 SK_MOE = frozenset(p for p in os.environ.get("V41_SK_MOE", "").split(",") if p)
-assert SK_MOE <= {"tail", "topk"}, SK_MOE
+assert SK_MOE <= {"tail", "topk", "route"}, SK_MOE
 CHECK = int(os.environ.get("V41_SK_MOE_CHECK", "0"))
 
 _KERNELS = "models/demos/deepseek_v3_d_p/tt/v41/kernels"
@@ -336,7 +338,8 @@ class SkTopk:
     writes the weights (bf16 row-major ``[ROWS, K]``) and the indices (uint16 TILE ``[ROWS, K]``, the sentinel E past
     the padding config's real rows). Rows 32 and on repeat rows 0 to 31 (the tile is the 32-row one concatenated)."""
 
-    def __init__(self, gate):
+    def __init__(self, gate, route=None):
+        """``route``: the layer's ``ReplicaGate`` (fused) whose choice and routing setup the program takes over."""
         import struct
 
         cfg = gate.config
@@ -355,6 +358,31 @@ class SkTopk:
         noc = lambda i: self.mesh.worker_core_from_logical_core(ttnn.CoreCoord(i % self.gx, i // self.gx))
         self.noc = [noc(i) for i in range(self.n)]
         self.calls = 0
+        self.route = route
+        if route is not None:
+            assert route.fused and route._mask is not None, "the route needs the fused replica gate"
+            p = route._plan
+            self.EV, self.EPCV, self.CHIPS = p.EV, p.epcv, p.chips
+            self.sp = int(self.mesh.shape[0])
+            assert self.sp == 2, self.sp
+            out_set = ttnn.CoreRangeSet([ttnn.CoreRange(self._out_logical(), self._out_logical())])
+            key = ("route", id(self.mesh))
+            if key not in _GSEMS:
+                _GSEMS[key] = (
+                    ttnn.create_global_semaphore(self.mesh, out_set, 0),
+                    ttnn.create_global_semaphore(self.mesh, out_set, 0),
+                )
+            self.gsem_ready, self.gsem_rx = _GSEMS[key]
+            max_payload = int(ttnn.get_tt_fabric_max_payload_size_bytes())
+            self.PAYLOAD = max(p for p in (4096, 2048) if p <= max_payload)
+
+    def _out_logical(self):
+        i = self.NC + 32
+        return ttnn.CoreCoord(i % self.gx, i // self.gx)
+
+    def _node(self, r, c):
+        n = self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
+        return n, int(n.chip_id), int(n.mesh_id)
 
     def __call__(self, logits, actual_isl=None, padding_side="right", padding_config=None, actual_start=0):
         g = self.gate
@@ -373,9 +401,29 @@ class SkTopk:
             ttnn.Shape([rows, self.K]), ttnn.uint16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
         )
         pad = padding_config if padding_config is not None else weights
-        cb_l, cb_bias, cb_u, cb_b, cb_stage, cb_tiles = 0, 1, 2, 3, 4, 5
+        cb_l, cb_bias, cb_u, cb_b, cb_stage, cb_tiles, cb_route = 0, 1, 2, 3, 4, 5, 6
         ct_dm = [cb_l, cb_bias, cb_u, cb_b, cb_stage, cb_tiles, self.NC, self.K, self.E, self.scale, rows]
         for t in (logits, bias, weights, indices, pad):
+            ct_dm += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        R = self.route
+        if R is not None:
+            virtual = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([rows, self.K]), ttnn.uint16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
+            )
+            pages = [
+                ttnn.allocate_tensor_on_device(
+                    ttnn.Shape([1, self.EV]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
+                )
+                for _ in range(3)
+            ]
+            offsets, totals, region = pages
+            rt = [virtual, offsets, totals, region, R._table, R._mask]
+            mask_bytes = int(R._mask.shape[-1]) * 4
+            ct_dm += [1, cb_route, self.EV, self.EPCV, self.CHIPS, mask_bytes, self.PAYLOAD]
+        else:
+            rt = [weights] * 6
+            ct_dm += [0, cb_route, 1, 1, 1, 4, 4096]
+        for t in rt:
             ct_dm += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         out = self.noc[self.NC + 32]
         cx = [self.noc[i].x for i in range(self.NC)]
@@ -402,9 +450,14 @@ class SkTopk:
             cb(cb_u, ttnn.float32, F_TILE),
             cb(cb_b, ttnn.float32, F_TILE),
             cb(cb_stage, ttnn.uint32, 32 * 64),
-            cb(cb_tiles, ttnn.uint32, 2 * X_TILE + 64),
+            cb(cb_tiles, ttnn.uint32, 2 * X_TILE + 64 + 512),
         ]
-        kernels = [
+        if R is not None:
+            p = R._plan
+            route_bytes = 64 + 2 * (rows // _TILE) * X_TILE + (3 * p.E * 4 + 63) // 64 * 64
+            route_bytes += (mask_bytes + 63) // 64 * 64 + p.E * 4 + (p.E + 63) // 64 * 64 + 3 * self.EV * 4
+            cbs.append(cb(cb_route, ttnn.uint32, route_bytes))
+        make = lambda dm: [
             ttnn.KernelDescriptor(
                 kernel_source=f"{_KERNELS}/sk_topk_dm.cpp",
                 core_ranges=self.cores,
@@ -429,13 +482,42 @@ class SkTopk:
                 ),
             ),
         ]
+        kernels = make(dm)
         sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=self.cores, initial_value=0) for s in range(2)]
         io = [logits, bias, weights, indices] + ([padding_config] if padding_config is not None else [])
-        ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs))
-        if self.calls < CHECK:
-            self._check(weights, indices, logits, padding_config)
+        if R is None:
+            ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs))
+            if self.calls < CHECK:
+                self._check(weights, indices, logits, padding_config)
+            self.calls += 1
+            return weights, indices
+        ol = self._out_logical()
+        gready = ttnn.get_global_semaphore_address(self.gsem_ready)
+        grx = ttnn.get_global_semaphore_address(self.gsem_rx)
+        mpd = ttnn.MeshProgramDescriptor()
+        for r in range(self.sp):
+            for c in range(int(self.mesh.shape[1])):
+                me, _, _ = self._node(r, c)
+                q = 1 - r
+                _, pchip, pmesh = self._node(q, c)
+                extra = [t.buffer_address() for t in rt] + [r, pchip, pmesh, int(q > r), gready, grx, out.x, out.y]
+                d2 = ttnn.RuntimeArgs()
+                for i in range(self.n):
+                    x, y = i % self.gx, i // self.gx
+                    role, idx = (0, i) if i < self.NC else (1, i - self.NC) if i < self.NC + 32 else (2, 0)
+                    d2[x][y] = [role, idx] + addrs + cx + cy + (extra if role == 2 else [])
+                prog = ttnn.ProgramDescriptor(kernels=make(d2), semaphores=sems, cbs=cbs)
+                ref = prog.kernels[0].runtime_args[ol.x][ol.y]
+                for has in (q > r, q < r):  # forward, then backward
+                    ref.append(int(has))
+                    if has:
+                        nb, _, _ = self._node(q, c)
+                        ref.extend(ttnn.setup_fabric_connection(me, nb, 0, prog, ol))
+                coord = ttnn.MeshCoordinate(r, c)
+                mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+        ttnn.generic_op(io + [virtual, offsets, totals, region, R._table, R._mask], mpd)
         self.calls += 1
-        return weights, indices
+        return weights, indices, virtual, (offsets, totals, region)
 
     def _check(self, weights, indices, logits, padding_config):
         from loguru import logger
@@ -502,3 +584,34 @@ def install_sk_topk(v41_moe) -> None:
     sk = SkTopk(stock)
     stock._device_grouped_gate_fp32 = sk
     logger.info(f"SkTopk installed: E {sk.E}, K {sk.K}, {sk.n} cores")
+
+
+def install_sk_route(v41_moe) -> None:
+    """``V41_SK_MOE=route``: :class:`SkTopk` with the replica route on the layer's fused ``ReplicaGate``: the stock
+    gate's top-k returns the virtual indices' companion pages to the replica gate, whose ``_choose`` then only hands
+    them on (no SP all-gather, no ``replica_route`` program)."""
+    from loguru import logger
+
+    rg = v41_moe.moe.gate
+    assert hasattr(rg, "_plan") and rg.fused, "V41_SK_MOE=route needs V41_EP_REPLICAS with V41_EP_ROUTE_OFFSETS=1"
+    stock = rg._gate
+    if stock.__dict__.get("_sk_route") is not None:
+        return
+    sk = SkTopk(stock, route=rg)
+    stash = {}
+
+    def topk(logits, **kwargs):
+        w, i, virtual, pages = sk(logits, **kwargs)
+        stash["v"] = (virtual, pages)
+        return w, i
+
+    def choose(indices):
+        virtual, pages = stash.pop("v")
+        rg.drop_pending()
+        rg.pending = (virtual, pages)
+        return virtual
+
+    stock.__dict__["_device_grouped_gate_fp32"] = topk
+    rg.__dict__["_choose"] = choose
+    stock._sk_route = sk
+    logger.info(f"SkTopk with the replica route installed: E {sk.E}, EV {sk.EV}, K {sk.K}, PAYLOAD {sk.PAYLOAD}")

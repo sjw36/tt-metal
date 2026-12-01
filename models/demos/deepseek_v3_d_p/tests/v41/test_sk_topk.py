@@ -18,6 +18,7 @@ from loguru import logger
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.v41.galaxy_meshes import galaxy_meshes
 from models.demos.deepseek_v3_d_p.tests.v41.test_sk_chain import _trace_us
+from models.demos.deepseek_v3_d_p.tt.v41.expert_replica import ReplicaPlan, replica_route
 from models.demos.deepseek_v3_d_p.tt.v41.sk_moe import SkTopk, compare_topk
 
 
@@ -105,6 +106,61 @@ def test_sk_topk(mesh_device, device_params):
     for rep in range(2):
         result[f"sk_topk_us_{rep}"] = _trace_us(sub, run(lambda: sk(x, padding_config=pad)), calls, 20)
         result[f"reference_us_{rep}"] = _trace_us(sub, run(lambda: sk.reference(x, pad)), calls, 20)
+    # the route (V41_SK_MOE=route): SkTopk with the replica route against moe_grouped_topk, the SP all-gather and
+    # replica_route, every output word for word
+    plan = ReplicaPlan(3, "partner12")
+    gm = torch.Generator().manual_seed(11)
+    mask_rows = torch.where(torch.rand(tp, plan.EV, generator=gm) < 0.25, torch.arange(plan.EV).repeat(tp, 1), -1)
+    dev = lambda t, dt, mapper: ttnn.from_torch(
+        t, device=sub, dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=mapper
+    )
+    mask = dev(mask_rows.to(torch.int32), ttnn.int32, ttnn.ShardTensor2dMesh(sub, (sp, tp), dims=(None, 0)))
+    table = dev(plan.table(), ttnn.int32, ttnn.ReplicateTensorToMesh(sub))
+    pins = torch.zeros(sp, 1, 1, 8, dtype=torch.int32)
+    pins[:, 0, 0, 0] = torch.arange(sp)
+    pin = dev(pins, ttnn.uint32, ttnn.ShardTensor2dMesh(sub, (sp, tp), dims=(0, None)))
+    route = SimpleNamespace(fused=True, _mask=mask, _table=table, _plan=plan)
+    skr = SkTopk(gate, route=route)
+    result["route"] = []
+    for trial in range(3):
+        x = logits(300 + trial)
+        w, i, v, pages = skr(x, padding_config=pad)
+        rw, ri = sk.reference(x, pad)
+        gathered = ttnn.all_gather(
+            ttnn.reshape(ri, (1, 1, rows, 6)), dim=2, cluster_axis=0, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        rv, *rpages = replica_route(gathered, table, mask, pin, plan.E, plan.EV, plan.epcv, plan.chips, 6, rows)
+        words = lambda a, b: sum(int((p != q).sum()) for p, q in zip(chips(a), chips(b)))
+        entry = {
+            "trial": trial,
+            "slot_indices_words_differ": words(i, ri),
+            "virtual_words_differ": words(v, rv),
+            "pages_words_differ": [words(a, b) for a, b in zip(pages, rpages)],
+            "weights": compare_topk(w, i, rw, ri, real=real),
+        }
+        result["route"].append(entry)
+        logger.info(f"V41_SK_ROUTE {json.dumps(entry)}")
+    x = xs[0]
+
+    def run_route():
+        w, i, v, pages = skr(x, padding_config=pad)
+        for t in (i, v) + tuple(pages):
+            ttnn.deallocate(t)
+        return w
+
+    def run_ref():
+        rw, ri = sk.reference(x, pad)
+        gathered = ttnn.all_gather(
+            ttnn.reshape(ri, (1, 1, rows, 6)), dim=2, cluster_axis=0, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        rv, *rpages = replica_route(gathered, table, mask, pin, plan.E, plan.EV, plan.epcv, plan.chips, 6, rows)
+        for t in [ri, gathered, rv] + rpages:
+            ttnn.deallocate(t)
+        return rw
+
+    for rep in range(2):
+        result[f"sk_route_us_{rep}"] = _trace_us(sub, run_route, calls, 20)
+        result[f"reference_route_us_{rep}"] = _trace_us(sub, run_ref, calls, 20)
     logger.info(f"V41_SK_RESULT {json.dumps(result)}")
     out = os.environ.get("V41_SK_OUT")
     if out:
