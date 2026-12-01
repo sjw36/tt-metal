@@ -13,11 +13,11 @@
 // C. the head core: the NCORES partials summed in core order (SFPU fp32), rounded to bf16 (the record's norm keeps
 //    its per-chip statistics in bf16), packed bf16 for the hub (which puts them in the projection's spare column and
 //    sums them over the TP group with the projection);
-// D. y = h * rsqrt(s * INV_W + EPS) * gamma, s the full width's sum (the reader's broadcast of the hub's tile), fp32
+// D. y = h * rsqrt(s * INV_W + EPS_BITS) * gamma, s the full width's sum (the reader's broadcast of the hub's tile), fp32
 //    on the SFPU, rounded to bf16.
 //
 // compile_time_args = [cb_in, cb_coef, cb_h, cb_sq, cb_e, cb_np, cb_np2, cb_nsb, cb_nc, cb_g, cb_o, N, NU, NCORES,
-//                      INV_W bits, EPS bits]
+//                      INV_W bits, EPS_BITS bits]
 // runtime args      = [is_head]
 
 #include <cstdint>
@@ -54,7 +54,7 @@ void kernel_main() {
     constexpr uint32_t NU = get_compile_time_arg_val(12);
     constexpr uint32_t NCORES = get_compile_time_arg_val(13);
     constexpr uint32_t INV_W = get_compile_time_arg_val(14);
-    constexpr uint32_t EPS = get_compile_time_arg_val(15);
+    constexpr uint32_t EPS_BITS = get_compile_time_arg_val(15);
     constexpr auto FP32 = static_cast<uint32_t>(DataFormat::Float32);
     constexpr auto BF16 = static_cast<uint32_t>(DataFormat::Float16_b);
     constexpr uint32_t ONE = 0x3F800000u;
@@ -174,7 +174,7 @@ void kernel_main() {
     copy_tile(cb_nc, 0, 2 * NU);
     binop_with_scalar_tile_init();
     mul_unary_tile(2 * NU, INV_W);
-    add_unary_tile(2 * NU, EPS);
+    add_unary_tile(2 * NU, EPS_BITS);
     rsqrt_tile_init();
     rsqrt_tile(2 * NU);
     for (uint32_t b = 0; b < NU; ++b) {
