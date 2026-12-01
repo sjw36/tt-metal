@@ -56,6 +56,10 @@ void kernel_main() {
     constexpr auto wd_args = TensorAccessorArgs<wu_args.next_compile_time_args_offset()>();
     // 1: no fabric (a probe of the rest: the x hub multicasts its receive area as it is), V41_SK_SHARED_FAKEX
     constexpr uint32_t FAKEX = get_compile_time_arg_val(wd_args.next_compile_time_args_offset());
+    // V41_SK_SHARED_DBG: every semaphore wait bounded; a timeout recorded (code, value seen) and passed, the record
+    // written to the debug page of this core (row-major uint32 [cores, 64], words 0..31 the reader's) at the end
+    constexpr auto dbg_args = TensorAccessorArgs<wd_args.next_compile_time_args_offset() + 1>();
+    constexpr uint32_t DBG = get_compile_time_arg_val(dbg_args.next_compile_time_args_offset());
     constexpr uint32_t X_TILE = 2048;
     static_assert(TP == 4, "four quarters");
     (void)NT_DOWN;
@@ -80,9 +84,33 @@ void kernel_main() {
     const uint32_t ax0 = get_arg_val<uint32_t>(A + 8), ay0 = get_arg_val<uint32_t>(A + 9);
     const uint32_t ax1 = get_arg_val<uint32_t>(A + 10), ay1 = get_arg_val<uint32_t>(A + 11);
     const uint32_t hx = get_arg_val<uint32_t>(A + 12), hy = get_arg_val<uint32_t>(A + 13);
-    constexpr uint32_t RX = A + 14;    // the row's NoC x coordinates
+    constexpr uint32_t RX = A + 16;    // the row's NoC x coordinates
     constexpr uint32_t H = RX + GXS;  // the x hub's arguments
     auto sem = [](uint32_t id) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id)); };
+    const uint32_t dbg_addr = get_arg_val<uint32_t>(A + 14), dbg_idx = get_arg_val<uint32_t>(A + 15);
+    uint32_t dbgw[32];
+    uint32_t nerr = 0, stage = 0;
+    for (uint32_t i = 0; i < 32; ++i) {
+        dbgw[i] = 0;
+    }
+    auto swait = [&](volatile tt_l1_ptr uint32_t* p, uint32_t v, uint32_t code) {
+        if constexpr (!DBG) {
+            noc_semaphore_wait_min(p, v);
+            return;
+        }
+        uint32_t n = 0;
+        do {
+            invalidate_l1_cache();
+            if (++n > 20000000u) {
+                if (nerr < 14) {
+                    dbgw[2 + 2 * nerr] = code;
+                    dbgw[3 + 2 * nerr] = *p;
+                }
+                ++nerr;
+                return;
+            }
+        } while (*p < v);
+    };
     (void)ax0;
     (void)ay0;
     (void)ax1;
@@ -137,7 +165,8 @@ void kernel_main() {
 
     if (is_xhub && FAKEX) {
         const uint32_t recv_l1 = DataflowBuffer(cb_xrecv).get_write_ptr();
-        noc_semaphore_wait_min(sem(SEM_SXH), GXS);
+        swait(sem(SEM_SXH), GXS, 1);
+        stage = 1;
         *sem(SEM_ONE) = 1;
         for (uint32_t q = 0; q < TP; ++q) {
             if (q == my_pos) {
@@ -232,7 +261,8 @@ void kernel_main() {
     }
 
     if (role == 0) {  // the quarter is in: to the compute, and this core's share of it into the gathered x
-        noc_semaphore_wait_min(sem(SEM_SX), s == my_pos ? GXS : 1);
+        swait(sem(SEM_SX), s == my_pos ? GXS : 1, 2);
+        stage = 2;
         sx.push_back(XQ);
         for (uint32_t t = k; t < XQ; t += GXS) {
             const uint32_t col = s * XQ + t;
@@ -244,14 +274,28 @@ void kernel_main() {
     }
     if (n_pairs > 0) {  // an owner: its pairs' 8 segment partials each
         srecv.reserve_back(8 * n_pairs);
-        noc_semaphore_wait_min(sem(SEM_SOWN), 8 * n_pairs);
+        swait(sem(SEM_SOWN), 8 * n_pairs, 3);
+        stage = 3;
         srecv.push_back(8 * n_pairs);
     }
     // the activated row (the collector's multicast), then the down columns
     sact.reserve_back(NI);
-    noc_semaphore_wait_min(sem(SEM_ACT), 1);
+    swait(sem(SEM_ACT), 1, 4);
+    stage = 4;
     sact.push_back(NI);
     noc_async_read_barrier();
     sdw.push_back(n_down * NI);
     noc_async_write_barrier();
+    if constexpr (DBG) {
+        const auto dbgt = TensorAccessor(dbg_args, dbg_addr, 256);
+        DataflowBuffer hb(cb_shdr);
+        volatile tt_l1_ptr uint32_t* l = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hb.get_write_ptr() + 3 * 256);
+        dbgw[0] = 0xD0000000u | stage;
+        dbgw[1] = nerr;
+        for (uint32_t i = 0; i < 32; ++i) {
+            l[i] = dbgw[i];
+        }
+        noc_async_write(hb.get_write_ptr() + 3 * 256, dbgt.get_noc_addr(dbg_idx), 128);
+        noc_async_write_barrier();
+    }
 }

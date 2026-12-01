@@ -504,6 +504,15 @@ class SkTopk:
             self.pending_xq = None
             self.out = None
             self.fakex = os.environ.get("V41_SK_SHARED_FAKEX", "0") == "1"  # a probe without the x exchange
+            self.dbg = None
+            if os.environ.get("V41_SK_SHARED_DBG", "0") == "1":  # bounded waits, a record a phase core
+                import torch
+
+                self.dbg = ttnn.from_torch(
+                    torch.zeros(5 * self.gx, 64, dtype=torch.int32), device=self.mesh, dtype=ttnn.uint32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+                )
         noc = lambda i: self.mesh.worker_core_from_logical_core(ttnn.CoreCoord(i % self.gx, i // self.gx))
         self.noc = [noc(i) for i in range(self.n)]
         self.calls = 0
@@ -588,6 +597,7 @@ class SkTopk:
         """the shared phase's kernels, CBs and semaphores, appended to chip (r, c)'s program lists."""
         gx, NI, XQ, TP = self.gx, self.NI, self.XQ, self.TP
         nc = 5 * gx
+        dbg = self.dbg if self.dbg is not None else sp
         cb_sx, cb_sw, cb_sdw, cb_srecv, cb_sact, cb_xrecv, cb_shdr, cb_sp, cb_sacto, cb_sout, cb_sgu = range(16, 27)
         W_TILE = 1088
         noc = lambda x, y: self.mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
@@ -631,6 +641,7 @@ class SkTopk:
                 rd[x][y] = (
                     [role, seg if role == 0 else 0, x, c, len(gu)] + pad(gu, 4) + [len(dn)] + pad(dn, 4)
                     + [len(pr), is_hub] + addrs + [row[0], row[-1], me_n.y, a0.x, a0.y, a1.x, a1.y, hub.x, hub.y]
+                    + [dbg.buffer_address(), seg * gx + x]
                     + row
                     + ([ttnn.get_global_semaphore_address(self.gsem_xready)]
                        + [ttnn.get_global_semaphore_address(self.gsem_xrx)] + rowy + peers if is_hub else [])
@@ -638,6 +649,7 @@ class SkTopk:
                 wr[x][y] = (
                     [role, seg if role == 0 else 0, len(gu)] + pad(gu, 4) + [len(dn)] + pad(dn, 4) + [len(pr)]
                     + pad(pr, 2) + [is_hub, sp.buffer_address(), oy] + ox + [hub.x, hub.y, a0.x, a0.y, a1.x, a1.y]
+                    + [dbg.buffer_address(), seg * gx + x]
                 )
                 cm[x][y] = [role, len(gu), len(dn), len(pr)]
         ct_rd = [cb_sx, cb_sw, cb_sdw, cb_srecv, cb_sact, cb_xrecv, cb_shdr, NI, XQ, gx, self.GPAYLOAD, TP, W_TILE]
@@ -645,8 +657,10 @@ class SkTopk:
         for t in (xq, xg, self.wg, self.wu, self.wd):
             ct_rd += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ct_rd += [int(self.fakex)]
+        ct_rd += list(ttnn.TensorAccessorArgs(dbg).get_compile_time_args()) + [int(self.dbg is not None)]
         ct_wr = [cb_sp, cb_sacto, cb_sact, cb_sout, cb_srecv, NI, gx, nc]
         ct_wr += list(ttnn.TensorAccessorArgs(sp).get_compile_time_args())
+        ct_wr += list(ttnn.TensorAccessorArgs(dbg).get_compile_time_args()) + [int(self.dbg is not None), cb_shdr]
         ct_cm = [cb_sx, cb_sw, cb_sp, cb_srecv, cb_sgu, cb_sacto, cb_sact, cb_sdw, cb_sout, NI, XQ]
         cfg = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, math_approx_mode=False
@@ -675,7 +689,7 @@ class SkTopk:
             cb(cb_sdw, b8, W_TILE, n_dn * NI, self.srect),
             cb(cb_srecv, f32, F_TILE, 8 * n_pr, self.srect),
             cb(cb_sact, bf, X_TILE, NI, self.srect),
-            cb(cb_shdr, ttnn.uint32, 256, 3, self.srect),
+            cb(cb_shdr, ttnn.uint32, 256, 4, self.srect),
             cb(cb_sp, f32, F_TILE, 2, self.srect),
             cb(cb_sacto, bf, X_TILE, 2, self.srect),
             cb(cb_sout, bf, X_TILE, 2, self.srect),

@@ -102,6 +102,13 @@ def test_sk_shared(mesh_device, device_params):
         w1, i1, v1, p1 = sks(ttnn.reshape(x, (rows, kc)), padding_config=pad)
         xg, spart = sks.out
         sks.out = None
+        if sks.dbg is not None:  # V41_SK_SHARED_DBG: each phase core's record, then stop
+            for chip, t in enumerate(chips(sks.dbg)):
+                t = t.reshape(-1, 64).to(torch.int64) & 0xFFFFFFFF
+                rows_ = [[hex(int(v)) for v in t[i, :8]] + [hex(int(v)) for v in t[i, 32:35]] for i in range(t.shape[0])]
+                bad_ = [(i, r_) for i, r_ in enumerate(rows_) if r_[1] != "0x0" or r_[9] != "0x0" or r_[0] != "0xd0000004"]
+                logger.info(f"V41_SK_DBG chip {chip}: {len(bad_)} cores off the end state: {bad_[:20]}")
+            return
         w0, i0, v0, p0 = skf(ttnn.reshape(x, (rows, kc)), padding_config=pad)
         ref = reference(xg)
         entry = {"trial": trial}

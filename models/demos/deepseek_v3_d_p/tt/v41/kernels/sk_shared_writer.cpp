@@ -29,6 +29,9 @@ void kernel_main() {
     constexpr uint32_t GXS = get_compile_time_arg_val(6);
     constexpr uint32_t NCORES = get_compile_time_arg_val(7);  // the phase's cores (5 GXS)
     constexpr auto sp_args = TensorAccessorArgs<8>();
+    constexpr auto dbg_args = TensorAccessorArgs<sp_args.next_compile_time_args_offset()>();
+    constexpr uint32_t DBG = get_compile_time_arg_val(dbg_args.next_compile_time_args_offset());
+    constexpr uint32_t cb_shdr = get_compile_time_arg_val(dbg_args.next_compile_time_args_offset() + 1);
     constexpr uint32_t X_TILE = 2048, F_TILE = 4096;
 
     const uint32_t role = get_arg_val<uint32_t>(0);
@@ -47,6 +50,8 @@ void kernel_main() {
     const uint32_t ax0 = get_arg_val<uint32_t>(OX + GXS + 2), ay0 = get_arg_val<uint32_t>(OX + GXS + 3);
     const uint32_t ax1 = get_arg_val<uint32_t>(OX + GXS + 4), ay1 = get_arg_val<uint32_t>(OX + GXS + 5);
     auto sem = [](uint32_t id) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id)); };
+    const uint32_t dbg_addr = get_arg_val<uint32_t>(OX + GXS + 6), dbg_idx = get_arg_val<uint32_t>(OX + GXS + 7);
+    uint32_t nerr = 0, stage = 0, seen = 0;
 
     if (role == 0) {  // the segment partials to their owners
         DataflowBuffer spb(cb_sp);
@@ -78,7 +83,20 @@ void kernel_main() {
         noc_async_atomic_barrier();
     }
     if (is_coll) {  // the activated row to every phase core, then SEM_ACT = 1 there and here
-        noc_semaphore_wait_min(sem(SEM_ACTC), NI);
+        if constexpr (DBG) {
+            uint32_t n = 0;
+            do {
+                invalidate_l1_cache();
+                if (++n > 20000000u) {
+                    ++nerr;
+                    break;
+                }
+            } while (*sem(SEM_ACTC) < NI);
+            seen = *sem(SEM_ACTC);
+        } else {
+            noc_semaphore_wait_min(sem(SEM_ACTC), NI);
+        }
+        stage = 5;
         noc_async_write_multicast(act, get_noc_multicast_addr(ax0, ay0, ax1, ay1, act), NI * X_TILE, NCORES - 1);
         noc_async_write_barrier();
         *sem(SEM_ACT) = 1;
@@ -92,5 +110,15 @@ void kernel_main() {
         noc_async_write(so.get_read_ptr(), sp.get_noc_addr(d), X_TILE);
         noc_async_write_barrier();
         so.pop_front(1);
+    }
+    if constexpr (DBG) {
+        const auto dbgt = TensorAccessor(dbg_args, dbg_addr, 256);
+        DataflowBuffer hb(cb_shdr);
+        volatile tt_l1_ptr uint32_t* l = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hb.get_write_ptr() + 3 * 256 + 128);
+        l[0] = 0xE0000000u | stage;
+        l[1] = nerr;
+        l[2] = seen;
+        noc_async_write(hb.get_write_ptr() + 3 * 256 + 128, dbgt.get_noc_addr(dbg_idx) + 128, 64);
+        noc_async_write_barrier();
     }
 }
