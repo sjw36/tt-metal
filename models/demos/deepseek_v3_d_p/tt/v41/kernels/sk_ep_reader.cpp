@@ -43,7 +43,7 @@
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 
-constexpr uint32_t NONE = 0xFFFFFFFFu;
+constexpr uint32_t NO_IDX = 0xFFFFFFFFu;
 
 void kernel_main() {
     const uint32_t x_addr = get_arg_val<uint32_t>(0);
@@ -175,10 +175,10 @@ void kernel_main() {
     const uint64_t core0_xready = get_noc_addr(core0_nx, core0_ny, get_semaphore(sem_xready_id));
     const uint64_t core0_xfree = get_noc_addr(core0_nx, core0_ny, get_semaphore(sem_xfree_id));
     const uint64_t grid_actgo = get_noc_multicast_addr(gx0, gy0, gx1, gy1, get_semaphore(sem_actgo_id));
-    const uint32_t nd_count = (nd[0] == NONE) ? 0 : ((nd[1] == NONE) ? 1 : 2);
+    const uint32_t nd_count = (nd[0] == NO_IDX) ? 0 : ((nd[1] == NO_IDX) ? 1 : 2);
     const bool nd_pair = (nd_count == 2) && (nd[1] == nd[0] + 1) && (SHARD_D == 0 || (nd[0] % SHARD_D) + 1 < SHARD_D);
     const uint32_t d_blk_tiles = BLK_D * nd_count;
-    const bool is_ngu = my_ngu != NONE;  // the cores that read x
+    const bool is_ngu = my_ngu != NO_IDX;  // the cores that read x
     (void)sem_xfree;
     (void)core0_xfree;
     const uint32_t mc1_n = NGU_CORES - mc2_n;  // cores of the first rectangle (core 0 among them)
@@ -331,7 +331,7 @@ void kernel_main() {
         local_of[table[l]] = l;
     }
     for (uint32_t j = 0; j < 32; ++j) {
-        src_row[j] = NONE;
+        src_row[j] = NO_IDX;
     }
     for (uint32_t h = 0; h < GH; ++h) {
         for (uint32_t t = 0; t < GROWS; ++t) {
@@ -341,7 +341,7 @@ void kernel_main() {
                 if (e < E && local_of[e] != 0xFF) {
                     const uint32_t row = reg[e] + sofar[e];
                     sofar[e] += 1;
-                    if ((t & 31) < 16 && src_row[j] == NONE) {
+                    if ((t & 31) < 16 && src_row[j] == NO_IDX) {
                         src_row[j] = row;
                     }
                 }
@@ -359,8 +359,8 @@ void kernel_main() {
     actf.reserve_back(NT_GU);
     const uint32_t actf_l1 = actf.get_write_ptr();
     const uint64_t core0_stage =
-        get_noc_addr(core0_nx, core0_ny, stage_l1 + (my_ngu == NONE ? 0 : my_ngu * TPC) * ACT_TILE);
-    const uint32_t my_tiles = (my_ngu == NONE) ? 0 : ((my_ngu * TPC + TPC <= NT_GU) ? TPC : NT_GU - my_ngu * TPC);
+        get_noc_addr(core0_nx, core0_ny, stage_l1 + (my_ngu == NO_IDX ? 0 : my_ngu * TPC) * ACT_TILE);
+    const uint32_t my_tiles = (my_ngu == NO_IDX) ? 0 : ((my_ngu * TPC + TPC <= NT_GU) ? TPC : NT_GU - my_ngu * TPC);
 
     // all of local expert l's gate / up blocks into the whole ring (ep_ffn_reader.cpp's)
     auto issue_gu = [&](uint32_t l) {
@@ -418,7 +418,7 @@ void kernel_main() {
             const uint32_t rm_l1 = xrm.get_write_ptr();
             noc_async_read_set_trid(TRID_X);
             for (uint32_t j = 0; j < 32; ++j) {
-                if (src_row[j] != NONE) {
+                if (src_row[j] != NO_IDX) {
                     noc_async_read(
                         x.get_noc_addr(src_row[j], x_first * 64), rm_l1 + j * X_STRIPE_BYTES, X_STRIPE_BYTES);
                 } else {
@@ -502,7 +502,7 @@ void kernel_main() {
     };
 
     // prologue: the first pass's gate / up, then its x under them
-    if (my_ngu != NONE) {
+    if (my_ngu != NO_IDX) {
         gate.reserve_back(NB_GU * BLK_GU * TPC);
         if (UP_HERE) {
             up.reserve_back(NB_GU * BLK_GU * TPC);
@@ -515,7 +515,7 @@ void kernel_main() {
     for (uint32_t p = 0; p < n_pass; ++p) {
         const uint32_t l = pl[p];
         // 1. the pass's gate / up land: to the compute block by block
-        if (my_ngu != NONE) {
+        if (my_ngu != NO_IDX) {
             for (uint32_t b = 0; b < NB_GU; ++b) {
                 noc_async_read_barrier_with_trid(TRID_GU + b);
                 gate.push_back(BLK_GU * TPC);
@@ -534,7 +534,7 @@ void kernel_main() {
             build_W(p);
         }
         // 3. / 4. this core's activated tile to core 0, then the next pass's gate / up before the gather
-        if (my_ngu != NONE) {
+        if (my_ngu != NO_IDX) {
             act.wait_front(TPC);
             if (!NOGATHER) {
                 noc_async_write(act.get_read_ptr(), core0_stage, my_tiles * ACT_TILE);
