@@ -29,6 +29,7 @@ Streams are ``[1, 1, S/sp, hc_mult * hidden/tp]`` fp32 (per chip its hidden slic
 as in ``tt/v41/mhc.py``; the output stays fp32 (the reference rounds it to bf16, dev-spec D-E).
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -224,6 +225,11 @@ class V41EngramTable:
     the device, 320 B per row), so a chunk's upload is one row gather. ``row_ids`` (sorted int64): the global rows
     these ``R`` rows are, for a row subset (e.g. the rows a prompt needs); None = the full table."""
 
+    # V41_SK_INPUTS=engram (set by
+    # sk_inputs.engram_gather, 0 otherwise): ``packed`` splits its gather over this many threads, each faulting its own
+    # rows' pages in (the gather's cost is page faults, not the copy).
+    gather_threads = 0
+
     def __init__(self, weight: torch.Tensor, scale: torch.Tensor, row_ids: torch.Tensor | None = None):
         assert weight.dtype == torch.float8_e4m3fn and scale.dtype == torch.float8_e8m0fnu, (weight.dtype, scale.dtype)
         assert scale.shape == (weight.shape[0], weight.shape[1] // SCALE_BLOCK), (weight.shape, scale.shape)
@@ -264,7 +270,43 @@ class V41EngramTable:
 
     def packed(self, ids: torch.Tensor, out: torch.Tensor) -> None:
         """Gather the packed rows of ids [N] int64 global rows into ``out`` uint16 [N, PACKED_WIDTH]."""
+        if self.gather_threads:
+            return gather_split(self.rows, self._local(ids), out, self.gather_threads)
         torch.index_select(self.rows, 0, self._local(ids), out=out)
+
+    def packed_many(self, pairs: list[tuple[torch.Tensor, torch.Tensor]]) -> None:
+        """``packed`` for several ``(ids, out)`` pairs as one split gather (``V41_SK_INPUTS=engram``: a decode step's
+        live chips in one dispatch instead of one a chip); each ``out`` gets the rows ``packed`` would put there."""
+        local = torch.cat([self._local(ids) for ids, _ in pairs])
+        rows = torch.empty(local.numel(), PACKED_WIDTH, dtype=self.rows.dtype)
+        gather_split(self.rows, local, rows, self.gather_threads)
+        at = 0
+        for ids, out in pairs:
+            out.copy_(rows[at : at + ids.numel()])
+            at += ids.numel()
+
+
+_GATHER_POOLS: dict[int, ThreadPoolExecutor] = {}
+
+
+def gather_split(rows: torch.Tensor, local: torch.Tensor, out: torch.Tensor, threads: int) -> None:
+    """``torch.index_select(rows, 0, local, out=out)`` over ``threads`` slices of ``local`` on as many threads (each
+    releases the GIL in the copy and faults its own rows' pages), at least 16 rows a thread; one slice is the plain
+    call. The words are the plain call's (``index_select`` copies rows)."""
+    n = local.numel()
+    threads = max(1, min(threads, n // 16))
+    if threads == 1:
+        torch.index_select(rows, 0, local, out=out)
+        return
+    pool = _GATHER_POOLS.get(threads)
+    if pool is None:
+        pool = _GATHER_POOLS[threads] = ThreadPoolExecutor(threads, thread_name_prefix="engram-gather")
+    bounds = [n * k // threads for k in range(threads + 1)]
+
+    def part(k: int) -> None:
+        torch.index_select(rows, 0, local[bounds[k] : bounds[k + 1]], out=out[bounds[k] : bounds[k + 1]])
+
+    list(pool.map(part, range(threads)))
 
 
 class TtV41EngramTable:
@@ -471,12 +513,18 @@ class TtV41Engram(LightweightModule):
         chips = sorted({int(r) // rows_per_chip for r in live_rows})
         packed = torch.zeros(len(chips) * per_chip, PACKED_WIDTH, dtype=torch.uint16)
         parts = [zero] * self.chips
+        many = []  # V41_SK_INPUTS=engram: the chips' gathers as one split gather (``V41EngramTable.packed_many``)
         for i, c in enumerate(chips):
             rows = hash_ids[c * rows_per_chip : (c + 1) * rows_per_chip]
-            self.table.packed(rows.flatten(), packed[i * per_chip : i * per_chip + rows.numel()])
+            if getattr(self.table, "gather_threads", 0):
+                many.append((rows.flatten(), packed[i * per_chip : i * per_chip + rows.numel()]))
+            else:
+                self.table.packed(rows.flatten(), packed[i * per_chip : i * per_chip + rows.numel()])
             parts[c] = ttnn.Tensor(
                 packed[i * per_chip : (i + 1) * per_chip].view(1, 1, per_chip, PACKED_WIDTH), ttnn.uint16
             )
+        if many:
+            self.table.packed_many(many)
         return ttnn.from_host_shards(parts, ttnn.MeshShape(self.sp, self.tp)), packed
 
     # --- device side -----------------------------------------------------------------------------------

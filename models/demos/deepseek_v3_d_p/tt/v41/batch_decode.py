@@ -823,6 +823,8 @@ class TtV41BatchDecoder(TtV41Decoder):
             from loguru import logger
 
             logger.info(f"V41_SK_INPUTS={sorted(self.sk_inputs)}: page {sk_inputs.fields(self.sk_inputs, self.iota)}")
+            if "engram" in self.sk_inputs and self.model.engram:
+                logger.info(f"V41_SK_INPUTS engram: {sk_inputs.engram_gather(self.model.engram)}")
         self.inputs = self.buffers  # what the graph reads: the buffers, or their unpacked slices (``_forward``)
         # a join's compressed index is as wide as the prompt's bucket, not the pool: at a 1M pool the full-width
         # index was ~200 MB of host sharding and copies per join, 65 ms on the path between two prefills at c32

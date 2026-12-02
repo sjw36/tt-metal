@@ -17,6 +17,12 @@ The values, comma separated:
   ``visible`` rows ride in the same page, computed on the host by the expressions ``_host_inputs`` uses and sliced
   inside the step: one staged tensor instead of nine to eleven. ``visible`` (the masks' only input, a float column)
   is derived on the device only if a mask reads it.
+* ``engram`` (with ``rope``): the Engram layers' host row gather (``V41EngramTable.packed``, 768 rows a step on
+  stages 0 and 1) split over ``V41_SK_ENGRAM_THREADS`` threads (default 16), the live chips' rows in one dispatch,
+  and a mapped table (``TT_V41_ENGRAM_MMAP=1``) advised ``MADV_RANDOM``, so a row whose page is not in the page
+  cache brings in its own page and not a readahead window. Host only; the same bytes (measured:
+  the gather's cost is page faults, 5.8 -> 1.5 ms a tick with 13 % of the rows' pages not cached, 1.4 -> 1.1 with
+  all of them cached). The advice is per mapping, so the prefill's gathers from the same table see it too.
 
 The page's words (uint32, one row a rank, ``ROWS`` words a field): ``pos``, ``posg``, then under ``page``
 ``token``, ``ring`` and per ratio (ascending) ``newest``, ``comp``, ``visible``. Every derived tensor has the shape,
@@ -27,17 +33,21 @@ slices; the positions can then advance on the device (``pos += 1`` a step for th
 page only when a slot joins, leaves or is restored.
 """
 
+import ctypes
 import os
 
 import torch
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tt.v41.engram import V41EngramTable
 from models.demos.deepseek_v3_d_p.tt.v41.rope import cos_sin
 
 ROWS = 32
 BLOCK = 64  # positions per cos_sin call building the tables: the [sp, ROWS] = [2, 32] step's own call
 PAGE = "skpage"
-KNOWN = ("rope", "page")
+KNOWN = ("rope", "page", "engram")
+PAGE_SIZE = 4096
+MADV_RANDOM = 1  # <sys/mman.h>
 
 
 def switch(value: str | None = None) -> frozenset:
@@ -46,7 +56,33 @@ def switch(value: str | None = None) -> frozenset:
     out = frozenset(v for v in value.split(",") if v)
     assert out <= set(KNOWN), f"V41_SK_INPUTS={value!r}: known values are {KNOWN}"
     assert "page" not in out or "rope" in out, f"V41_SK_INPUTS={value!r}: page needs rope"
+    assert "engram" not in out or "rope" in out, f"V41_SK_INPUTS={value!r}: engram needs rope"
     return out
+
+
+def engram_gather(engram: dict) -> str:
+    """``engram``: each Engram layer's host table (``V41EngramTable``) gathers its rows ``V41_SK_ENGRAM_THREADS``
+    ways (default 16; ``gather_threads``), and a mapped table (``TT_V41_ENGRAM_MMAP=1``) is advised ``MADV_RANDOM``
+    over its whole mapping. A device-resident table is left alone. Idempotent (the stage's decoders share the
+    tables). Returns one line for the log."""
+    threads = int(os.environ.get("V41_SK_ENGRAM_THREADS", "16"))
+    mapped = os.environ.get("TT_V41_ENGRAM_MMAP", "0") == "1"
+    done = []
+    for layer, e in sorted(engram.items()):
+        table = e.table
+        if not isinstance(table, V41EngramTable):
+            done.append(f"layer {layer}: device table, untouched")
+            continue
+        table.gather_threads = threads
+        if mapped:
+            base, nbytes = table.rows.data_ptr(), table.rows.numel() * table.rows.element_size()
+            start = base & ~(PAGE_SIZE - 1)
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+            rc = libc.madvise(ctypes.c_void_p(start), ctypes.c_size_t(nbytes + base - start), MADV_RANDOM)
+            assert rc == 0, f"madvise(MADV_RANDOM) on layer {layer}'s table: errno {ctypes.get_errno()}"
+        done.append(f"layer {layer}: {threads} threads" + (", MADV_RANDOM" if mapped else ", not mapped"))
+    return "; ".join(done)
 
 
 SK_INPUTS = switch()
