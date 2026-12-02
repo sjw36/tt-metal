@@ -998,8 +998,8 @@ class TtV41BatchDecoder(TtV41Decoder):
             active[r, u] = True
         tick("rows")
         ints, floats, rope, visible_cols = {"token": ids.view(sp, ROWS)}, {}, {}, {}
-        sk = self.sk_inputs  # V41_SK_INPUTS: the page below carries what it names (sk_inputs.fields)
-        inputs = {} if packed or "page" in sk else {"token": self.pool.per_rank(ids, ttnn.uint32, device=False)}
+        ski = self.sk_inputs  # V41_SK_INPUTS: the page below carries what it names (sk_inputs.fields)
+        inputs = {} if packed or "page" in ski else {"token": self.pool.per_rank(ids, ttnn.uint32, device=False)}
         tick("token")
         if self.c1:
             live = divmod(next(iter(tokens)), users) if len(tokens) == 1 else None
@@ -1056,11 +1056,11 @@ class TtV41BatchDecoder(TtV41Decoder):
             tick("rope_tensors")
             return tuple(out)
 
-        if not sk:
+        if not ski:
             rope["rope0"], rope["ropec"] = rope_rows(False, positions), rope_rows(True, positions)
             rope["ropeg"] = rope_rows(True, positions // 2 * 2)
         else:
-            page = sk_inputs.host_page(sk, self.iota, ids, positions, active, step % RING, self.pool)
+            page = sk_inputs.host_page(ski, self.iota, ids, positions, active, step % RING, self.pool)
             inputs[sk_inputs.PAGE] = page
             tick("skpage")
         if not packed:
@@ -1068,12 +1068,12 @@ class TtV41BatchDecoder(TtV41Decoder):
         ring = torch.full((sp, ROWS), step % RING, dtype=torch.int32)
         if packed:
             ints["ring"] = ring
-        elif "page" not in sk:
+        elif "page" not in ski:
             inputs["ring"] = self._replicated(
                 ring[:1].view(1, 1, 1, ROWS), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, device=False
             )
         tick("ring")
-        for ratio in sorted(self.iota) if "page" not in sk else ():
+        for ratio in sorted(self.iota) if "page" not in ski else ():
             visible = torch.where(active, (positions + 1) // ratio, torch.zeros_like(positions)).float()
             # the selection's per-row pins: each row's newest compressed row, the sentinel for an idle or empty row
             newest = torch.where(visible > 0, visible - 1, torch.full_like(visible, -1)).to(torch.int32)
