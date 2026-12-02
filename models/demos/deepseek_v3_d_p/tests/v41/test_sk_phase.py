@@ -71,13 +71,23 @@ def test_sk_phase(mesh_device, device_params):
         for trial in range(trials):
             ins = [(streams(10 * trial + i), pres(100 + 10 * trial + i)) for i in range(2)]
             refs = [skn(x, p) for x, p in ins]  # the standalone program, twice
+            refs2 = [skn(x, p) for x, p in ins]  # and again: the standalone's own determinism
             outs = seg(ins)  # one program, two phases
+            outs2 = seg(ins)  # and again: the segment's own determinism
             entry["outputs"] = len(refs[0])
             words = [[differ(a, b) for a, b in zip(refs[k], outs[k])] for k in range(2)]
+            det_ref = [[differ(a, b) for a, b in zip(refs[k], refs2[k])] for k in range(2)]
+            det_seg = [[differ(a, b) for a, b in zip(outs[k], outs2[k])] for k in range(2)]
             total = [sum(c.numel() for c in chips(t)) for t in refs[0]]
-            entry["trials"].append({"trial": trial, "words_differ": words, "words": total})
-            logger.info(f"V41_SK_PHASE {form} trial {trial}: words differing per phase and output {words} of {total}")
-            for t in [t for o in refs + outs for t in o] + [t for pair in ins for t in pair]:
+            where = []  # the differing words: (phase, output, chip, index, standalone value, segment value)
+            for k in range(2):
+                for j, (a, b) in enumerate(zip(refs[k], outs[k])):
+                    for ci, (pa, pb) in enumerate(zip(chips(a), chips(b))):
+                        for idx in (pa != pb).nonzero().flatten().tolist()[:4]:
+                            where.append([k, j, ci, idx, float(pa[idx]), float(pb[idx])])
+            entry["trials"].append({"trial": trial, "words_differ": words, "words": total, "det_standalone": det_ref, "det_segment": det_seg, "where": where[:16]})
+            logger.info(f"V41_SK_PHASE {form} trial {trial}: words differing per phase and output {words} of {total}; standalone twice {det_ref}; segment twice {det_seg}; where {where[:16]}")
+            for t in [t for o in refs + refs2 + outs + outs2 for t in o] + [t for pair in ins for t in pair]:
                 ttnn.deallocate(t)
         # eager against traced: the segment captured once a call and replayed
         ins = [[(streams(500 + 10 * c + i), pres(600 + 10 * c + i)) for i in range(2)] for c in range(calls)]
