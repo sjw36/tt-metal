@@ -43,6 +43,7 @@ times are what it is for. The device log's size after each read is logged, so an
 bytes alone.
 """
 
+import atexit
 import os
 import threading
 import time
@@ -53,6 +54,10 @@ from loguru import logger
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.v41 import pp4_decode
 from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import STAGES
+
+# V41_SKM_SEL_SERVED=<path>: every busy stage's MoE selections after each tick, in
+# parts of 128 stage steps (<path>.partNNNN); the stages are synchronized to read them, so that run's tick is not a reading
+SEL_SERVED = os.environ.get("V41_SKM_SEL_SERVED", "")
 
 PROFILE_TICKS = os.environ.get("V41_PP4_PROFILE_TICKS")  # "<first>:<count>": the profiler's window; unset: off
 
@@ -89,6 +94,10 @@ class DecodeGroups:
         self.last_end = None
         self.ahead: set = set()  # V41_PP4_LAUNCH=ahead: the stages whose step of the next tick is already launched
         self.counts = {"ticks": 0, "flush": 0, "full": 0}
+        self.sel_records: list = []
+        self.sel_parts = 0
+        if SEL_SERVED:
+            atexit.register(self._sel_flush)
         self.profile_window = None
         if PROFILE_TICKS:
             assert os.environ.get("TT_METAL_DEVICE_PROFILER") == "1", "V41_PP4_PROFILE_TICKS needs the device profiler"
@@ -170,6 +179,8 @@ class DecodeGroups:
                 self.out[left.seq] = got
                 self.inflight.pop(left.group, None)
         t5 = time.perf_counter()
+        if SEL_SERVED:  # each busy stage's selections, its step waited for, before any launch ahead
+            self._sel_record(busy)
         if pp4_decode.LAUNCH == "ahead":  # the next tick's steps of stages 1 to 3, staged above, launched now
             for s in range(1, STAGES):
                 if self.at[s] is not None and self.groups[self.at[s].group][s].prepared is not None:
@@ -205,6 +216,35 @@ class DecodeGroups:
         if self.log_every and len(self.records) >= self.log_every:
             self.summary()
         return ticket
+
+    def _sel_record(self, busy: dict) -> None:
+        """V41_SKM_SEL_SERVED: the busy stages' routers read after their steps (each stage synchronized)."""
+        from models.demos.deepseek_v3_d_p.tt.v41 import sk_moe
+
+        for s in sorted(busy):
+            dec = self.groups[busy[s].group][s]
+            which = dec.sel_idx.get(dec.last.get("variant"))
+            if which is None:
+                continue
+            ttnn.synchronize_device(dec.mesh_device)
+            self.sel_records.append(
+                {"seq": busy[s].seq, "group": busy[s].group, "stage": s, "tick": self.counts["ticks"] + 1,
+                 "t": time.time(), "sel": sk_moe.sel_live(dec.mesh_device, which)}
+            )
+        if len(self.sel_records) >= 128:
+            self._sel_flush()
+
+    def _sel_flush(self) -> None:
+        if not self.sel_records:
+            return
+        import torch
+
+        path = f"{SEL_SERVED}.part{self.sel_parts:04d}"
+        torch.save({"records": self.sel_records}, path + ".tmp")
+        os.replace(path + ".tmp", path)
+        logger.info(f"V41_SKM_SEL_SERVED: {len(self.sel_records)} stage steps to {path}")
+        self.sel_records = []
+        self.sel_parts += 1
 
     def _launch(self, s: int, ticket: Ticket) -> None:
         dec = self.groups[ticket.group][s]

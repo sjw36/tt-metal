@@ -44,6 +44,29 @@
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 
 constexpr uint32_t NO_IDX = 0xFFFFFFFFu;
+#if defined(SKM_XS)
+// V41_SK_MOE=...,xs: the x senders build core 0's x row (program semaphore 6:
+// the x hub's release, multicast to the grid after the SP swap)
+constexpr bool SKM_XS_ON = true;
+#else
+constexpr bool SKM_XS_ON = false;
+#endif
+
+#ifdef SKM_TIMER
+// V41_SK_MOE_TIMERS=1: core 0's reader phase stamps, words 16 .. 24 of the FFN's
+// timer page (0 start, 1 the tables in, 2 the placement done, 3 the first gate / up reads issued, 4 the x row
+// in, 5 the first pass's gate / up landed, 6 its activated row gathered, 7 the end; 8 the passes)
+#define SKM_RSTAMP(i)                             \
+    do {                                          \
+        if (is_core0) {                           \
+            skm_rts[i] = get_timestamp_32b();     \
+        }                                         \
+    } while (0)
+#else
+#define SKM_RSTAMP(i) \
+    do {              \
+    } while (0)
+#endif
 
 void kernel_main() {
     const uint32_t x_addr = get_arg_val<uint32_t>(0);
@@ -53,6 +76,10 @@ void kernel_main() {
     const uint32_t my_ngu = get_arg_val<uint32_t>(5);
     const uint32_t nd[2] = {get_arg_val<uint32_t>(6), get_arg_val<uint32_t>(7)};
     const uint32_t is_core0 = get_arg_val<uint32_t>(8);
+#ifdef SKM_TIMER
+    uint32_t skm_rts[11] = {0};  // 9, 10: core 0's x ready and its multicast done
+#endif
+    SKM_RSTAMP(0);
     const uint32_t core0_nx = get_arg_val<uint32_t>(9);
     const uint32_t core0_ny = get_arg_val<uint32_t>(10);
     const uint32_t gx0 = get_arg_val<uint32_t>(11);
@@ -208,6 +235,7 @@ void kernel_main() {
     }
     noc_async_read_barrier();
     scr.push_back(1);
+    SKM_RSTAMP(1);
     volatile tt_l1_ptr uint32_t* cnt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1);
     volatile tt_l1_ptr uint32_t* table = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1 + SCR_TABLE);
     volatile tt_l1_ptr uint32_t* reg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1 + SCR_REGION);
@@ -236,6 +264,12 @@ void kernel_main() {
     // chip has a selected expert: the partner waits for it.
     if constexpr (EPX) {
         if (is_xhub) {
+#ifdef SKM_TIMER
+            uint32_t skm_xts[8] = {0};  // the x hub's phases
+#endif
+#ifdef SKM_TIMER
+            skm_xts[0] = get_timestamp_32b();
+#endif
             uint32_t L = 1;
             for (uint32_t h = 0; h < GH; ++h) {
                 for (uint32_t t = 0; t < 16; ++t) {
@@ -256,6 +290,9 @@ void kernel_main() {
                 }
             }
             noc_async_read_barrier();
+#ifdef SKM_TIMER
+            skm_xts[1] = get_timestamp_32b();
+#endif
             const uint32_t gready_addr = get_arg_val<uint32_t>(WADDR + 3 * EPC + 5);
             const uint32_t grx_addr = get_arg_val<uint32_t>(WADDR + 3 * EPC + 6);
             const uint32_t pchip = get_arg_val<uint32_t>(WADDR + 3 * EPC + 7);
@@ -279,6 +316,9 @@ void kernel_main() {
             volatile tt_l1_ptr uint32_t* gready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gready_addr);
             volatile tt_l1_ptr uint32_t* grx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(grx_addr);
             noc_semaphore_wait_min(gready, 1);
+#ifdef SKM_TIMER
+            skm_xts[2] = get_timestamp_32b();
+#endif
             noc_semaphore_inc(get_noc_addr(gready_addr), (uint32_t)(0u - 1u));
             uint32_t nchunk = 0;
             for (uint32_t off = 0; off < total; off += XPAYLOAD) {
@@ -293,14 +333,38 @@ void kernel_main() {
                 ++nchunk;
             }
             noc_semaphore_wait_min(grx, nchunk);
+#ifdef SKM_TIMER
+            skm_xts[3] = get_timestamp_32b();
+#endif
             noc_semaphore_inc(get_noc_addr(grx_addr), (uint32_t)(0u - nchunk));
             fabric.close();
+#if defined(SKM_XS)
+            {  // xs: release the x senders; they read the receive area below and the gathered x themselves
+                volatile tt_l1_ptr uint32_t* s6 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(6));
+                *s6 = 1;
+                noc_semaphore_set_multicast(
+                    get_semaphore(6), get_noc_multicast_addr(gx0, gy0, gx1, gy1, get_semaphore(6)), GRID_N - 1);
+                noc_async_write_barrier();
+            }
+#else
             // core 0's x row: zeros, then both ranks' live rows
             const uint64_t c0x = get_noc_addr(core0_nx, core0_ny, xb.get_write_ptr());
+#if defined(SKM_PRE)
+            // V41_SK_MOE=...,pre: zero only rows L .. 15 of each face, the rows the data below does not
+            // write (none when L = 16); the row core 0 holds after the writes is the same
+            if (L < 16) {
+                for (uint32_t c = 0; c < KT; ++c) {
+                    for (uint32_t f = 0; f < 4; ++f) {
+                        noc_async_write(MEM_ZEROS_BASE, c0x + c * X_TILE + f * 512 + L * 32, (16 - L) * 32);
+                    }
+                }
+            }
+#else
             for (uint32_t off = 0; off < KT * X_TILE; off += MEM_ZEROS_SIZE) {
                 noc_async_write(MEM_ZEROS_BASE, c0x + off, MEM_ZEROS_SIZE);
             }
             noc_async_write_barrier();
+#endif
             for (uint32_t c = 0; c < KT; ++c) {
                 for (uint32_t f = 0; f < 2; ++f) {
                     noc_async_write(send_l1 + (c * 2 + f) * seg, c0x + c * X_TILE + my_h * 1024 + f * 512, seg);
@@ -308,7 +372,23 @@ void kernel_main() {
                 }
             }
             noc_async_write_barrier();
-            noc_semaphore_inc(core0_xready, X_SENDERS);
+#endif
+#ifdef SKM_TIMER
+            skm_xts[4] = get_timestamp_32b();
+#endif
+#ifdef SKM_TIMER
+            {  // to core 0's scratch page past src_row, before the count that releases core 0
+                volatile tt_l1_ptr uint32_t* xw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src_l1 + 128);
+                for (uint32_t i = 0; i < 5; ++i) {
+                    xw[i] = skm_xts[i];
+                }
+                noc_async_write(src_l1 + 128, get_noc_addr(core0_nx, core0_ny, src_l1 + 128), 32);
+                noc_async_write_barrier();
+            }
+#endif
+            if constexpr (!SKM_XS_ON) {
+                noc_semaphore_inc(core0_xready, X_SENDERS);
+            }
             noc_async_atomic_barrier();
         }
     }
@@ -324,39 +404,59 @@ void kernel_main() {
     if (n_pass == 0) {
         return;
     }
-    // the dispatch's placement: in order over (chip, token, slot), a token routed to one of this chip's experts
-    // takes the expert's next region row; the first such row of each x row j = 16 h + t % 32 is where its x is
-    for (uint32_t e = 0; e < E; ++e) {
-        local_of[e] = 0xFF;
-        sofar[e] = 0;
-    }
-    for (uint32_t l = 0; l < EPC; ++l) {
-        local_of[table[l]] = l;
-    }
-    for (uint32_t j = 0; j < 32; ++j) {
-        src_row[j] = NO_IDX;
-    }
-    for (uint32_t h = 0; h < GH; ++h) {
-        for (uint32_t t = 0; t < GROWS; ++t) {
-            const uint32_t j = 16 * h + (t & 31);
-            for (uint32_t k = 0; k < K; ++k) {
-                const uint32_t e = gid(h, t, k);
-                if (e < E && local_of[e] != 0xFF) {
-                    const uint32_t row = reg[e] + sofar[e];
-                    sofar[e] += 1;
-                    if ((t & 31) < 16 && src_row[j] == NO_IDX) {
-                        src_row[j] = row;
+#if defined(SKM_PRE)
+    // V41_SK_MOE=...,pre: under epx no core is an x sender, so the dispatch's
+    // placement (src_row, ~768 volatile loads a core) is not used; skipping it issues the first gate / up reads
+    // that much earlier. The reads, their buffers and every value computed are unchanged.
+    constexpr bool SKM_SKIP_PLACEMENT = EPX != 0;
+#else
+    constexpr bool SKM_SKIP_PLACEMENT = false;
+#endif
+    if constexpr (!SKM_SKIP_PLACEMENT) {
+        // the dispatch's placement: in order over (chip, token, slot), a token routed to one of this chip's experts
+        // takes the expert's next region row; the first such row of each x row j = 16 h + t % 32 is where its x is
+        for (uint32_t e = 0; e < E; ++e) {
+            local_of[e] = 0xFF;
+            sofar[e] = 0;
+        }
+        for (uint32_t l = 0; l < EPC; ++l) {
+            local_of[table[l]] = l;
+        }
+        for (uint32_t j = 0; j < 32; ++j) {
+            src_row[j] = NO_IDX;
+        }
+        for (uint32_t h = 0; h < GH; ++h) {
+            for (uint32_t t = 0; t < GROWS; ++t) {
+                const uint32_t j = 16 * h + (t & 31);
+                for (uint32_t k = 0; k < K; ++k) {
+                    const uint32_t e = gid(h, t, k);
+                    if (e < E && local_of[e] != 0xFF) {
+                        const uint32_t row = reg[e] + sofar[e];
+                        sofar[e] += 1;
+                        if ((t & 31) < 16 && src_row[j] == NO_IDX) {
+                            src_row[j] = row;
+                        }
                     }
                 }
             }
         }
     }
 
+    SKM_RSTAMP(2);
     if (is_ngu) {
         xb.reserve_back(KT);
     }
     const uint32_t x_l1 = xb.get_write_ptr();  // the x CB holds exactly one row: every reserve returns here
     const uint64_t core0_x = get_noc_addr(core0_nx, core0_ny, x_l1);
+#if defined(SKM_XS)
+    // xs: the x row hub, an idle core outside the gate / up rectangles, gathers the senders' stripes and
+    // multicasts the row; its coordinates and its flag follow the x hub's on every other core
+    const bool is_xrh = EPX && !is_xhub && get_arg_val<uint32_t>(WADDR + 3 * EPC + 9) != 0;
+    const uint32_t xrh_nx = (EPX && !is_xhub) ? get_arg_val<uint32_t>(WADDR + 3 * EPC + 7) : core0_nx;
+    const uint32_t xrh_ny = (EPX && !is_xhub) ? get_arg_val<uint32_t>(WADDR + 3 * EPC + 8) : core0_ny;
+    const uint64_t xrh_x = get_noc_addr(xrh_nx, xrh_ny, x_l1);
+    const uint64_t xrh_xready = get_noc_addr(xrh_nx, xrh_ny, get_semaphore(sem_xready_id));
+#endif
     stage.reserve_back(NT_GU);
     const uint32_t stage_l1 = stage.get_write_ptr();
     actf.reserve_back(NT_GU);
@@ -416,6 +516,59 @@ void kernel_main() {
     // no local expert has), the compute tilizes the strip, core 0 gathers the stripes and multicasts the row to the
     // gate / up cores (kernels/c1_ffn_reader.cpp's prologue)
     auto x_fetch = [&]() {
+#if defined(SKM_XS)
+        if constexpr (EPX) {
+            if (x_sender) {  // xs: this sender's KT / X_SENDERS tiles of core 0's row, one write
+                uint32_t L = 1;  // the x hub's L: the column's live rows a chip
+                for (uint32_t h = 0; h < GH; ++h) {
+                    for (uint32_t t = 0; t < 16; ++t) {
+                        if (gid(h, t, 0) < E && t + 1 > L) {
+                            L = t + 1;
+                        }
+                    }
+                }
+                // seg: the live rows' bytes; stride: the x hub's face segment (stage-kernel an even number
+                // of rows, as the hub's DRAM reads land), which indexes its receive area
+                const uint32_t seg = L * 32, stride = ((L + 1) & ~1u) * 32;
+                const uint32_t xrecv = xb.get_write_ptr() + KT * 2 * 16 * 32;  // the x hub's receive area
+                const uint32_t a_l1 = xt.get_write_ptr();
+                const auto xgA = TensorAccessor(xg_args, xg_addr, X_TILE);
+                const uint32_t xhx = get_arg_val<uint32_t>(WADDR + 3 * EPC + 5);
+                const uint32_t xhy = get_arg_val<uint32_t>(WADDR + 3 * EPC + 6);
+                const uint64_t zs = get_noc_addr(my_x[noc_index], my_y[noc_index], MEM_ZEROS_BASE);
+                noc_async_read_set_trid(TRID_X);
+                if (L < 16) {
+                    for (uint32_t i = 0; i < X_PER_SENDER; ++i) {
+                        for (uint32_t f = 0; f < 4; ++f) {
+                            noc_async_read(zs, a_l1 + i * X_TILE + f * 512 + L * 32, (16 - L) * 32);
+                        }
+                    }
+                }
+                for (uint32_t i = 0; i < X_PER_SENDER; ++i) {  // this chip's rows: the router's gathered x
+                    for (uint32_t f = 0; f < 2; ++f) {
+                        noc_async_read(
+                            xgA.get_noc_addr(x_first + i, f * 512), a_l1 + i * X_TILE + my_h * 1024 + f * 512, seg);
+                    }
+                }
+                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(6)), 1);
+                for (uint32_t i = 0; i < X_PER_SENDER; ++i) {  // the partner's: the x hub's receive area
+                    const uint32_t c = x_first + i;
+                    for (uint32_t f = 0; f < 2; ++f) {
+                        noc_async_read(
+                            get_noc_addr(xhx, xhy, xrecv + (c * 2 + f) * stride),
+                            a_l1 + i * X_TILE + (1 - my_h) * 1024 + f * 512,
+                            seg);
+                    }
+                }
+                noc_async_read_barrier_with_trid(TRID_X);
+                noc_async_write(a_l1, xrh_x + x_first * X_TILE, X_PER_SENDER * X_TILE);
+                noc_async_write_barrier();
+                noc_semaphore_inc(xrh_xready, 1);
+                noc_async_atomic_barrier();
+            }
+            return;
+        }
+#endif
         if (x_sender) {
             xrm.reserve_back(X_PER_SENDER);
             const uint32_t rm_l1 = xrm.get_write_ptr();
@@ -437,15 +590,41 @@ void kernel_main() {
         }
     };
     auto x_load = [&]() {
-        if (x_sender) {
+        if (x_sender && !(SKM_XS_ON && EPX)) {
             xt.wait_front(X_PER_SENDER);
             noc_async_write(xt.get_read_ptr(), core0_x + x_first * X_TILE, X_PER_SENDER * X_TILE);
             noc_async_write_barrier();
             xt.pop_front(X_PER_SENDER);
             noc_semaphore_inc(core0_xready, 1);
         }
+#if defined(SKM_XS)
+        if constexpr (EPX) {
+            if (is_xrh) {  // the row to every gate / up core (core 0 among them; this core is outside)
+                noc_semaphore_wait_min(sem_xready, X_SENDERS);
+                noc_async_write_multicast(x_l1, get_noc_multicast_addr(gx0, gy0, gx1, mc1_y1, x_l1), KT * X_TILE, mc1_n);
+                if (mc2_n > 0) {
+                    noc_async_write_multicast(
+                        x_l1, get_noc_multicast_addr(gx0, mc2_y, mc2_x1, mc2_y, x_l1), KT * X_TILE, mc2_n);
+                }
+                noc_async_write_barrier();
+                *sem_xgo = 1;
+                noc_semaphore_set_multicast(
+                    get_semaphore(sem_xgo_id), get_noc_multicast_addr(gx0, gy0, gx1, mc1_y1, get_semaphore(sem_xgo_id)), mc1_n);
+                if (mc2_n > 0) {
+                    noc_semaphore_set_multicast(
+                        get_semaphore(sem_xgo_id),
+                        get_noc_multicast_addr(gx0, mc2_y, mc2_x1, mc2_y, get_semaphore(sem_xgo_id)),
+                        mc2_n);
+                }
+                noc_async_write_barrier();
+            }
+        }
+        if (is_core0 && !(SKM_XS_ON && EPX)) {
+#else
         if (is_core0) {
+#endif
             noc_semaphore_wait_min(sem_xready, X_SENDERS);
+            SKM_RSTAMP(9);
             noc_async_write_multicast(
                 x_l1, get_noc_multicast_addr(gx0, gy0, gx1, mc1_y1, x_l1), KT * X_TILE, mc1_n - 1);
             if (mc2_n > 0) {
@@ -453,6 +632,7 @@ void kernel_main() {
                     x_l1, get_noc_multicast_addr(gx0, mc2_y, mc2_x1, mc2_y, x_l1), KT * X_TILE, mc2_n);
             }
             noc_async_write_barrier();
+            SKM_RSTAMP(10);
             *sem_xgo = 1;
             noc_semaphore_set_multicast(
                 get_semaphore(sem_xgo_id),
@@ -512,8 +692,10 @@ void kernel_main() {
         }
         issue_gu(pl[0]);
     }
+    SKM_RSTAMP(3);
     x_fetch();
     x_load();
+    SKM_RSTAMP(4);
 
     for (uint32_t p = 0; p < n_pass; ++p) {
         const uint32_t l = pl[p];
@@ -526,6 +708,9 @@ void kernel_main() {
                     up.push_back(BLK_GU * TPC);
                 }
             }
+        }
+        if (p == 0) {
+            SKM_RSTAMP(5);
         }
         // 2. all of the pass's down reads (the compute released the previous pass's down blocks before this gate / up)
         if (nd_count > 0) {
@@ -578,6 +763,9 @@ void kernel_main() {
             }
             noc_semaphore_wait_min(sem_actgo, p + 1);
         }
+        if (p == 0) {
+            SKM_RSTAMP(6);
+        }
         if (p > 0) {
             actf.reserve_back(NT_GU);
         }
@@ -594,4 +782,22 @@ void kernel_main() {
     noc_async_read_barrier();
     noc_async_write_barrier();
     noc_async_atomic_barrier();
+#ifdef SKM_TIMER
+    if (is_core0) {  // the gather's staging area is free after the last pass's multicast
+        SKM_RSTAMP(7);
+        const uint32_t tl1 = (stage_l1 + 63) & ~63u;
+        volatile tt_l1_ptr uint32_t* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tl1);
+        for (uint32_t i = 0; i < 8; ++i) {
+            w[i] = skm_rts[i];
+        }
+        w[8] = n_pass;
+        w[9] = skm_rts[9];
+        w[10] = skm_rts[10];
+        for (uint32_t i = 0; i < 5; ++i) {  // the x hub's
+            w[11 + i] = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src_l1 + 128)[i];
+        }
+        noc_async_write(tl1, get_noc_addr_from_bank_id<true>(0, SKM_TIMER + 64), 64);
+        noc_async_write_barrier();
+    }
+#endif
 }

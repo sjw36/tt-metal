@@ -645,6 +645,9 @@ void kernel_main() {
                 row[j] = static_cast<uint16_t>(EV);
             }
         }
+        if constexpr (TIMER_ADDR != 0) {
+            ts[9] = get_timestamp_32b();  // 9 the remap and the counts (stage-kernel-moe)
+        }
         const auto vout = TensorAccessor(vout_args, get_arg_val<uint32_t>(RA + 0), U16_TILE);
         const auto offsets = TensorAccessor(offsets_args, get_arg_val<uint32_t>(RA + 1));
         const auto totals = TensorAccessor(totals_args, get_arg_val<uint32_t>(RA + 2));
@@ -664,6 +667,9 @@ void kernel_main() {
         }
         noc_async_write(out_l1, region.get_noc_addr(0, 0), WORDS);
         noc_async_write(local_l1, offsets.get_noc_addr(0, 0), WORDS);
+        if constexpr (TIMER_ADDR != 0) {
+            ts[10] = get_timestamp_32b();  // 10 the virtual tiles, totals, region and offsets pages issued
+        }
         if constexpr (RMOUT) {
             // the peer's pad rows as the peer writes them (EV), then both ranks' tiles in rank order
             for (uint32_t h = 0; h < H; ++h) {
@@ -696,6 +702,9 @@ void kernel_main() {
             for (uint32_t t = 0; t < TPC * 32; ++t) {
                 noc_async_write(rmb.get_write_ptr() + t * 64, vrm.get_noc_addr(t), K * 2);
             }
+        }
+        if constexpr (TIMER_ADDR != 0) {
+            ts[11] = get_timestamp_32b();  // 11 the row-major and gathered indices issued (rmout)
         }
         if constexpr (WGX) {
             const auto wgt = TensorAccessor(wgt_args, get_arg_val<uint32_t>(RA + 16), U16_TILE);

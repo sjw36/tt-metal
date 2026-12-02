@@ -267,6 +267,7 @@ class StageDecoder(TtV41BatchDecoder):
         self._pending = None  # V41_PP4_READ_AT=launch: (device ids or None, the read's host tensor, its event)
         self.step_sampled = False  # sample_on_device: the step's mode (given sampling: the sampler's variant)
         self.prepared_variant = None
+        self.sel_idx: dict = {}  # V41_SKM_SEL / _SERVED: variant -> the capture's index in the routers' sel_kept
         kw.setdefault("sample_on_device", False)
         super().__init__(model, root, users_per_rank=users_per_rank, **kw)
         mesh, tp = self.mesh_device, tuple(self.mesh_device.shape)[1]
@@ -488,7 +489,15 @@ class StageDecoder(TtV41BatchDecoder):
         """The base class's step with the step's mode set first (``variant``): sampled when ``sampling`` is given to
         a stage with ``sample_on_device``."""
         self.step_sampled = bool(self.sample_on_device and sampling is not None)
-        return super().decode(tokens, sampling if self.step_sampled else None)
+        before = len(self.captures)
+        out = super().decode(tokens, sampling if self.step_sampled else None)
+        if len(self.captures) > before:  # this call captured its variant: the routers' last kept call is the capture's
+            from models.demos.deepseek_v3_d_p.tt.v41 import sk_moe
+
+            n = [len(sk.sel_kept) for mid, _, sk in sk_moe.SEL_SKS if mid == id(self.mesh_device)]
+            if n:
+                self.sel_idx[self.last_variant] = min(n) - 1
+        return out
 
     def _tokens_to_host(self, ids, tokens: dict) -> dict:
         if not self.step_sampled:  # a sample_on_device stage's step without sampling: its logits (or none)

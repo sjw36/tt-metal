@@ -51,9 +51,18 @@ import os
 import ttnn
 
 SK_MOE = frozenset(p for p in os.environ.get("V41_SK_MOE", "").split(",") if p)
-assert SK_MOE <= {"tail", "topk", "route", "gate", "shared", "rmout", "ep", "epx", "rank", "fixed", "wgx"}, SK_MOE
+assert SK_MOE <= {
+    "tail", "topk", "route", "gate", "shared", "rmout", "ep", "epx", "rank", "fixed", "wgx", "pre", "xs", "homes"
+}, SK_MOE
+# V41_SK_MOE=...,homes: fixed's static homes read from V41_SKM_HOMES, a JSON
+# {layer: {slot: 0 | 1}} (1: the second home) fitted on recorded selections, in place of the order's parity
+HOMES = os.environ.get("V41_SKM_HOMES", "")
+assert "homes" not in SK_MOE or "fixed" in SK_MOE, "V41_SK_MOE=homes: fixed's homes from a table"
+assert ("homes" in SK_MOE) == bool(HOMES), "V41_SK_MOE=homes and V41_SKM_HOMES=<json> go together"
 assert not ({"rank", "fixed"} & SK_MOE) or "route" in SK_MOE, "V41_SK_MOE=rank / fixed is the route's choice"
 assert not {"rank", "fixed"} <= SK_MOE, "V41_SK_MOE: rank or fixed, not both"
+assert "xs" not in SK_MOE or "epx" in SK_MOE, "V41_SK_MOE=xs: the x senders build the epx x row"
+assert "pre" not in SK_MOE or "epx" in SK_MOE, "V41_SK_MOE=pre: the FFN prologue without the placement (epx)"
 assert "wgx" not in SK_MOE or {"rmout", "ep"} <= SK_MOE, "V41_SK_MOE=wgx: the out core's gathered tiles for ep's FFN"
 assert "epx" not in SK_MOE or {"ep", "shared"} <= SK_MOE, "V41_SK_MOE=epx: ep's FFN, x from the router (shared)"
 assert "ep" not in SK_MOE or "tail" in SK_MOE, "V41_SK_MOE=ep: the tail sums the partials (tt/v41/sk_ep.py)"
@@ -65,6 +74,12 @@ CHECK = int(os.environ.get("V41_SK_MOE_CHECK", "0"))
 # layer (the router's out core: SkTopk's twelve phase stamps; the FFN's core 0 and the tail's first final owner:
 # their writer's start and end), read once after the run by read_timers()
 MOE_TIMERS = os.environ.get("V41_SK_MOE_TIMERS", "0") == "1"
+# V41_SKM_SEL=<path>: every SkTopk call's row-major virtual indices kept alive
+# (sel_kept), so the harness can read a captured step's selections after each replay (sel_read). Debug only
+# V41_SKM_SEL_SERVED=<path>: the served decode's selections, read by pp4_groups.DecodeGroups after each tick
+SEL_SERVED = os.environ.get("V41_SKM_SEL_SERVED", "")
+SEL = bool(os.environ.get("V41_SKM_SEL", "") or SEL_SERVED)
+SEL_SKS = []  # (mesh id, layer, SkTopk) in first-call order
 TIMERS = []  # (kind, mesh id, tensor) in creation order
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_post  # noqa: E402
 
@@ -85,6 +100,41 @@ def timer_page(mesh, kind):
     )
     TIMERS.append((kind, id(mesh), mesh, t))
     return t
+
+
+def sel_count(mesh) -> int:
+    """V41_SKM_SEL: how many calls each of ``mesh``'s routers has kept."""
+    return min(len(sk.sel_kept) for mid, _, sk in SEL_SKS if mid == id(mesh))
+
+
+def sel_read(mesh, which: int) -> dict:
+    """V41_SKM_SEL: ``{layer: int32 tensor [chips * rows, K]}``, call ``which`` of each of ``mesh``'s routers, every
+    chip in the mesh's row-major order."""
+    import torch
+
+    out = {}
+    for mid, layer, sk in SEL_SKS:
+        if mid == id(mesh):
+            h = ttnn.to_torch(sk.sel_kept[which], mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0))
+            out[layer] = h.to(torch.int32) & 0xFFFF
+    return out
+
+
+def sel_live(mesh, which: int) -> dict:
+    """V41_SKM_SEL_SERVED: ``sel_read`` reduced to the live rows of one chip a mesh row (the TP columns hold
+    the same rows): int16 ``{layer: [live rows, K]}``; a row is live when none of its ids is the router's EV."""
+    import torch
+
+    out = {}
+    rows, cols = int(mesh.shape[0]), int(mesh.shape[1])
+    for mid, layer, sk in SEL_SKS:
+        if mid == id(mesh):
+            h = ttnn.to_torch(sk.sel_kept[which], mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0))
+            h = h.to(torch.int32) & 0xFFFF
+            ch = h.view(rows * cols, -1, h.shape[-1])
+            one = torch.cat([ch[r * cols] for r in range(rows)])
+            out[layer] = one[(one < sk.EV).all(dim=1)].to(torch.int16)
+    return out
 
 
 def read_timers() -> list:
@@ -677,19 +727,54 @@ class SkTopk:
     @staticmethod
     def packed_table(plan):
         """int32 ``[1, 2 E]``: word e = first virtual id | second (0x3FF: single-homed) << 10 | e's rank in the
-        two-homed placement order << 20, then the order's slots (the replica plan's table, packed for one load)."""
+        two-homed placement order << 20, then the order's slots (the replica plan's table, packed for one load).
+        Under ``homes`` the order is re-arranged so that each two-homed expert's rank has the parity of
+        its fitted home (odd: the second), which is what ``fixed`` (RANKROUTE 2) reads; the kernel is unchanged."""
         import torch
 
         assert plan.EV < 0x3FF and plan.E < 0x800, (plan.EV, plan.E)
+        order = SkTopk.homes_order(plan) if "homes" in SK_MOE else list(plan.order)
         rank = [0] * plan.E
-        for i, e in enumerate(plan.order):
+        for i, e in enumerate(order):
             rank[e] = i
         words = []
         for e in range(plan.E):
             sec = plan.second_v[e]
             sec = 0x3FF if sec >= 2**31 else sec
             words.append(plan.first_v[e] | (sec << 10) | (rank[e] << 20))
-        return torch.tensor([words + list(plan.order)], dtype=torch.int32)
+        return torch.tensor([words + order], dtype=torch.int32)
+
+    @staticmethod
+    def homes_order(plan) -> list:
+        """The layer's order permutation re-arranged for V41_SKM_HOMES: the two-homed experts whose
+        fitted home is the second take odd positions, the others even, the single-homed fill the rest, each group
+        in ``plan.order``'s relative order. Logged once a layer."""
+        import json
+
+        from loguru import logger
+
+        table = json.load(open(HOMES))[str(plan.layer)]
+        two = {e for e in range(plan.E) if plan.second_v[e] < 2**31}
+        assert set(table) == {str(e) for e in two}, (plan.layer, len(table), len(two))
+        want = {e: int(table[str(e)]) for e in two}
+        odd = [e for e in plan.order if e in two and want[e] == 1]
+        even = [e for e in plan.order if e in two and want[e] == 0]
+        singles = [e for e in plan.order if e not in two]
+        order = [-1] * plan.E
+        for pos in range(1, plan.E, 2):
+            if odd:
+                order[pos] = odd.pop(0)
+        for pos in range(0, plan.E, 2):
+            if even:
+                order[pos] = even.pop(0)
+        for pos in range(plan.E):
+            if order[pos] < 0:
+                order[pos] = singles.pop(0)
+        assert not odd and not even and not singles and sorted(order) == list(range(plan.E)), plan.layer
+        assert all((i & 1) == want[e] for i, e in enumerate(order) if e in two), plan.layer
+        n2 = sum(want.values())
+        logger.info(f"SkTopk fitted homes (homes): layer {plan.layer}, {n2} of {len(two)} two-homed experts on the second home")
+        return order
 
     def _out_logical(self):
         i = self.NC + 32
@@ -1081,6 +1166,11 @@ class SkTopk:
         ttnn.generic_op(io + [virtual, offsets, totals, region, self.packed, R._mask] + gio + sio + rio, mpd)
         if self.rmout:
             self.rm_out = (vrm, vg, wgt)
+            if SEL:  # keep this call's indices (a capture's buffer stays its replays')
+                if not hasattr(self, "sel_kept"):
+                    self.sel_kept = []
+                    SEL_SKS.append((id(self.mesh), int(getattr(getattr(R, "_plan", None), "layer", -1)), self))
+                self.sel_kept.append(vrm)
         if self.shared is not None:
             self.out = (xg, sp)
         self.calls += 1

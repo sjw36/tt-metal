@@ -173,6 +173,10 @@ TICK = os.environ.get("V41_PP4_TICK", "barrier")
 # prepared capture (microbatch 0's decoder) replayed alone <n> times, each replay synchronized: the stage's own device
 # step without the pipeline or the host loop (result["stage_device_s"]: min and median a stage). Off when unset.
 SKA_STAGE_TIME = int(os.environ.get("V41_SKA_STAGE_TIME", "0"))
+# V41_SKM_SEL=<path> (the microbatch schedule, V41_SK_MOE with rmout):
+# each stage step's MoE selections (every layer's row-major virtual indices, every chip), read after the eager steps
+# and after every tick (every busy stage synchronized first, so the tick's timing is not a reading), torch.save'd
+SKM_SEL = os.environ.get("V41_SKM_SEL", "")
 assert TICK in ("barrier", "queued"), f"V41_PP4_TICK must be barrier or queued, not {TICK!r}"
 assert not (TICK == "queued" and CARRY == "paired"), "V41_PP4_TICK=queued carries in turn on the devices"
 TRACE_REGION_MB = int(os.environ.get("V41_PP4_TRACE_REGION_MB", TRACE_REGION // (1024 * 1024)))
@@ -586,6 +590,7 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
 
     # steps 0 .. WARM-1 serially, one microbatch after another (eager, eager, the capture)
     warm = []
+    sel_rec, sel_cap = [], {}  # V41_SKM_SEL
     for t in range(WARM):
         for m, g in enumerate(groups):
             stage_s, hand_s, modes, last, recv = [], [], [], [], None
@@ -599,6 +604,13 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
                 t0 = time.perf_counter()
                 out = dec.decode(tokens_at(m, t))
                 ttnn.synchronize_device(meshes[s])
+                if SKM_SEL:  # an eager step's selections now; the capture's buffer for its replays
+                    from models.demos.deepseek_v3_d_p.tt.v41 import sk_moe
+
+                    if t < WARM - 1:
+                        sel_rec.append({"k": None, "stage": s, "m": m, "t": t, "idx": sk_moe.sel_read(meshes[s], -1)})
+                    else:
+                        sel_cap[(s, m)] = sk_moe.sel_count(meshes[s]) - 1
                 stage_s.append(time.perf_counter() - t0)
                 modes.append(dec.last["mode"])
                 last.append(_last(dec))
@@ -706,6 +718,12 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
                     outs[(t, user(m, slot))] = lg
                 emerged[(m, t)] = time.perf_counter() - start
         read = round(time.perf_counter() - k0, 4)
+        if SKM_SEL:  # each busy stage's selections, its replay finished (before any launch ahead)
+            from models.demos.deepseek_v3_d_p.tt.v41 import sk_moe
+
+            for s, (m, t) in busy.items():
+                ttnn.synchronize_device(meshes[s])
+                sel_rec.append({"k": k, "stage": s, "m": m, "t": t, "idx": sk_moe.sel_read(meshes[s], sel_cap[(s, m)])})
         # V41_PP4_LAUNCH=ahead: the next tick's steps of stages 1 to 3, staged above, launched now
         if LAUNCH == "ahead":
             for s in range(1, STAGES):
@@ -800,6 +818,15 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
 
         result["moe_timers"] = sk_moe.read_timers()
         logger.info(f"V41_SK_MOE_TIMERS: {len(result['moe_timers'])} pages read")
+    if SKM_SEL:
+        um = groups[0][0].users
+        torch.save(
+            {"records": sel_rec, "users_per_microbatch_rank": um, "mesh_shape": [int(meshes[0].shape[0]), int(meshes[0].shape[1])],
+             "users": {m: [user(m, s) for s in range(2 * um)] for m in range(len(groups))}},
+            SKM_SEL,
+        )
+        result["skm_sel"] = SKM_SEL
+        logger.info(f"V41_SKM_SEL: {len(sel_rec)} stage steps to {SKM_SEL}")
     result["emerged_s"] = {f"{m},{t}": round(v, 4) for (m, t), v in sorted(emerged.items())}
 
     # medians: the full ticks (every stage busy), a user's interval over steps 4.., the aggregate

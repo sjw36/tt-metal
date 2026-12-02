@@ -44,6 +44,7 @@ class SkEpFfn(EpFfnDecode):
         self.scr_page += self.gtiles * 2048  # the gathered weight tiles after the index tiles
         # epx: the x exchange's core, the grid's last (no gate / up column, no down column, not a sender)
         self.epx = "epx" in sk_moe.SK_MOE
+        self.xs = "xs" in sk_moe.SK_MOE  # the x senders build core 0's x row
         self.XH = self.n_cores - 1
         c = self.per_core[self.XH]
         assert c["ngu"] == self.NONE and c["nd_count"] == 0 and not c["x_sender"], c
@@ -110,11 +111,20 @@ class SkEpFfn(EpFfnDecode):
                 + [gathered.buffer_address(), wg.buffer_address()]
                 + [int(epx and c is self.per_core[self.XH]), 0, xg.buffer_address() if epx else 0]
             )
-            if epx:
+            if epx and not self.xs:
                 args[21] = 0  # no x senders: the x exchange's core writes core 0's row
             wr[cx][cy] = args
             allargs[(cx, cy)] = args
             cm[cx][cy] = [c["ngu"], c["nd_count"], 0 if epx else c["x_sender"]]
+        if epx and self.xs:  # the x senders on cores that read no weights (theirs queue behind their own)
+            idle = [c["xy"] for c in self.per_core if c["ngu"] == self.NONE and c["nd_count"] == 0 and c is not self.per_core[self.XH]]
+            assert len(idle) > self.X_SENDERS, (len(idle), self.X_SENDERS)
+            self.xr_xy = idle[self.X_SENDERS]  # the x row hub, outside the gate / up rectangles
+            assert self.xr_xy[1] * self.gx + self.xr_xy[0] >= self.NT_GU, self.xr_xy
+            for c in self.per_core:
+                allargs[c["xy"]][21] = 0
+            for k, xy in enumerate(idle[: self.X_SENDERS]):
+                allargs[xy][21], allargs[xy][22] = 1, k * self.X_PER_SENDER
         common = [self.epc, self.E, self.KT, self.NT_GU, self.NGU_FULL, self.KD, self.NT_D, self.ND_FULL]
         ct = (
             [cb_x, cb_gate, cb_up, cb_down, cb_act, cb_actf, cb_scr, cb_done, cb_stage]
@@ -132,6 +142,11 @@ class SkEpFfn(EpFfnDecode):
             + [self.XPAYLOAD]
         )
         wdef = {"defines": [("SKM_TIMER", str(self.timer.buffer_address()))]} if self.timer is not None else {}
+        # the reader's stamps (timers) and V41_SK_MOE=...,pre
+        rdl = ([("SKM_TIMER", str(self.timer.buffer_address()))] if self.timer is not None else [])
+        rdl += [("SKM_PRE", "1")] if "pre" in sk_moe.SK_MOE else []
+        rdl += [("SKM_XS", "1")] if self.xs else []
+        rdef = {"defines": rdl} if rdl else {}
 
         def mk(rd, wr, cm):
             return [
@@ -141,6 +156,7 @@ class SkEpFfn(EpFfnDecode):
                     compile_time_args=ct,
                     runtime_args=rd,
                     config=ttnn.ReaderConfigDescriptor(),
+                    **rdef,
                 ),
                 ttnn.KernelDescriptor(
                     kernel_source=f"{_KERNELS}/sk_ep_writer.cpp",
@@ -184,7 +200,7 @@ class SkEpFfn(EpFfnDecode):
             cb(cb_P, bf16, 2, X_TILE),  # the pass's weight tile
             cb(cb_acc, f32, 4, 4096),  # the call's partial between passes
         ]
-        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=self.cores, initial_value=0) for i in range(6)]
+        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=self.cores, initial_value=0) for i in range(7 if self.xs else 6)]
         if not epx:
             ttnn.generic_op(
                 [x_rm, counts, self.table, region, out, gathered, wg],
@@ -195,6 +211,7 @@ class SkEpFfn(EpFfnDecode):
         mesh = device
         mrows, mcols = tuple(mesh.shape)
         hx, hy = self.xh_logical.x, self.xh_logical.y
+        xh_noc = device.worker_core_from_logical_core(self.xh_logical)
         gready = ttnn.get_global_semaphore_address(self.gsem_xready)
         grx = ttnn.get_global_semaphore_address(self.gsem_xrx)
         node = lambda r, c: mesh.get_fabric_node_id(ttnn.MeshCoordinate(r, c))  # noqa: E731
@@ -210,6 +227,9 @@ class SkEpFfn(EpFfnDecode):
                     a[-2] = r  # this chip's SP rank
                     if (cx, cy) == (hx, hy):
                         a += [gready, grx, int(pn.chip_id), int(pn.mesh_id), int(q > r)]
+                    elif self.xs:  # the x hub's and the x row hub's coordinates, the hub's flag
+                        xr_noc = device.worker_core_from_logical_core(ttnn.CoreCoord(*self.xr_xy))
+                        a += [xh_noc.x, xh_noc.y, xr_noc.x, xr_noc.y, int((cx, cy) == tuple(self.xr_xy))]
                     rd2[cx][cy] = a
                     wr2[cx][cy] = list(a)
                 prog = ttnn.ProgramDescriptor(kernels=mk(rd2, wr2, cm), semaphores=sems, cbs=cbs)

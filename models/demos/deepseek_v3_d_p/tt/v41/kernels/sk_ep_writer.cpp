@@ -27,7 +27,7 @@ constexpr uint32_t NONE = 0xFFFFFFFFu;
 // V41_SK_MOE_TIMERS=1: this core's wall clock at the kernel's start and at its end (any
 // return), two words into a DRAM page (bank 0, SKM_TIMER) a program; the L1 source is a free CB area at the end
 struct SkmTimer {
-    uint32_t l1, t0;
+    uint32_t l1, t0, extra = 0;  // extra: the FFN writer's passes (stage-kernel-moe)
     bool on;
     SkmTimer(bool o, uint32_t area) : l1((area + 63) & ~63u), t0(get_timestamp_32b()), on(o) {}
     ~SkmTimer() {
@@ -38,6 +38,7 @@ struct SkmTimer {
         volatile tt_l1_ptr uint32_t* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1);
         w[0] = t0;
         w[1] = t1;
+        w[2] = extra;
         noc_async_write(l1, get_noc_addr_from_bank_id<true>(0, SKM_TIMER), 64);
         noc_async_write_barrier();
     }
@@ -104,6 +105,9 @@ void kernel_main() {
             ++n_pass;
         }
     }
+#ifdef SKM_TIMER
+    skm_timer.extra = n_pass;
+#endif
     if (n_pass == 0) {  // no local expert selected: this chip's partial is zero
         for (uint32_t j = 0; j < nd_count; ++j) {
             for (uint32_t off = 0; off < OUT_TILE; off += MEM_ZEROS_SIZE) {
