@@ -11,8 +11,8 @@
 // timed-out credit nothing is sent and [1, polls] goes into slot i of ``status`` (64 bytes a slot); else nothing is
 // written there.
 //
-// compile_time_args = [cb_buf, cb_hdr, PAYLOAD, NSLOT, TensorAccessorArgs(a carried buffer)...,
-//                      TensorAccessorArgs(status)...]
+// compile_time_args = [cb_buf, cb_hdr, PAYLOAD, NSLOT, TensorAccessorArgs(status)...] (every carried buffer is DRAM
+//                      interleaved: InterleavedAddrGen<true> with its page size)
 // runtime args      = [dst_chip, dst_mesh, rx_nx, rx_ny, gsem_rx_addr, gsem_credit_addr, spin_limit, status_addr,
 //                      core_index, ncores, nbuf, nbuf x (src_addr, dst_addr, page_bytes, pages),
 //                      fabric connection args (forward: the first hop toward the receiver)]
@@ -43,8 +43,7 @@ void kernel_main() {
     constexpr uint32_t cb_hdr = get_compile_time_arg_val(1);
     constexpr uint32_t PAYLOAD = get_compile_time_arg_val(2);
     constexpr uint32_t NSLOT = get_compile_time_arg_val(3);
-    constexpr auto buf_args = TensorAccessorArgs<4>();
-    constexpr auto st_args = TensorAccessorArgs<buf_args.next_compile_time_args_offset()>();
+    constexpr auto st_args = TensorAccessorArgs<4>();
     constexpr uint32_t ST_PAGE = 256;
 
     auto fabric = FabricConnectionManager::build_from_args<
@@ -81,8 +80,8 @@ void kernel_main() {
             const uint32_t dst_addr = get_arg_val<uint32_t>(12 + 4 * t);
             const uint32_t page = get_arg_val<uint32_t>(13 + 4 * t);
             const uint32_t pages = get_arg_val<uint32_t>(14 + 4 * t);
-            const auto src = TensorAccessor(buf_args, src_addr, page);
-            const auto dst = TensorAccessor(buf_args, dst_addr, page);
+            const InterleavedAddrGen<true> src = {.bank_base_address = src_addr, .page_size = page};
+            const InterleavedAddrGen<true> dst = {.bank_base_address = dst_addr, .page_size = page};
             for (uint32_t p = 0; p < pages; ++p) {
                 for (uint32_t off = 0; off < page; off += PAYLOAD, ++u) {
                     if (u % ncores != me) {

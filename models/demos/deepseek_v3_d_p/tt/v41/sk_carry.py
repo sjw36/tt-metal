@@ -98,10 +98,10 @@ class FabricCarry:
         self.o_src, self.o_dst = (r0, c0), (r1, c1)
         self.tx_noc = [self.src_mesh.worker_core_from_logical_core(c) for c in self.cores]
         self.rx_noc = self.dst_mesh.worker_core_from_logical_core(self.cores[0])
-        acc = [list(ttnn.TensorAccessorArgs(s).get_compile_time_args()) for _, s, _, _, _ in self.bufs]
-        acc += [list(ttnn.TensorAccessorArgs(d).get_compile_time_args()) for _, _, d, _, _ in self.bufs]
-        assert all(a == acc[0] for a in acc), f"the carried buffers' accessors differ: {acc}"
-        self.acc = acc[0]
+        for name, s, d, _, _ in self.bufs:  # the sender addresses them as DRAM interleaved (InterleavedAddrGen)
+            for t in (s, d):
+                mc = t.memory_config()
+                assert mc.buffer_type == ttnn.BufferType.DRAM and mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED, (name, mc)
         self.st_acc = list(ttnn.TensorAccessorArgs(self.status_send).get_compile_time_args())
         self.p_send, self.p_wait, self.p_credit = self._send(), self._wait(), self._credit()
         self.io_send = [self.bufs[0][1], self.status_send]
@@ -130,7 +130,7 @@ class FabricCarry:
         cb_buf, cb_hdr = 0, 1
         grx = ttnn.get_global_semaphore_address(self.gsem_rx)
         gcr = ttnn.get_global_semaphore_address(self.gsem_credit)
-        ct = [cb_buf, cb_hdr, self.payload, NSLOT] + self.acc + self.st_acc
+        ct = [cb_buf, cb_hdr, self.payload, NSLOT] + self.st_acc
         tensors = []
         for _, s, d, page, n in self.bufs:
             tensors += [s.buffer_address(), d.buffer_address(), page, n]
