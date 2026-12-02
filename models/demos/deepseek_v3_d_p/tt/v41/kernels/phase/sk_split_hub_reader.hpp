@@ -5,7 +5,7 @@
 // Phase header: kernels/sk_split_hub_reader.cpp's body with its compile-time arguments at
 // offset CTO and its runtime arguments at index RT0 (the phase framework); the standalone
 // kernel is the wrapper kernels/sk_split_hub_reader.cpp (CTO = 0, RT0 = 0). Converted mechanically: no other
-// change to the body but the hub reader's connection index word.
+// change to the body but the hub reader's connection index word and two end-of-phase CB pops.
 #pragma once
 // The mHC site's split as one program (tt/v41/sk_mhc.py SkSplit): the hub's reader.
 //
@@ -290,6 +290,9 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0) {
         }
         noc_async_write(get_write_ptr(cb_hdr) + 640, get_noc_addr_from_bank_id<true>(0, timer_addr), 20);
         noc_async_write_barrier();
+    }
+    if constexpr (TP > 1) {  // the header pages popped, so a next phase can reserve them
+        DataflowBuffer(cb_hdr).pop_front(3);
     }
     noc_async_atomic_barrier();
 }

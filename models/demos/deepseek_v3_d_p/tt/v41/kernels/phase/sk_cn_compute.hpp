@@ -5,7 +5,7 @@
 // Phase header: kernels/sk_cn_compute.cpp's body with its compile-time arguments at
 // offset CTO and its runtime arguments at index RT0 (the phase framework); the standalone
 // kernel is the wrapper kernels/sk_cn_compute.cpp (CTO = 0, RT0 = 0). Converted mechanically: no other
-// change to the body but the hub reader's connection index word.
+// change to the body but the hub reader's connection index word and two end-of-phase CB pops.
 #pragma once
 // The mHC site's collapse and the sublayer's RMS norm in the split's program (its second
 // part): the collapse cores' compute.
@@ -221,6 +221,7 @@ inline void phase_sk_cn_compute(const uint32_t RT0) {
     tile_regs_release();
     np.push_back(1);
     sq.pop_front(NU);
+    eb.pop_front(1);  // E popped, so a next phase can reserve it
 
     // C. the head: the chip's statistic, in bf16
     if (is_head) {
