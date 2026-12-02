@@ -673,7 +673,7 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
                     land(b, got)
                     carry[b] = round(time.perf_counter() - c0, 4)
                     if os.environ.get("V41_DECODE_INPUT_TIMING", "0") == "1":
-                        carry_parts[b] = dict(pipe.carry_parts, land=round(1e3 * (time.perf_counter() - c1), 3))
+                        carry_parts[b] = dict({} if FABRIC else pipe.carry_parts, land=round(1e3 * (time.perf_counter() - c1), 3))
             carries_s = round(time.perf_counter() - carries0, 4)
         # the next tick's inputs of stages 1..: their microbatches entered stage 0 a tick or more ago, their tokens
         # are known; staged behind this tick's replays while the devices run (V41_PP4_PREP0=early: stage 0's too, its
