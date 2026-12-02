@@ -1,0 +1,143 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""P0 of the phase framework: two SkSplit calls as the
+phases of ONE program (tt/v41/sk_phase.py SplitSegment) against two standalone calls, word for word on every chip,
+eager and traced; the traced time of the segment against two standalone calls (the barrier's cost). Two forms: the
+norm probe's (no SFPU Sinkhorn, no QDQ) and the composition's (sfpu, norm, qdq, 64 rows)."""
+
+import json
+import os
+
+import pytest
+import torch
+from loguru import logger
+
+import ttnn
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41_flash_config import DeepSeekV41FlashConfig as C
+from models.demos.deepseek_v3_d_p.tests.v41.galaxy_meshes import galaxy_meshes
+from models.demos.deepseek_v3_d_p.tests.v41.test_sk_chain import _trace_us
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
+from models.demos.deepseek_v3_d_p.tt.v41.mhc import _V41Site, mhc_config
+from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import SkSplit
+from models.demos.deepseek_v3_d_p.tt.v41.sk_phase import SplitSegment
+
+
+@pytest.mark.parametrize("mesh_device, device_params", galaxy_meshes(trace_region_size=64 * 1024 * 1024), indirect=True)
+def test_sk_phase(mesh_device, device_params):
+    trials = int(os.environ.get("V41_SK_TRIALS", 3))
+    replays = int(os.environ.get("V41_SK_REPLAYS", 20))
+    calls = int(os.environ.get("V41_SK_CALLS", 10))
+    sub = mesh_device.create_submesh(ttnn.MeshShape(2, 4), ttnn.MeshCoordinate(0, 0))
+    sp, tp = tuple(sub.shape)
+    cfg = mhc_config(C)
+    torch.manual_seed(5)
+    mix = (2 + cfg.n) * cfg.n
+    fn = torch.randn(mix, cfg.n * cfg.dim) * (cfg.n * cfg.dim) ** -0.5
+    base, scale = torch.randn(mix) * 0.1, torch.tensor([1.0, 1.0, 1.0])
+    site = _V41Site(sub, cfg, fn, base, scale, tp_axis=1, topology=per_axis_topology()[1])
+    width = cfg.n * cfg.dim // tp
+    C_ = width // cfg.n
+    gamma = (1.0 + 0.1 * torch.randn(C_ * tp)).bfloat16().float()
+    eps = 1e-6
+    result = {"mesh": [sp, tp], "forms": {}}
+
+    def streams(seed: int):
+        gen = torch.Generator().manual_seed(seed)
+        t = torch.randn(sp * 32, tp * width, generator=gen)
+        return ttnn.from_torch(t.view(1, 1, sp * 32, tp * width), device=sub, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+                               memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensor2dMesh(sub, (sp, tp), dims=(2, 3)))
+
+    def pres(seed: int):
+        gen = torch.Generator().manual_seed(seed)
+        t = torch.rand(sp * 32, cfg.n, generator=gen) + 0.05
+        return ttnn.from_torch(t.view(1, 1, sp * 32, cfg.n), device=sub, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+                               memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensor2dMesh(sub, (sp, tp), dims=(2, None)))
+
+    def chips(t):
+        return [ttnn.to_torch(d).reshape(-1).float() for d in ttnn.get_device_tensors(t)]
+
+    def differ(a, b):
+        return sum(int((p != q).sum()) for p, q in zip(chips(a), chips(b)))
+
+    for form, kw in (("norm", {"sfpu": False, "norm": (gamma, eps)}), ("composition", {"sfpu": True, "norm": (gamma, eps), "qdq": True, "out_rows": 64})):
+        skn = SkSplit(site, **kw)
+        seg = SplitSegment(skn)
+        entry = {"trials": [], "outputs": None}
+        for trial in range(trials):
+            ins = [(streams(10 * trial + i), pres(100 + 10 * trial + i)) for i in range(2)]
+            refs = [skn(x, p) for x, p in ins]  # the standalone program, twice
+            outs = seg(ins)  # one program, two phases
+            entry["outputs"] = len(refs[0])
+            words = [[differ(a, b) for a, b in zip(refs[k], outs[k])] for k in range(2)]
+            total = [sum(c.numel() for c in chips(t)) for t in refs[0]]
+            entry["trials"].append({"trial": trial, "words_differ": words, "words": total})
+            logger.info(f"V41_SK_PHASE {form} trial {trial}: words differing per phase and output {words} of {total}")
+            for t in [t for o in refs + outs for t in o] + [t for pair in ins for t in pair]:
+                ttnn.deallocate(t)
+        # eager against traced: the segment captured once a call and replayed
+        ins = [[(streams(500 + 10 * c + i), pres(600 + 10 * c + i)) for i in range(2)] for c in range(calls)]
+        eager = [[[chips(t) for t in o] for o in seg(pair)] for pair in ins]
+        ttnn.synchronize_device(sub)
+        tid = ttnn.begin_trace_capture(sub, cq_id=0)
+        traced = [seg(pair) for pair in ins]
+        ttnn.end_trace_capture(sub, tid, cq_id=0)
+        bad = []
+        for rep in range(3):
+            ttnn.execute_trace(sub, tid, cq_id=0, blocking=False)
+            ttnn.synchronize_device(sub)
+            for c, outs in enumerate(traced):
+                for k, o in enumerate(outs):
+                    for j, t in enumerate(o):
+                        w = sum(int((p != q).sum()) for p, q in zip(chips(t), eager[c][k][j]))
+                        if w:
+                            bad.append([rep, c, k, j, w])
+        ttnn.release_trace(sub, tid)
+        entry["traced_vs_eager"] = {"calls": calls, "replays": 3, "differing": len(bad), "first": bad[:8]}
+        logger.info(f"V41_SK_PHASE_TRACED {form} {json.dumps(entry['traced_vs_eager'])}")
+        for outs in traced:
+            for o in outs:
+                for t in o:
+                    ttnn.deallocate(t)
+        x0, p0 = ins[0][0]
+        x1, p1 = ins[0][1]
+
+        def one():
+            o = skn(x0, p0)
+            for t in o[1:]:
+                ttnn.deallocate(t)
+            return o[0]
+
+        def two():
+            o = skn(x0, p0)
+            o2 = skn(x1, p1)
+            for t in list(o[1:]) + list(o2):
+                ttnn.deallocate(t)
+            return o[0]
+
+        def segment():
+            outs = seg([(x0, p0), (x1, p1)])
+            for o in outs:
+                for t in o[1:]:
+                    ttnn.deallocate(t)
+            ttnn.deallocate(outs[1][0])
+            return outs[0][0]
+
+        entry["us_standalone_1"] = _trace_us(sub, one, calls, replays)
+        entry["us_standalone_2"] = _trace_us(sub, two, calls, replays)
+        entry["us_segment_2"] = _trace_us(sub, segment, calls, replays)
+        logger.info(f"V41_SK_PHASE_TIME {form} {json.dumps({k: v for k, v in entry.items() if k.startswith('us_')})}")
+        result["forms"][form] = entry
+        for pair in ins:
+            for x, p in pair:
+                ttnn.deallocate(x)
+                ttnn.deallocate(p)
+    logger.info(f"V41_SK_RESULT {json.dumps(result)}")
+    out = os.environ.get("V41_SK_OUT")
+    if out:
+        json.dump(result, open(out, "w"), indent=1)
+    for form, entry in result["forms"].items():
+        for t in entry["trials"]:
+            assert all(w == 0 for ws in t["words_differ"] for w in ws), (form, t)
+        assert entry["traced_vs_eager"]["differing"] == 0, (form, entry["traced_vs_eager"])

@@ -27,10 +27,8 @@ SK_MHC = frozenset(p for p in os.environ.get("V41_SK_MHC", "").split(",") if p)
 assert SK_MHC <= {"split", "sfpu", "norm", "post", "qdq"}, SK_MHC
 assert "qdq" not in SK_MHC or "norm" in SK_MHC, "V41_SK_MHC=qdq is the norm cores' epilogue"
 _KERNELS = "models/demos/deepseek_v3_d_p/tt/v41/kernels"
-_SINKHORN_WRITER = (
-    "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/mhc_split_sinkhorn/device/kernels/dataflow/"
-    "writer_mhc_split_sinkhorn.cpp"
-)
+# the hub writer: the library writer (ttnn/cpp/.../mhc_split_sinkhorn/device/kernels/dataflow/writer_mhc_split_sinkhorn.cpp)
+# as kernels/sk_split_hub_writer.cpp, the one-phase wrapper of kernels/phase/sk_split_hub_writer.hpp
 F_TILE = 4096
 _PROJ_BK, _PROJ_X_BLOCKS = 8, 6  # mhc.py's
 _GSEMS = {}  # mesh id -> (gsem_ready, gsem_rx): made once, before any capture, shared by every SkSplit of the mesh
@@ -129,8 +127,14 @@ class SkSplit:
             )
         return self.gamma
 
-    def __call__(self, x, pre_prev=None):
+    def _pieces(self, x, pre_prev=None, sem_base: int = 0):
+        """The program's pieces (the phase framework): per role (``proj`` the K-split cores, ``hub``, ``cn`` the
+        collapse cores) and RISC, the phase header's name, its compile-time list, its per-core runtime lists a chip
+        (``rt(r, col)``) and its compute config; the CBs; the program semaphore ids (``sem_base`` on); the io tensors and
+        the outputs. :meth:`__call__` builds the standalone program from them; ``sk_phase.SplitSegment`` builds one
+        program from several."""
         site = self.site
+        S0 = sem_base
         assert x.dtype == ttnn.float32 and x.layout == ttnn.TILE_LAYOUT and not x.memory_config().is_sharded()
         assert tuple(int(d) for d in x.padded_shape) == (1, 1, 32, self.K), (tuple(x.padded_shape), self.K)
         n = site.n
@@ -237,7 +241,7 @@ class SkSplit:
         rd_ct += [int(self.sfpu), cb_comb, cb_log, cb_skin, cb_skout] + acc(consts)
         SCOL = 31
         assert site.mix_hc < SCOL
-        rd_ct += [int(NORM), cb_nsb, cb_hi, SCOL, 1, self.NCN]
+        rd_ct += [int(NORM), cb_nsb, cb_hi, SCOL, S0 + 1, self.NCN]
         cn_noc = [self.mesh.worker_core_from_logical_core(c) for c in self.cn_coords]
         cn_xy = [v for c in cn_noc for v in (c.x, c.y)]
         if NORM:
@@ -261,108 +265,88 @@ class SkSplit:
         grx = ttnn.get_global_semaphore_address(self.gsem_rx)
         timer = self.timer.buffer_address() if self.timer is not None else 0
         h = self.hub_noc
+        nb = self.NB
+        S_ = self.S
+        split_coords, cn_coords, hubxy = self.split_coords, self.cn_coords, h
+        norm_t = (gamma, h_out, q_out, head) if NORM else None
+        split_io = [x, fn_T, consts, pre, post, comb]
+        if NORM:
+            split_io += [pre_prev, gamma, h_out] + ([q_out] if q_out is not None else [])
+        outputs = (pre, post, comb) if not NORM else ((pre, post, comb, h_out, q_out) if q_out is not None else (pre, post, comb, h_out))
+        this = self
+
+        def rt(r, col):
+            """every kernel's runtime arguments on chip (r, col): {role: {risc: {(x, y): [...]}}}; the hub reader's list
+            ends with the index word of its fabric connection arguments, which the builder appends."""
+            peers = []
+            for pc in range(this.tp):
+                if pc != col:
+                    _, chip, mesh = this._node(r, pc)
+                    peers += [chip, mesh, int(pc > col)]
+            pr, pw, pc_args = {}, {}, {}
+            for s, c in enumerate(split_coords):
+                nb_start = s * (nb // S_) + min(s, nb % S_)
+                nb_count = nb // S_ + (s < nb % S_)
+                pr[(c.x, c.y)] = [x.buffer_address(), 0, 1, nb_start, nb_count]
+                pw[(c.x, c.y)] = [fn_T.buffer_address(), nb_start, nb_count, s, hubxy.x, hubxy.y, S0 + 0]
+                pc_args[(c.x, c.y)] = [1, nb_count]
+            hr = [consts.buffer_address(), S0 + 0, col, gready, grx, hubxy.x, hubxy.y, timer] + cn_xy + peers
+            out = {
+                "proj": {"reader": pr, "writer": pw, "compute": pc_args},
+                "hub": {"reader": {(0, 0): hr}, "writer": {(0, 0): [pre.buffer_address(), post.buffer_address(), comb.buffer_address(), 1, 0]},
+                        "compute": {(0, 0): []}},
+            }
+            if NORM:
+                cr, cw, cc = {}, {}, {}
+                for j, c in enumerate(cn_coords):
+                    col0 = j * this.NU
+                    cr[(c.x, c.y)] = [x.buffer_address(), pre_prev.buffer_address(), gamma.buffer_address(), col0, int(j == 0), S0 + 0, S0 + 1,
+                                      this.E.buffer_address(), j, S0 + 2] + cn_xy
+                    cw[(c.x, c.y)] = [h_out.buffer_address(), col0, j, head.x, head.y, hubxy.x, hubxy.y, int(j == 0), S0 + 0, S0 + 1]
+                    cw[(c.x, c.y)] = cw[(c.x, c.y)] + ([q_out.buffer_address()] if q_out is not None else [])
+                    cc[(c.x, c.y)] = [int(j == 0)]
+                out["cn"] = {"reader": cr, "writer": cw, "compute": cc}
+            return out
+
+        roles = {
+            "proj": {"cores": self.splits,
+                     "reader": ("mhc_proj_reader", [cb_x, cb_xsq, cb_const, self.KT, self.BK, site.mix_hc] + acc(x), ttnn.ReaderConfigDescriptor()),
+                     "writer": ("sk_split_writer", [cb_w, cb_out, cb_p, self.KT, self.BK] + acc(fn_T), ttnn.WriterConfigDescriptor()),
+                     "compute": ("mhc_proj_compute", proj_ct, proj_compute)},
+            "hub": {"cores": self.hub,
+                    "reader": ("sk_split_hub_reader", rd_ct, ttnn.ReaderConfigDescriptor()),
+                    "writer": ("sk_split_hub_writer", [cb_pre, cb_post, cb_comb] + acc(pre) + acc(post) + acc(comb), ttnn.WriterConfigDescriptor()),
+                    "compute": ("sk_split_hub_compute", hub_ct, hub_compute)},
+        }
+        if NORM:
+            roles["cn"] = {"cores": self.cn,
+                           "reader": ("sk_cn_reader", cn_rd_ct, ttnn.ReaderConfigDescriptor()),
+                           "writer": ("sk_cn_writer", cn_wr_ct, ttnn.WriterConfigDescriptor()),
+                           "compute": ("sk_cn_compute", cn_cp_ct, cn_compute)}
+        sems = [S0 + 0] + ([S0 + 1, S0 + 2] if NORM else [])
+        return SplitPieces(self, roles, rt, cbs, sems, split_io, outputs, norm_t)
+
+    def __call__(self, x, pre_prev=None):
+        """The standalone program (the kernels ``kernels/<name>.cpp``, each the one-phase wrapper of its header)."""
+        pieces = self._pieces(x, pre_prev)
         mpd = ttnn.MeshProgramDescriptor()
         for r in range(self.rows):
             for col in range(self.tp):
                 me, _, _ = self._node(r, col)
-                peers = []
-                for pc in range(self.tp):
-                    if pc != col:
-                        _, chip, mesh = self._node(r, pc)
-                        peers += [chip, mesh, int(pc > col)]
-                pr, pw, pc_args = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-                for s, c in enumerate(self.split_coords):
-                    nb_start = s * (self.NB // self.S) + min(s, self.NB % self.S)
-                    nb_count = self.NB // self.S + (s < self.NB % self.S)
-                    pr[c.x][c.y] = [x.buffer_address(), 0, 1, nb_start, nb_count]
-                    pw[c.x][c.y] = [fn_T.buffer_address(), nb_start, nb_count, s, h.x, h.y, 0]
-                    pc_args[c.x][c.y] = [1, nb_count]
-                hr, hw, hc = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-                hr[0][0] = [consts.buffer_address(), 0, col, gready, grx, h.x, h.y, timer] + cn_xy + peers
-                hw[0][0] = [pre.buffer_address(), post.buffer_address(), comb.buffer_address(), 1, 0]
-                hc[0][0] = []
-                kernels = [
-                    ttnn.KernelDescriptor(
-                        kernel_source=f"{_KERNELS}/mhc_proj_reader.cpp",
-                        core_ranges=self.splits,
-                        compile_time_args=[cb_x, cb_xsq, cb_const, self.KT, self.BK, site.mix_hc] + acc(x),
-                        runtime_args=pr,
-                        config=ttnn.ReaderConfigDescriptor(),
-                    ),
-                    ttnn.KernelDescriptor(
-                        kernel_source=f"{_KERNELS}/sk_split_writer.cpp",
-                        core_ranges=self.splits,
-                        compile_time_args=[cb_w, cb_out, cb_p, self.KT, self.BK] + acc(fn_T),
-                        runtime_args=pw,
-                        config=ttnn.WriterConfigDescriptor(),
-                    ),
-                    ttnn.KernelDescriptor(
-                        kernel_source=f"{_KERNELS}/mhc_proj_compute.cpp",
-                        core_ranges=self.splits,
-                        compile_time_args=proj_ct,
-                        runtime_args=pc_args,
-                        config=proj_compute,
-                    ),
-                    ttnn.KernelDescriptor(
-                        kernel_source=f"{_KERNELS}/sk_split_hub_reader.cpp",
-                        core_ranges=self.hub,
-                        compile_time_args=rd_ct,
-                        runtime_args=hr,
-                        config=ttnn.ReaderConfigDescriptor(),
-                    ),
-                    ttnn.KernelDescriptor(
-                        kernel_source=_SINKHORN_WRITER,
-                        core_ranges=self.hub,
-                        compile_time_args=[cb_pre, cb_post, cb_comb] + acc(pre) + acc(post) + acc(comb),
-                        runtime_args=hw,
-                        config=ttnn.WriterConfigDescriptor(),
-                    ),
-                    ttnn.KernelDescriptor(
-                        kernel_source=f"{_KERNELS}/sk_split_hub_compute.cpp",
-                        core_ranges=self.hub,
-                        compile_time_args=hub_ct,
-                        runtime_args=hc,
-                        config=hub_compute,
-                    ),
-                ]
-                if NORM:
-                    cr, cw, cc = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-                    for j, c in enumerate(self.cn_coords):
-                        col0 = j * self.NU
-                        cr[c.x][c.y] = [x.buffer_address(), pre_prev.buffer_address(), gamma.buffer_address(), col0, int(j == 0), 0, 1,
-                                        self.E.buffer_address(), j, 2] + cn_xy
-                        cw[c.x][c.y] = [h_out.buffer_address(), col0, j, head.x, head.y, h.x, h.y, int(j == 0), 0, 1]
-                        cw[c.x][c.y] = list(cw[c.x][c.y]) + ([q_out.buffer_address()] if q_out is not None else [])
-                        cc[c.x][c.y] = [int(j == 0)]
-                    kernels += [
-                        ttnn.KernelDescriptor(
-                            kernel_source=f"{_KERNELS}/sk_cn_reader.cpp",
-                            core_ranges=self.cn,
-                            compile_time_args=cn_rd_ct,
-                            runtime_args=cr,
-                            config=ttnn.ReaderConfigDescriptor(),
-                        ),
-                        ttnn.KernelDescriptor(
-                            kernel_source=f"{_KERNELS}/sk_cn_writer.cpp",
-                            core_ranges=self.cn,
-                            compile_time_args=cn_wr_ct,
-                            runtime_args=cw,
-                            config=ttnn.WriterConfigDescriptor(),
-                        ),
-                        ttnn.KernelDescriptor(
-                            kernel_source=f"{_KERNELS}/sk_cn_compute.cpp",
-                            core_ranges=self.cn,
-                            compile_time_args=cn_cp_ct,
-                            runtime_args=cc,
-                            config=cn_compute,
-                        ),
-                    ]
-                sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=self.cores, initial_value=0)]
-                if NORM:
-                    sems.append(ttnn.SemaphoreDescriptor(id=1, core_ranges=self.cores, initial_value=0))
-                    sems.append(ttnn.SemaphoreDescriptor(id=2, core_ranges=self.cores, initial_value=0))
-                prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
-                ref = prog.kernels[3].runtime_args[0][0]
+                rt = pieces.rt(r, col)
+                kernels = []
+                for role in pieces.order():
+                    for risc in ("reader", "writer", "compute"):
+                        name, ct, config = pieces.roles[role][risc]
+                        ra = ttnn.RuntimeArgs()
+                        for (cx, cy), args in rt[role][risc].items():
+                            ra[cx][cy] = list(args)
+                        kernels.append(ttnn.KernelDescriptor(kernel_source=f"{_KERNELS}/{name}.cpp", core_ranges=pieces.roles[role]["cores"],
+                                                             compile_time_args=ct, runtime_args=ra, config=config))
+                sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=self.cores, initial_value=0) for s in pieces.sems]
+                prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=pieces.cbs)
+                ref = prog.kernels[3].runtime_args[0][0]  # the hub reader: the index word, then the connections
+                ref.append(len(rt["hub"]["reader"][(0, 0)]) + 1)
                 for nb_col, has in ((col + 1, col + 1 < self.tp), (col - 1, col > 0)):
                     ref.append(int(has))
                     if has:
@@ -370,13 +354,20 @@ class SkSplit:
                         ref.extend(ttnn.setup_fabric_connection(me, nb, 0, prog, ttnn.CoreCoord(0, 0)))
                 coord = ttnn.MeshCoordinate(r, col)
                 mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
-        if NORM:
-            ttnn.generic_op([x, fn_T, consts, pre, post, comb, pre_prev, gamma, h_out] + ([q_out] if q_out is not None else []), mpd)
-            if q_out is not None:
-                return pre, post, comb, h_out, q_out
-            return pre, post, comb, h_out
-        ttnn.generic_op([x, fn_T, consts, pre, post, comb], mpd)
-        return pre, post, comb
+        ttnn.generic_op(pieces.io, mpd)
+        return pieces.outputs
+
+
+class SplitPieces:
+    """What :meth:`SkSplit._pieces` returns: ``roles[role]`` = {"cores", "reader": (phase name, compile-time list,
+    config), "writer": ..., "compute": ...}; ``rt(r, col)``; ``cbs``; ``sems`` (program semaphore ids); ``io``;
+    ``outputs``."""
+
+    def __init__(self, split, roles, rt, cbs, sems, io, outputs, norm_t):
+        self.split, self.roles, self.rt, self.cbs, self.sems, self.io, self.outputs, self.norm_t = split, roles, rt, cbs, sems, io, outputs, norm_t
+
+    def order(self):
+        return [r for r in ("proj", "hub", "cn") if r in self.roles]
 
 
 def sk_split_for(site, norm=None) -> SkSplit:
