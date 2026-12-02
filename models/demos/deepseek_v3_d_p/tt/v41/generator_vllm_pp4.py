@@ -96,6 +96,7 @@ import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41 import oracle as orc
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41_flash_config import DeepSeekV41FlashConfig as C
 from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import STAGES, PP4Stage, carve_stages, cut_layers
+from models.demos.deepseek_v3_d_p.tests.v41 import pp4_decode
 from models.demos.deepseek_v3_d_p.tests.v41.pp4_decode import StageDecoder
 from models.demos.deepseek_v3_d_p.tests.v41.pp4_pipeline import PP4Pipeline
 from models.demos.deepseek_v3_d_p.tests.v41.weight_cache import weight_cache_dir
@@ -288,7 +289,12 @@ class DeepseekV41PP4ForCausalLM:
                 for s, st in enumerate(pipe.stages)
             ]
             drafter = None
+        if pp4_decode.FABRIC:  # every group's carries as fabric writes, before any step
+            assert not SPEC_K, "V41_PP4_CARRY=fabric: not with the speculative round"
+            gen_fabric = pp4_decode.link_fabric(mesh_device, meshes, groups if GROUPS else [decoders])
         gen = cls(meshes, pipe, decoders, max_batch_size, drafter=drafter)
+        if pp4_decode.FABRIC:
+            gen.fabric = gen_fabric
         if GROUPS:
             gen.dg = DecodeGroups(pipe, groups)
             gen.gfree = [list(range(groups[m][0].num_slots)) for m in range(N_GROUPS)]
@@ -835,12 +841,13 @@ class DeepseekV41PP4ForCausalLM:
         recv, out = None, None
         for s, dec in enumerate(self.decoders):
             if s:
-                for name, buf in dec.inb.items():
+                for name, buf in dec.inb.items() if recv is not None else ():
                     ttnn.copy(recv[name], buf)
                 dec.candidates_in = self.decoders[s - 1].candidates_out
             out = dec.decode(tokens, sampling) if SAMPLE_ON_DEVICE else dec.decode(tokens)
             if s < STAGES - 1:
-                recv = self.pipe.carry_decode(s, dec.outb)
+                # V41_PP4_CARRY=fabric: the steps carry their own crossings
+                recv = None if pp4_decode.FABRIC else self.pipe.carry_decode(s, dec.outb)
         return out
 
     def decode_forward(

@@ -54,7 +54,10 @@ token, the validate skill's full-depth decode check.
 * ``V41_PP4_TRACE_REGION_MB``  the trace region a device (512, the default the test always had)
 * ``V41_PP4_CARRY``  ``turn`` (default) or ``paired``: the microbatch tick's carries one after another (2->3, 1->2,
   0->1), or 2->3 and 0->1 (disjoint stages) started and finished together, then 1->2
-  (pp4_pipeline.PP4Pipeline.carry_decode_together)
+  (pp4_pipeline.PP4Pipeline.carry_decode_together); ``fabric``: no host carry at all, each
+  stage's step writes its crossings into the next stage's in-buffers over the fabric (pp4_decode.link_fabric,
+  tt/v41/sk_carry.py); the result's ``fabric_carry`` holds every carry's status words, and the run fails on a
+  timed-out wait
 * ``V41_PP4_READ``  ``logits`` (default) or ``argmax``: what the last stage's step reads to the host
   (pp4_decode.StageDecoder._logits_to_host); either way the result holds every user's argmax at every step
   (``argmax``), so an argmax-read run is judged against a logits one; the dump needs ``logits``
@@ -105,7 +108,15 @@ from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import (
     release_stages,
     save_json,
 )
-from models.demos.deepseek_v3_d_p.tests.v41.pp4_decode import LAUNCH, READ, READ_AT, StageDecoder
+from models.demos.deepseek_v3_d_p.tests.v41.pp4_decode import (
+    FABRIC,
+    LAUNCH,
+    READ,
+    READ_AT,
+    StageDecoder,
+    fabric_status,
+    link_fabric,
+)
 from models.demos.deepseek_v3_d_p.tests.v41.pp4_pipeline import PP4Pipeline
 from models.demos.deepseek_v3_d_p.tests.v41.test_v41_trace import TRACE_REGION
 from models.demos.deepseek_v3_d_p.tests.v41.weight_cache import weight_cache_dir
@@ -150,7 +161,7 @@ assert SCHEDULE in ("serial", "microbatch"), f"V41_PP4_SCHEDULE must be serial o
 MICRO = int(os.environ.get("V41_PP4_MICROBATCHES", 4))
 WARM = 3  # a microbatch's steps before the overlap: two eager and the capture, one microbatch at a time
 CARRY = os.environ.get("V41_PP4_CARRY", "turn")
-assert CARRY in ("turn", "paired"), f"V41_PP4_CARRY must be turn or paired, not {CARRY!r}"
+assert CARRY in ("turn", "paired", "fabric"), f"V41_PP4_CARRY must be turn, paired or fabric, not {CARRY!r}"
 PREP0 = os.environ.get("V41_PP4_PREP0", "after_read")
 assert PREP0 in ("after_read", "early"), f"V41_PP4_PREP0 must be after_read or early, not {PREP0!r}"
 TICK = os.environ.get("V41_PP4_TICK", "barrier")
@@ -337,6 +348,9 @@ def test_v41_pp4_decode(mesh_device, device_params):
         else:
             groups = [stage_decoders(USERS, None)]
         decs = [d for g in groups for d in g]
+        # V41_PP4_CARRY=fabric: every group's carries as fabric writes, linked before any step
+        carries = link_fabric(mesh_device, meshes, groups) if FABRIC else []
+        result["carry"] = CARRY
         um = groups[0][0].users  # slots a mesh row of one microbatch (USERS when serial)
 
         def user(m: int, slot: int) -> int:
@@ -385,7 +399,7 @@ def test_v41_pp4_decode(mesh_device, device_params):
             w0 = time.perf_counter()
             for s, dec in enumerate(g):
                 if s:
-                    for name, buf in dec.inb.items():
+                    for name, buf in dec.inb.items() if recv is not None else ():
                         ttnn.copy(recv[name], buf)
                     dec.candidates_in = g[s - 1].candidates_out
                 ttnn.synchronize_device(meshes[s])
@@ -398,7 +412,7 @@ def test_v41_pp4_decode(mesh_device, device_params):
                 _drain([meshes[s]])
                 if s < STAGES - 1:
                     t0 = time.perf_counter()
-                    recv = pipe.carry_decode(s, dec.outb)
+                    recv = None if FABRIC else pipe.carry_decode(s, dec.outb)
                     ttnn.synchronize_device(meshes[s + 1])
                     hand_s.append(time.perf_counter() - t0)
                     _drain([meshes[s], meshes[s + 1]])
@@ -521,6 +535,9 @@ def test_v41_pp4_decode(mesh_device, device_params):
             result["crossing_checks"] = len(pipe.crossing_checks)
             result["crossing_checks_with_list"] = sum("cand" in rec for rec in pipe.crossing_checks)
             result["crossing_check_last"] = pipe.crossing_checks[-1]
+        if carries:
+            result["fabric_carry"] = fabric_status(carries)
+            logger.info(f"V41_PP4_CARRY=fabric status: {result['fabric_carry']}")
         logger.info(
             "V41_PP4_DECODE_RESULT "
             + json.dumps(
@@ -530,6 +547,7 @@ def test_v41_pp4_decode(mesh_device, device_params):
         if OUT:
             save_json(OUT, result)
         assert FREE or result["book_top1"] >= 0.9, result["book_top1"]  # free-running streams leave the text
+        assert not carries or result["fabric_carry"]["ok"], result["fabric_carry"]
         if CHECK:
             assert result["pool_replica_all_equal"], result["pool_replica_checks"]
     except BaseException:
@@ -569,7 +587,7 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
             w0 = time.perf_counter()
             for s, dec in enumerate(g):
                 if s:
-                    for name, buf in dec.inb.items():
+                    for name, buf in dec.inb.items() if recv is not None else ():
                         ttnn.copy(recv[name], buf)
                     dec.candidates_in = g[s - 1].candidates_out
                 ttnn.synchronize_device(meshes[s])
@@ -581,7 +599,7 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
                 last.append(_last(dec))
                 if s < STAGES - 1:
                     t0 = time.perf_counter()
-                    recv = pipe.carry_decode(s, dec.outb)
+                    recv = None if FABRIC else pipe.carry_decode(s, dec.outb)
                     ttnn.synchronize_device(meshes[s + 1])
                     hand_s.append(time.perf_counter() - t0)
             for slot, lg in out.items():
@@ -616,6 +634,7 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
     ahead = set()  # V41_PP4_LAUNCH=ahead: the stages whose step of this tick the last tick launched
     if LAUNCH == "ahead":
         assert TICK == "queued", "V41_PP4_LAUNCH=ahead needs V41_PP4_TICK=queued"
+    assert not FABRIC or TICK == "queued", "V41_PP4_CARRY=fabric needs V41_PP4_TICK=queued (no host carry rounds)"
     start = time.perf_counter()
     for k in range(n_ticks):
         k0 = time.perf_counter()
@@ -635,10 +654,10 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
         carry, carries0, carries_s = [None] * (STAGES - 1), time.perf_counter(), None
         carry_parts = [None] * (STAGES - 1)  # V41_DECODE_INPUT_TIMING=1: each boundary's pairs and copies, ms
 
-        def land(b: int, recv: dict) -> None:
+        def land(b: int, recv: dict | None) -> None:
             m, _ = busy[b]
             nxt_dec = groups[m][b + 1]
-            for name, buf in nxt_dec.inb.items():
+            for name, buf in nxt_dec.inb.items() if recv is not None else ():
                 ttnn.copy(recv[name], buf)
             nxt_dec.candidates_in = groups[m][b].candidates_out
 
@@ -649,7 +668,7 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
             for b in reversed(range(STAGES - 1)):
                 if b in busy:
                     c0 = time.perf_counter()
-                    got = pipe.carry_decode(b, groups[busy[b][0]][b].outb, drain=False)
+                    got = None if FABRIC else pipe.carry_decode(b, groups[busy[b][0]][b].outb, drain=False)
                     c1 = time.perf_counter()
                     land(b, got)
                     carry[b] = round(time.perf_counter() - c0, 4)
@@ -739,11 +758,23 @@ def run_microbatches(groups: list, pipe, meshes: list, text, user, outs: dict, r
     result["overlap_s"] = round(time.perf_counter() - start, 4)
     if SKA_STAGE_TIME and SCHEDULE == "microbatch":
         stage_dev = []
+        if FABRIC:
+            # V41_PP4_CARRY=fabric: a stage's step waits for its in-buffers and its send for the next stage's credit,
+            # so the four replays run in pipeline order, each alone and synchronized (each with its carry's programs)
+            ftimes = [[] for _ in groups[0]]
+            for mesh in meshes:
+                ttnn.synchronize_device(mesh)
+            for _ in range(SKA_STAGE_TIME):
+                for s_i, dec in enumerate(groups[0]):
+                    t0 = time.perf_counter()
+                    dec.captures[dec.prepared_variant].controller.replay(blocking=False)
+                    ttnn.synchronize_device(dec.mesh_device)
+                    ftimes[s_i].append(time.perf_counter() - t0)
         for s_i, dec in enumerate(groups[0]):
             cap = dec.captures[dec.prepared_variant]
             ttnn.synchronize_device(dec.mesh_device)
-            times = []
-            for _ in range(SKA_STAGE_TIME):
+            times = ftimes[s_i] if FABRIC else []
+            for _ in range(0 if FABRIC else SKA_STAGE_TIME):
                 t0 = time.perf_counter()
                 cap.controller.replay(blocking=False)
                 ttnn.synchronize_device(dec.mesh_device)

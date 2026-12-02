@@ -109,6 +109,15 @@ READ_AT = os.environ.get("V41_PP4_READ_AT", "finish")
 LAUNCH = os.environ.get("V41_PP4_LAUNCH", "tick")
 assert LAUNCH in ("tick", "ahead"), f"V41_PP4_LAUNCH must be tick or ahead, not {LAUNCH!r}"
 assert READ_AT in ("finish", "launch"), f"V41_PP4_READ_AT must be finish or launch, not {READ_AT!r}"
+# V41_PP4_CARRY=fabric: every decode carry b -> b+1 is written by stage b's step over the fabric
+# straight into the same group's in-buffers on stage b+1 (tt/v41/sk_carry.py, ``link_fabric``): the send is the step's
+# last program, the receiver's wait its first and the credit back after its layers, so a captured step carries its
+# own crossings and the host issues nothing for them (no socket pair, no copy). The harness's ``turn`` / ``paired``
+# (its own reading of the variable) are the socket carries. V41_PP4_CARRY_CORES: the sender's cores (and fabric
+# links) a chip, default 2.
+CARRY = os.environ.get("V41_PP4_CARRY", "turn")
+FABRIC = CARRY == "fabric"
+CARRY_CORES = int(os.environ.get("V41_PP4_CARRY_CORES", "2"))
 # V41_PP4_STAGE_MASKS: ``read`` builds a
 # stage step's per-ratio index masks lazily, the first time an index source reads one (``bd._LazyMasks``); ``all``
 # (the default) builds every ratio's mask the stage's pool holds, as before. The declared V41_DECODE_STAGE_MASKS=read
@@ -182,6 +191,39 @@ def _sk_count_line(stage, layer, graph) -> str:
 assert STAGE_MASKS in ("all", "read"), f"V41_PP4_STAGE_MASKS must be all or read, not {STAGE_MASKS!r}"
 
 
+def link_fabric(parent, meshes, groups: list) -> list:
+    """V41_PP4_CARRY=fabric: a FabricCarry (tt/v41/sk_carry.py) for every boundary of every group, ``groups[m][s]``
+    group m's StageDecoder on stage s, made before any of their steps (the global semaphores before any capture)
+    -> the carries. Each group's stage b sends its out-buffers into the same group's stage b + 1 in-buffers."""
+    from loguru import logger
+
+    from models.demos.deepseek_v3_d_p.tt.v41.sk_carry import FabricCarry
+
+    assert FABRIC, "link_fabric: V41_PP4_CARRY is not fabric"
+    carries = []
+    for g in groups:
+        for b in range(len(g) - 1):
+            assert g[b].fabric_out is None and g[b + 1].fabric_in is None, "link_fabric: linked twice"
+            fc = FabricCarry(parent, meshes, b, g[b].outb, g[b + 1].inb, ncores=CARRY_CORES)
+            g[b].fabric_out, g[b + 1].fabric_in = fc, fc
+            carries.append(fc)
+    logger.info(
+        f"V41_PP4_CARRY=fabric: {len(carries)} carries ({len(groups)} groups); "
+        + "; ".join(fc.describe() for fc in carries[: len(groups[0]) - 1])
+    )
+    return carries
+
+
+def fabric_status(carries: list) -> dict:
+    """Every FabricCarry's status words -> {"ok": bool, "bad": [(group-major index, status)]}."""
+    bad = []
+    for i, fc in enumerate(carries):
+        st = fc.check()
+        if not st["ok"]:
+            bad.append((i, st))
+    return {"ok": not bad, "carries": len(carries), "bad": bad}
+
+
 def _empty(candidates) -> bool:
     if candidates is None:
         return True
@@ -233,6 +275,9 @@ class StageDecoder(TtV41BatchDecoder):
         self.plan_in, self.plan_out = plan_in, plan_out
         self.stepping = False
         self.candidates_out = None
+        # V41_PP4_CARRY=fabric: the FabricCarry into this stage's in-buffers and out of its out-buffers (link_fabric)
+        self.fabric_in = None
+        self.fabric_out = None
         # whether this pool's candidate source publishes a real list at every step (its score is a slot's cap + 32
         # rows wide, TtV41BatchDecoder._index): decided by the pool, the same on every stage (one max_seq)
         src = C.CANDIDATE_SOURCE_LAYER
@@ -474,6 +519,8 @@ class StageDecoder(TtV41BatchDecoder):
             x = mhc_expand(ttnn.typecast(h, ttnn.float32), self.config.HC_MULT)
             pre = self.pre_mix
         else:
+            if self.fabric_in is not None:  # V41_PP4_CARRY=fabric: the in-buffers have landed
+                self.fabric_in.wait()
             x = ttnn.clone(self.inb["x"])
             pre = ttnn.slice(self.inb["pre"], [0, 0, 0, 0], [1, 1, ROWS, C.HC_MULT])
             # the external sources' rows of this step, into this stage's pool with its own slot geometry
@@ -528,6 +575,8 @@ class StageDecoder(TtV41BatchDecoder):
                 self._sk_counted = True
         finally:
             self.stepping = False
+        if self.fabric_in is not None:  # every read of the in-buffers is behind: the sender may overwrite them
+            self.fabric_in.credit()
         if not self.is_last:
             ttnn.copy(x, self.outb["x"])
             ttnn.copy(ttnn.pad(pre, [(0, 0), (0, 0), (0, 0), (0, ttnn.TILE_SIZE - C.HC_MULT)], 0.0), self.outb["pre"])
@@ -547,6 +596,8 @@ class StageDecoder(TtV41BatchDecoder):
                         row = ids if int(ids.shape[2]) == 1 else ttnn.slice(ids, [0, 0, u, 0], [1, 1, u + 1, k])
                         ttnn.experimental.slice_write(row, out, [0, 0, u, 0], [1, 1, u + 1, k], [1, 1, 1, 1])
             self.candidates_out = candidates
+            if self.fabric_out is not None:  # V41_PP4_CARRY=fabric: the out-buffers into the next stage's in-buffers
+                self.fabric_out.send()
             return ttnn.clone(self.dummy)
         final = ttnn.typecast(model.blocks[-1].residual.final_collapse(x, pre), ttnn.bfloat16)
         logits, _ = model.head(final, 0)

@@ -149,10 +149,11 @@ class DecodeGroups:
         for b in reversed(range(STAGES - 1)):
             if b in busy:
                 g = busy[b].group
-                recv = self.pipe.carry_decode(b, self.groups[g][b].outb, drain=False)
                 nxt = self.groups[g][b + 1]
-                for name, buf in nxt.inb.items():
-                    ttnn.copy(recv[name], buf)
+                if not pp4_decode.FABRIC:  # V41_PP4_CARRY=fabric: the steps carry their own crossings
+                    recv = self.pipe.carry_decode(b, self.groups[g][b].outb, drain=False)
+                    for name, buf in nxt.inb.items():
+                        ttnn.copy(recv[name], buf)
                 nxt.candidates_in = self.groups[g][b].candidates_out
         t3 = time.perf_counter()
         self.at = [None] + [busy.get(s - 1) for s in range(1, STAGES)]
@@ -250,10 +251,10 @@ class DecodeGroups:
             g = self.groups[m]
             for s, dec in enumerate(g):
                 if s:
-                    for name, buf in dec.inb.items():
+                    for name, buf in dec.inb.items() if recv is not None else ():
                         ttnn.copy(recv[name], buf)
                     dec.candidates_in = g[s - 1].candidates_out
                 out = dec.decode(tokens, sampling if s == STAGES - 1 else None)
                 if s < STAGES - 1:
-                    recv = self.pipe.carry_decode(s, dec.outb)
+                    recv = None if pp4_decode.FABRIC else self.pipe.carry_decode(s, dec.outb)
             return out
