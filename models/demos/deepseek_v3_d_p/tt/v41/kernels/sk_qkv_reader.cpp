@@ -23,7 +23,10 @@
 //
 // compile_time_args = [cb_x, cb_w, cb_xb, cb_sum, cb_ones, cb_r, cb_g, cb_scaler, cb_a, cb_info, cb_recv, cb_hdr,
 //                      cb_rout, KT, KB, NA, NK, NQ, BLK, RING, GRID_N, X_SENDERS, X_TILE, W_TILE, TP, NP, PAYLOAD,
-//                      WQB_LATE, TIMER_ADDR, TensorAccessorArgs(x, wa, wk, wb, gq, gk)...]
+//                      WQB_LATE, TIMER_ADDR, TensorAccessorArgs(x, wa, wk, wb, gq, gk)..., KVW, cb_cos, cb_sin,
+//                      cb_trans, TensorAccessorArgs(cos, sin, trans)...]
+// KVW (V41_SK_ATTN=...,kvw): the kv owners of the last two columns (the
+// RoPE dims) read their cos / sin tile and the rotation tile; their addresses follow the units.
 // runtime args      = [x, wa, wk, wb, gq, gk addresses, is_hub, hub_nx, hub_ny, gx0, gy0, gx1, gy1, x_sender, x_first,
 //                      x_count, p (0xFFFF: none), my_pos, gsem_ready, gsem_rx, my_nx, my_ny, (has, chip, mesh, e, w,
 //                      n, s) forward and backward, n_q, j * n_q, fabric connection args (hub only)]
@@ -101,6 +104,13 @@ void kernel_main() {
     constexpr auto wb_args = TensorAccessorArgs<wk_args.next_compile_time_args_offset()>();
     constexpr auto gq_args = TensorAccessorArgs<wb_args.next_compile_time_args_offset()>();
     constexpr auto gk_args = TensorAccessorArgs<gq_args.next_compile_time_args_offset()>();
+    constexpr uint32_t KVW = get_compile_time_arg_val(gk_args.next_compile_time_args_offset());
+    constexpr uint32_t cb_cos = get_compile_time_arg_val(gk_args.next_compile_time_args_offset() + 1);
+    constexpr uint32_t cb_sin = get_compile_time_arg_val(gk_args.next_compile_time_args_offset() + 2);
+    constexpr uint32_t cb_trans = get_compile_time_arg_val(gk_args.next_compile_time_args_offset() + 3);
+    constexpr auto cos_args = TensorAccessorArgs<gk_args.next_compile_time_args_offset() + 4>();
+    constexpr auto sin_args = TensorAccessorArgs<cos_args.next_compile_time_args_offset()>();
+    constexpr auto tr_args = TensorAccessorArgs<sin_args.next_compile_time_args_offset()>();
     constexpr uint32_t NBK = KT / BLK, NBB = KB / BLK;
     constexpr uint32_t F_TILE = 4096;
     static_assert(KT % BLK == 0 && KB % BLK == 0, "the blocks must tile K");
@@ -181,6 +191,22 @@ void kernel_main() {
         gbuf.reserve_back(1);
         const uint64_t src = p < NA ? gq.get_noc_addr(p) : gk.get_noc_addr(p - NA);
         noc_async_read(src, gbuf.get_write_ptr(), X_TILE);
+    }
+    const bool roped = KVW && owner && p >= NA && p - NA >= NK - 2;  // a kv owner of a RoPE column
+    if constexpr (KVW) {
+        if (roped) {  // its cos / sin tile (column p - NA - (NK - 2) of the rows) and the rotation, on trid 3
+            const uint32_t a = NQ_ARG + 1 + n_q;
+            const auto cs = TensorAccessor(cos_args, get_arg_val<uint32_t>(a), X_TILE);
+            const auto sn = TensorAccessor(sin_args, get_arg_val<uint32_t>(a + 1), X_TILE);
+            const auto tr = TensorAccessor(tr_args, get_arg_val<uint32_t>(a + 2), X_TILE);
+            DataflowBuffer cbuf(cb_cos), sbuf(cb_sin), tbuf(cb_trans);
+            cbuf.reserve_back(1);
+            sbuf.reserve_back(1);
+            tbuf.reserve_back(1);
+            noc_async_read(cs.get_noc_addr(p - NA - (NK - 2)), cbuf.get_write_ptr(), X_TILE);
+            noc_async_read(sn.get_noc_addr(p - NA - (NK - 2)), sbuf.get_write_ptr(), X_TILE);
+            noc_async_read(tr.get_noc_addr(0), tbuf.get_write_ptr(), X_TILE);
+        }
     }
 
     {  // the ones tile (bf16 1.0 everywhere) and the QDQ reduce scaler (1.0 in each face's first row)
@@ -284,6 +310,13 @@ void kernel_main() {
         wbuf.push_back(NBK * BLK);
         noc_async_read_barrier_with_trid(3);
         gbuf.push_back(1);
+        if constexpr (KVW) {
+            if (roped) {
+                DataflowBuffer(cb_cos).push_back(1);
+                DataflowBuffer(cb_sin).push_back(1);
+                DataflowBuffer(cb_trans).push_back(1);
+            }
+        }
     }
 
     // phase 2: the all-reduce

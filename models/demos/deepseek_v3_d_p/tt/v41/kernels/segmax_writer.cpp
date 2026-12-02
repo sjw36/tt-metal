@@ -21,7 +21,8 @@
 //
 // compile_time_args = [cb_out, cb_pin, SEG, BLOCK, OUT_WIDTH, VALID_OUT, PIN_ROWS, TensorAccessorArgs(out)...,
 //                      TensorAccessorArgs(pin)...]
-// runtime args      = [dst_addr, row_start, row_count, chunks_per_row, pin_addr, pin_base, pin_mask, bound]
+// runtime args      = [dst_addr, row_start, row_count, chunk_count, pin_addr, pin_base, pin_mask, bound,
+//                      chunk_first]   (this core's chunks of each of its rows: V41_SK_ATTN=...,isplit)
 
 #include <cstdint>
 
@@ -37,6 +38,7 @@ void kernel_main() {
     const uint32_t pin_base = get_arg_val<uint32_t>(5);
     const uint32_t pin_mask = get_arg_val<uint32_t>(6);
     const uint32_t bound = get_arg_val<uint32_t>(7);
+    const uint32_t chunk_first = get_arg_val<uint32_t>(8);
 
     constexpr uint32_t cb_out = get_compile_time_arg_val(0);
     constexpr uint32_t cb_pin = get_compile_time_arg_val(1);
@@ -78,7 +80,7 @@ void kernel_main() {
         const uint32_t e = (pin_base + q) & pin_mask;
         const uint32_t pin_col = (q != SENTINEL || PIN_ROWS == 0) && e / SEG < VALID_OUT ? e / SEG : NO_PIN;
         const uint64_t row_addr = out.get_noc_addr(row, 0);
-        for (uint32_t c = 0; c < chunks; ++c) {
+        for (uint32_t c = chunk_first; c < chunk_first + chunks; ++c) {
             const uint32_t first = c * OUT_PER_CHUNK;
             res.wait_front(RESULTS);
             // the buffer written two chunks ago must have left L1

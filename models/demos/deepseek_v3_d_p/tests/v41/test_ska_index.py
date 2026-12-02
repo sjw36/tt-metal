@@ -322,3 +322,113 @@ def test_ska_imask(mesh_device, device_params):
             ttnn.deallocate(s)
     logger.info("V41_SKA_IMASK " + json.dumps(result))
     assert all(not v for v in result.values()), result
+
+
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize("mesh_device, device_params", galaxy_meshes(trace_region_size=64 * 1024 * 1024), indirect=True)
+def test_ska_irows(mesh_device, device_params):
+    """``V41_SK_ATTN=...,irows``: L20's batched, unmasked selection (``select_source_users`` with
+    ``bounded``, 266,272 columns, superblocks) on the live users' rows alone against the 32-row form, word for word
+    on every live row (the top-k and the published block ids), at 4 users (64K, mixed) and 1 user (4 a rank); and the
+    traced time of the selection's parts on each form at 64K: the row build (slices and concat), the superblock
+    ``segment_max``, the whole ``select``; each with ``isplit`` (``segment_max``'s chunks of a row dealt over cores) as
+    well, its maxima and selection against the unsplit ones word for word."""
+    from models.demos.deepseek_v3_d_p.reference.deepseek_v41_flash_config import DeepSeekV41FlashConfig
+    from models.demos.deepseek_v3_d_p.tt.v41.batch_decode import select_source_users
+    from models.demos.deepseek_v3_d_p.tt.v41.indexer import SUPERBLOCK, DecodePins, TtV41Indexer
+    from models.demos.deepseek_v3_d_p.tt.v41 import indexer_kernels as ik
+    from models.demos.deepseek_v3_d_p.tt.v41.indexer_kernels import segment_max
+
+    sub = mesh_device.create_submesh(ttnn.MeshShape(2, 4), ttnn.MeshCoordinate(0, 0))
+    rep = ttnn.ReplicateTensorToMesh(sub)
+    result = {}
+    width, rows = 266272, 32
+    stub = TtV41Indexer.__new__(TtV41Indexer)
+    stub.config, stub.is_candidate_source, stub.uses_candidates = DeepSeekV41FlashConfig, True, False
+    stub.mesh_device, stub._split_consts = sub, {}
+    g = torch.Generator().manual_seed(331)
+    host = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0]).to(torch.int64)
+    for case, visible in (("64k", (65539, 65000, 66000, 65539)), ("mixed", (65539, 1023, 9000, 266240)), ("one", (65539,))):
+        users = len(visible)
+        scores = []
+        for u in range(users):
+            s = torch.randint(0, 256, (1, 1, rows, width), generator=g).float() / 64 - 2.0
+            s[..., visible[u] :] = 50.0  # unwritten past the bound
+            scores.append(
+                ttnn.from_torch(
+                    s.to(torch.bfloat16), device=sub, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep,
+                )
+            )
+        newest = [v - 1 for v in visible] + [0xFFFFFFFF] * (rows - users)
+        page = ttnn.from_torch(
+            torch.tensor(newest, dtype=torch.int64).view(1, 1, 1, rows).to(torch.int32), device=sub,
+            dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep,
+        )
+        pins = DecodePins(page)
+        outs = {}
+        for live in (False, True):
+            copies = [ttnn.clone(s) for s in scores]
+            topk, blocks = select_source_users(stub, copies, None, pins, 512, True, True, live_only=live)
+            outs[live] = (host(topk)[0, 0, :users], host(blocks.ids)[0, 0, :users])
+            result[f"irows_{case}_live{int(live)}_shapes"] = [list(topk.shape), list(blocks.ids.shape)]
+        result[f"irows_{case}_topk_rows_differ"] = [
+            u for u in range(users) if not torch.equal(outs[False][0][u], outs[True][0][u])
+        ]
+        result[f"irows_{case}_ids_rows_differ"] = [
+            u for u in range(users) if not torch.equal(outs[False][1][u], outs[True][1][u])
+        ]
+        logger.info(f"irows {case}: {result}")
+        if case == "64k":
+            calls, replays = 4, 10
+
+            def build(n):
+                parts = [ttnn.slice(s, [0, 0, u, 0], [1, 1, u + 1, width]) for u, s in enumerate(scores)]
+                if n > users:
+                    parts.append(ttnn.slice(scores[-1], [0, 0, users, 0], [1, 1, n, width]))
+                out = ttnn.concat(parts, dim=2)
+                for p in parts:
+                    ttnn.deallocate(p)
+                return out
+
+            def select(score):
+                topk, blocks = stub.select(score, pins, 0, 512, None, bounded=True, seg_bound=True)
+                ttnn.deallocate(blocks.ids)
+                return topk
+
+            for n in (rows, users):
+                score = build(n)
+                pin, base = pins.pin(0)
+                result[f"time_{n}rows_build_us"] = _trace_us(sub, lambda: build(n), calls, replays)
+                for split in (False, True):
+                    tag = f"{n}rows{'_split' if split else ''}"
+                    seg = lambda: segment_max(score, SUPERBLOCK, pin, base, 0xFFFFFFFF, bound=True, split=split)
+                    result[f"time_{tag}_segmax_sb_us"] = _trace_us(sub, seg, calls, replays)
+                    ik.SEGMAX_SPLIT = split
+                    result[f"time_{tag}_select_us"] = _trace_us(sub, lambda: select(score), calls, replays)
+                    topk, blocks = stub.select(score, pins, 0, 512, None, bounded=True, seg_bound=True)
+                    got = (host(topk)[0, 0, :users], host(blocks.ids)[0, 0, :users])
+                    m = host(segment_max(score, SUPERBLOCK, pin, base, 0xFFFFFFFF, bound=True, split=split))
+                    ik.SEGMAX_SPLIT = False
+                    if not split:
+                        ref, ref_m = got, m
+                    else:
+                        result[f"isplit_{n}rows_segmax_rows_differ"] = [
+                            r for r in range(n) if not torch.equal(m[0, 0, r], ref_m[0, 0, r])
+                        ]
+                        result[f"isplit_{n}rows_topk_rows_differ"] = [
+                            u for u in range(users) if not torch.equal(got[0][u], ref[0][u])
+                        ]
+                        result[f"isplit_{n}rows_ids_rows_differ"] = [
+                            u for u in range(users) if not torch.equal(got[1][u], ref[1][u])
+                        ]
+                logger.info(f"irows times {n} rows: {result}")
+                ttnn.deallocate(score)
+        for s in scores:
+            ttnn.deallocate(s)
+    logger.info("V41_SKA_IROWS " + json.dumps(result))
+    out = os.environ.get("V41_SKA_OUT")
+    if out:
+        with open(out, "w") as f:
+            json.dump(result, f, indent=1)
+    assert all(not v for k, v in result.items() if k.endswith("_differ")), result

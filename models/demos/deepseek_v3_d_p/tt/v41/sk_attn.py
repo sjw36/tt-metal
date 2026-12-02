@@ -39,11 +39,20 @@ SK_ATTN = frozenset(p for p in os.environ.get("V41_SK_ATTN", "").split(",") if p
 # itopk: read by batch_decode._index (tt/v41/ska_index.py)
 # iscore: read by batch_decode._index (ska_index.score_rr)
 # imask: read by batch_decode._index (select_source_users)
-assert SK_ATTN <= {"qkv", "o", "itopk", "iscore", "imask"}, SK_ATTN
+# kvw: SkQKV's KV-row epilogue, read by batch_decode._attention
+# irows: L20's selection on the live rows, read by batch_decode._index
+# isplit: segment_max's chunks dealt over cores (indexer_kernels)
+assert SK_ATTN <= {"qkv", "o", "itopk", "iscore", "imask", "kvw", "irows", "isplit"}, SK_ATTN
 _KERNELS = "models/demos/deepseek_v3_d_p/tt/v41/kernels"
 _TILE = 32
 X_TILE, W_TILE, F_TILE = 2048, 1088, 4096  # bf16, bfp8, fp32 tiles
+SENTINEL = 0xFFFFFFFF  # pool.py's: a ring index that writes nothing
 NONE = 0xFFFF
+# kvw's RoPE roundings, "<products>,<sum>": 0 none (the packer's), 1
+# nearest even, 2 truncate, 3 half away (kernels/ska_round.hpp); products 4: rotary_embedding_llama's own HiFi4
+# bf16-DST product, fitted, computed in the SFPU; a kvw dict's "rnd" overrides it (the probe's)
+KVW_RND = tuple(int(v) for v in os.environ.get("V41_SKA_KVW_RND", "0,0").split(","))
+assert len(KVW_RND) == 2 and 0 <= KVW_RND[0] <= 4 and 0 <= KVW_RND[1] <= 3, KVW_RND
 _GSEMS = {}  # mesh id -> (gsem_ready, gsem_rx): made once, before any capture, shared by every SkQKV of the mesh
 
 
@@ -131,7 +140,33 @@ class SkQKV:
         n = self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
         return n, int(n.chip_id), int(n.mesh_id)
 
-    def __call__(self, xq):
+    def _kvw(self, kvw):
+        """Checks ``kvw`` (``V41_SK_ATTN=...,kvw``): a dict of ``cos``,
+        ``sin`` (the step's RoPE rows, ``[1, 1, 32, 64]`` bf16 tiles, row u user u's), ``trans`` (the 32 x 32
+        rotation), ``pool`` (the layer's BFP8_ROWS KV tensor), ``ring`` (``[1, 1, 1, n]`` uint32, user u's ring
+        slot or the sentinel), ``dst_base``, ``stride``, ``users``. Row ``u < users`` of the normed kv is then RoPE'd
+        (its last 64 dims), FP8 QDQ'd, packed bfloat8_b and written to pool row ``dst_base + u * stride + ring[u]``,
+        as ``batch_decode._attention``'s ``_rope``, ``fp8_qdq``, ``to_bfp8_rows``, ``scatter_rows`` do. Every step is
+        row-local (the RoPE, the QDQ's 32-dim groups, the 16-dim exponent groups): a live row's write does not read
+        another row, and rows at or past ``users`` are not written."""
+        assert self.NK == 16, self.NK  # a 512-wide kv row: one exponent byte per owner a face row
+        for k in ("cos", "sin"):
+            t = kvw[k]
+            assert t.dtype == ttnn.bfloat16 and t.layout == ttnn.TILE_LAYOUT, (k, t.dtype, t.layout)
+            assert tuple(int(d) for d in t.padded_shape) == (1, 1, _TILE, 2 * _TILE), (k, tuple(t.padded_shape))
+        tr = kvw["trans"]
+        assert tr.dtype == ttnn.bfloat16 and tuple(int(d) for d in tr.padded_shape)[-2:] == (_TILE, _TILE)
+        pool, ring = kvw["pool"], kvw["ring"]
+        assert pool.dtype == ttnn.bfloat8_b and pool.layout == ttnn.TILE_LAYOUT and int(pool.shape[3]) == _TILE
+        assert ring.dtype == ttnn.uint32 and ring.layout == ttnn.ROW_MAJOR_LAYOUT and int(ring.shape[2]) == 1
+        users = int(kvw["users"])
+        assert 0 < users <= min(_TILE, int(ring.shape[3])), (users, tuple(ring.shape))
+        for t in (pool, ring, kvw["cos"], kvw["sin"], tr):
+            mc = t.memory_config()
+            assert mc.buffer_type == ttnn.BufferType.DRAM and not mc.is_sharded(), mc
+        return users
+
+    def __call__(self, xq, kvw=None):
         assert xq.dtype == ttnn.bfloat16 and xq.layout == ttnn.TILE_LAYOUT, (xq.dtype, xq.layout)
         assert tuple(int(d) for d in xq.padded_shape) == (1, 1, _TILE, self.KT * _TILE), xq.padded_shape
         assert not xq.memory_config().is_sharded()
@@ -140,12 +175,19 @@ class SkQKV:
         )
         qr, kv, q = alloc(self.NA), alloc(self.NK), alloc(self.NQ)
         wa, wk, wb = self.ws
+        KVW = int(kvw is not None)
+        users = self._kvw(kvw) if KVW else 0
+        rnd = tuple(kvw.get("rnd", KVW_RND)) if KVW else (0, 0)
+        assert len(rnd) == 2 and 0 <= rnd[0] <= 4 and 0 <= rnd[1] <= 3, rnd
+        k_in = (kvw["cos"], kvw["sin"], kvw["trans"]) if KVW else (xq, xq, xq)
+        k_out = (kvw["pool"], kvw["ring"]) if KVW else (xq, xq)
         gq, gk = self.gs
         # all-core CBs first (so their addresses are the same on every core), the hub's last
         cb_x, cb_w, cb_xb, cb_sum, cb_ones, cb_r, cb_g, cb_scaler, cb_a, cb_info = 0, 1, 2, 3, 4, 5, 6, 7, 8, 9
         cb_t32, cb_z, cb_abs, cb_scale, cb_sbc, cb_nn = 10, 11, 12, 13, 14, 15
         cb_part, cb_y, cb_stat, cb_n, cb_q8, cb_rout, cb_qo = 16, 17, 18, 19, 20, 21, 22
         cb_recv, cb_hdr = 23, 24
+        cb_cos, cb_sin, cb_trans, cb_rot, cb_sini, cb_cosi, cb_nr, cb_k8, cb_ring, cb_exp, cb_line = range(25, 36)
         gready = ttnn.get_global_semaphore_address(self.gsem_ready)
         grx = ttnn.get_global_semaphore_address(self.gsem_rx)
         h = self.noc[0]
@@ -157,13 +199,20 @@ class SkQKV:
         )
         for t in (xq, wa, wk, wb, gq, gk):
             ct_reader += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_reader += [KVW, cb_cos, cb_sin, cb_trans]
+        for t in k_in:
+            ct_reader += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ct_writer = [cb_part, cb_stat, cb_n, cb_q8, cb_qo, cb_a, cb_xb, cb_info, X_TILE, self.NA, self.NP, self.tp]
         for t in (qr, kv, q):
+            ct_writer += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_writer += [KVW, cb_k8, cb_ring, cb_exp, cb_line, self.NK, W_TILE]
+        for t in k_out:
             ct_writer += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ct_compute = [cb_x, cb_w, cb_xb, cb_sum, cb_ones, cb_r, cb_g, cb_scaler, cb_a, cb_t32, cb_z, cb_abs]
         ct_compute += [cb_scale, cb_sbc, cb_nn, cb_part, cb_y, cb_stat, cb_n, cb_q8, cb_rout, cb_qo]
         ct_compute += [self.KT, self.KB, self.BLK, self.NA, _f32(self.eps), _f32(1.0 / (self.NA * _TILE))]
         ct_compute += [_f32(1.0 / (self.NK * _TILE))]
+        ct_compute += [KVW, self.NK, cb_cos, cb_sin, cb_trans, cb_rot, cb_sini, cb_cosi, cb_nr, cb_k8, rnd[0], rnd[1]]
         addrs = [xq.buffer_address(), wa.buffer_address(), wk.buffer_address(), wb.buffer_address()]
         addrs += [gq.buffer_address(), gk.buffer_address()]
 
@@ -201,6 +250,19 @@ class SkQKV:
             cb(cb_recv, bf, self.tp * self.NP, X_TILE, self.hub),
             cb(cb_hdr, ttnn.uint32, 3, 256, self.hub),
         ]
+        if KVW:
+            cbs += [cb(i, bf, 1, X_TILE) for i in (cb_cos, cb_sin, cb_trans, cb_rot, cb_sini, cb_cosi, cb_nr)]
+            ring_bytes = (int(kvw["ring"].shape[3]) * 4 + 63) // 64 * 64
+            cbs += [
+                cb(cb_k8, ttnn.bfloat8_b, 1, W_TILE),
+                cb(cb_ring, ttnn.uint32, 1, ring_bytes),
+                cb(cb_exp, ttnn.uint32, 1, self.NK * 64),  # the gatherer's: each kv owner's 64 exponent bytes
+                cb(cb_line, ttnn.uint32, 1, _TILE * 32),  # the gatherer's: each user's 32 exponent bytes
+            ]
+            gath = self.noc[1 + self.NA]  # the kv owner of column 0
+            k_rd = [t.buffer_address() for t in k_in]
+            k_wr = [kvw["pool"].buffer_address(), kvw["ring"].buffer_address(), int(kvw["dst_base"])]
+            k_wr += [int(kvw["stride"]), users, gath.x, gath.y, ring_bytes]
         mpd = ttnn.MeshProgramDescriptor()
         for r in range(self.rows):
             for col in range(self.cols):
@@ -230,10 +292,11 @@ class SkQKV:
                         + peers
                         + [len(units)]
                         + units
+                        + (k_rd if KVW and p != NONE and p >= self.NA else [])  # never the hub's (fabric args follow)
                     )
                     wr[cx][cy] = [qr.buffer_address(), kv.buffer_address(), q.buffer_address(), h.x, h.y, p, pos] + [
                         len(units)
-                    ] + units
+                    ] + units + (k_wr if KVW else [])
                     cm[cx][cy] = [int(i == 0), p, len(units)]
                 kernels = [
                     ttnn.KernelDescriptor(
@@ -258,7 +321,7 @@ class SkQKV:
                         config=self.compute,
                     ),
                 ]
-                sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=self.cores, initial_value=0) for s in range(5)]
+                sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=self.cores, initial_value=0) for s in range(5 + KVW)]
                 prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
                 ref = prog.kernels[0].runtime_args[0][0]
                 for nb_col, has in ((col + 1, pos + 1 < self.tp), (col - 1, pos > 0)):
@@ -268,7 +331,8 @@ class SkQKV:
                         ref.extend(ttnn.setup_fabric_connection(me, nb, 0, prog, ttnn.CoreCoord(0, 0)))
                 coord = ttnn.MeshCoordinate(r, col)
                 mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
-        ttnn.generic_op([xq, wa, wk, wb, gq, gk, qr, kv, q], mpd)
+        extra = [kvw["cos"], kvw["sin"], kvw["trans"], kvw["ring"], kvw["pool"]] if KVW else []
+        ttnn.generic_op([xq, wa, wk, wb, gq, gk] + extra + [qr, kv, q], mpd)
         return qr, kv, q
 
 

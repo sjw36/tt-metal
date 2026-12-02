@@ -64,7 +64,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.pool import RING, V41DecodePool, pool_i
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_post
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_check
 from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import SK_MHC, take_prenormed, take_qdq
-from models.demos.deepseek_v3_d_p.tt.v41.sk_attn import SK_ATTN, sk_out_for, sk_qkv_for
+from models.demos.deepseek_v3_d_p.tt.v41.sk_attn import KVW_RND, SK_ATTN, sk_out_for, sk_qkv_for
 from models.demos.deepseek_v3_d_p.tt.v41.ska_index import score_rr, topk_rows
 from models.demos.deepseek_v3_d_p.tt.v41.indexer import INDEX_ORDER as _SKA_INDEX_ORDER
 from models.demos.deepseek_v3_d_p.tt.v41.qdq import fp4_e4m3_qdq, fp8_qdq
@@ -110,7 +110,14 @@ SOURCE_BATCH = _SOURCE_BATCH == "users"
 
 
 def select_source_users(
-    indexer: TtV41Indexer, scores: list, mask, pins: DecodePins, k: int, seg_bound: bool, bounded: bool = False
+    indexer: TtV41Indexer,
+    scores: list,
+    mask,
+    pins: DecodePins,
+    k: int,
+    seg_bound: bool,
+    bounded: bool = False,
+    live_only: bool = False,
 ):
     """V41_DECODE_SOURCE_BATCH=users: the candidate source's selection for users 0 .. len(scores) - 1 in one chain.
     ``scores[u]``: user u's score ``[1, 1, ROWS, W]`` bf16 row-major (all tile rows against user u's keys, row u its
@@ -120,11 +127,19 @@ def select_source_users(
     masks and selects its score (``_index``: the same programs on the same shapes, each working row by row) -> (the
     top-k ``[1, 1, ROWS, k]``, row u user u's; the published ``CandidateBlocks``, row u user u's), each row the
     per-user call's row u bit for bit. (The rows past the users are not a ``ttnn.pad``: its row-major factory holds a
-    whole row in L1 and refuses the 450,560 pool's 901,184-byte rows.)"""
+    whole row in L1 and refuses the 450,560 pool's 901,184-byte rows.)
+
+    ``live_only`` (V41_SK_ATTN=...,irows; with ``bounded`` only): the
+    score is the users' rows alone, ``[1, 1, users, W]``, and so are the top-k and the published ids; every program of
+    the selection works row by row (segment_max, gather_runs and the top-k a row or two a core, the tile ops
+    element-wise or per row), so a live row's result is the 32-row call's row bit for bit and cannot depend on the
+    idle rows or on the batch size; the callers read row u only (``_index`` pads the top-k, ``pp4_decode`` slices
+    row u of the ids, a one-row ids page is user 0's own)."""
     users = len(scores)
     width = scores[0].shape[3]
+    assert not live_only or bounded, "irows: the unmasked (imask) selection only; the mask is 32 rows"
     rows = [ttnn.slice(score, [0, 0, u, 0], [1, 1, u + 1, width]) for u, score in enumerate(scores)]
-    if users < ROWS:
+    if users < ROWS and not live_only:
         rows.append(ttnn.slice(scores[-1], [0, 0, users, 0], [1, 1, ROWS, width]))
     for score in scores:
         ttnn.deallocate(score)
@@ -156,6 +171,8 @@ _INDEX_ROWS_SEEN: set = set()
 _SKA_ITOPK_SEEN: set = set()  # V41_SK_ATTN=...,itopk: said once a source
 _SKA_ISCORE_SEEN: set = set()  # V41_SK_ATTN=...,iscore: said once a source
 _SKA_IMASK_SEEN: set = set()  # V41_SK_ATTN=...,imask: said once a source
+_SKA_IROWS_SEEN: set = set()  # V41_SK_ATTN=...,irows: said once a source
+_SKA_KVW_SEEN: set = set()  # V41_SK_ATTN=...,kvw: said once a layer
 
 
 def _ska_score(q, k, w, cap: int, u: int, config, bounded_score: dict, source: int):
@@ -1357,28 +1374,44 @@ class TtV41BatchDecoder(TtV41Decoder):
         cos, sin = self.inputs[rope_key]
         xq = take_qdq(x)  # the split's norm cores wrote it (V41_SK_MHC=...,qdq)
         xq = fp8_qdq(x) if xq is None else xq
+        kv_format = pool.kv_format if attn.ratio else MlaKvCacheFormat.BF16_RM
+        kvw = None
+        if "kvw" in SK_ATTN and "qkv" in SK_ATTN and kv_format == MlaKvCacheFormat.BFP8_ROWS:
+            # V41_SK_ATTN=...,kvw: SkQKV writes the step's KV rows
+            # (RoPE, FP8 QDQ, bfp8, the ring slot) as its epilogue, in place of the four programs below
+            kvw = dict(
+                cos=cos, sin=sin, trans=attn.trans_mat, pool=pool.kv_tensor(layer), ring=self.inputs["ring"],
+                dst_base=pool.ring_row(layer), stride=pool.slot_rows(layer), users=self.users,
+            )
+            if layer not in _SKA_KVW_SEEN:
+                _SKA_KVW_SEEN.add(layer)
+                print(
+                    f"V41_SK_ATTN kvw layer {layer}: SkQKV writes the KV rows ({self.users} users, rounding {KVW_RND})"
+                )
         if "qkv" in SK_ATTN:
             # the three lines below as one program a chip (tt/v41/sk_attn.py)
-            qr, kv, q = sk_check.run(attn, "qkv", sk_qkv_for(attn), [xq])
+            sk = sk_qkv_for(attn)
+            fn = sk if kvw is None else (lambda t: sk(t, kvw=kvw))
+            qr, kv, q = sk_check.run(attn, "qkv", fn, [xq])
         else:
             qr = ttnn.rms_norm(attn.ccl.tp_all_reduce(attn._dense(xq, "wq_a")), weight=attn.q_norm, epsilon=attn.eps)
             q = attn._dense(fp8_qdq(qr), "wq_b")  # [1, 1, ROWS, H/tp * head_dim]
             kv = ttnn.rms_norm(attn.ccl.tp_all_reduce(attn._dense(xq, "wkv")), weight=attn.kv_norm, epsilon=attn.eps)
-        kv_format = pool.kv_format if attn.ratio else MlaKvCacheFormat.BF16_RM
         # the reference's QDQ values in bf16 rows, and the same values encoded in bfp8 rows (BFP8_ROWS)
         reference_values = kv_format in (MlaKvCacheFormat.BF16_RM, MlaKvCacheFormat.BFP8_ROWS)
-        kv = attn._rope(kv, cos, sin)
         kv_tensor = pool.kv_tensor(layer)
-        rows = self._encode(fp8_qdq(kv) if reference_values else kv, kv_format)
-        scatter_rows(
-            rows,
-            kv_tensor,
-            self.inputs["ring"],
-            dst_base=pool.ring_row(layer),
-            stride=pool.slot_rows(layer),
-            rows=self.users,
-        )
-        ttnn.deallocate(rows)
+        if kvw is None:
+            kv = attn._rope(kv, cos, sin)
+            rows = self._encode(fp8_qdq(kv) if reference_values else kv, kv_format)
+            scatter_rows(
+                rows,
+                kv_tensor,
+                self.inputs["ring"],
+                dst_base=pool.ring_row(layer),
+                stride=pool.slot_rows(layer),
+                rows=self.users,
+            )
+            ttnn.deallocate(rows)
 
         compressed = None
         if attn.ratio:
@@ -1580,7 +1613,15 @@ class TtV41BatchDecoder(TtV41Decoder):
                 _SKA_IMASK_SEEN.add(source)
                 print(f"V41_SK_ATTN imask source {source}: the batched selection without the additive mask")
             mask = None if imask else masks[cfg.compress_ratio(source)]
-            topk, blocks = select_source_users(indexer, scores, mask, pins, cfg.INDEX_TOPK, score_bound, imask)
+            # V41_SK_ATTN=...,irows: the selection on the live users'
+            # rows alone, not 32 rows of which 32 - users are idle copies (each program row-local: bit for bit)
+            irows = "irows" in SK_ATTN and imask
+            if irows and source not in _SKA_IROWS_SEEN:
+                _SKA_IROWS_SEEN.add(source)
+                print(f"V41_SK_ATTN irows source {source}: the selection on {self.users} live rows")
+            topk, blocks = select_source_users(
+                indexer, scores, mask, pins, cfg.INDEX_TOPK, score_bound, imask, live_only=irows
+            )
             for u in range(self.users):
                 published[u] = blocks
             if self.users < ROWS:

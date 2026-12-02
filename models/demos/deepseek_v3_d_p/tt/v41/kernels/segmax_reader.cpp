@@ -8,7 +8,9 @@
 // completed with -inf past the row's W elements.
 //
 // compile_time_args = [cb_rm, cb_scaler, cb_mask, SEG, BLOCK, TensorAccessorArgs(input)...]
-// runtime args      = [src_addr, row_start, row_count, row_bytes]
+// runtime args      = [src_addr, row_start, row_count, row_bytes, chunk_first, chunk_count]
+// (chunk_first, chunk_count: this core's chunks of each of its rows; the whole row is (0, ceil(row_bytes / chunk)).
+// V41_SK_ATTN=...,isplit, a row's chunks dealt over several cores.)
 //
 // Scaler tile: bf16 1.0 in row 0 of every face (MAX row reduce of all 32 columns). Mask tile b (SEG 8): 0 in columns
 // [8b, 8b + 8), -inf elsewhere, every row (added before the row reduce, so the max covers block b only).
@@ -23,6 +25,8 @@ void kernel_main() {
     const uint32_t row_start = get_arg_val<uint32_t>(1);
     const uint32_t row_count = get_arg_val<uint32_t>(2);
     const uint32_t row_bytes = get_arg_val<uint32_t>(3);
+    const uint32_t chunk_first = get_arg_val<uint32_t>(4);
+    const uint32_t chunk_count = get_arg_val<uint32_t>(5);
 
     constexpr uint32_t cb_rm = get_compile_time_arg_val(0);
     constexpr uint32_t cb_scaler = get_compile_time_arg_val(1);
@@ -64,10 +68,9 @@ void kernel_main() {
 
     const auto src = TensorAccessor(src_args, src_addr);
     DataflowBuffer rm(cb_rm);
-    const uint32_t chunks = (row_bytes + CHUNK_BYTES - 1) / CHUNK_BYTES;
     for (uint32_t row = row_start; row < row_start + row_count; ++row) {
         const uint64_t base = src.get_noc_addr(row, 0);
-        for (uint32_t c = 0; c < chunks; ++c) {
+        for (uint32_t c = chunk_first; c < chunk_first + chunk_count; ++c) {
             rm.reserve_back(BLOCK);
             const uint32_t l1 = rm.get_write_ptr();
             const uint32_t offset = c * CHUNK_BYTES;

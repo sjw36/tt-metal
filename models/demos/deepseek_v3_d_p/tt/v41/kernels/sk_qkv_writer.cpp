@@ -9,15 +9,26 @@
 // kv[p - NA]; for p < NA its QDQ'd tile into the hub's cb_xb[p] and QR + 1. Every core: its wq_b columns to q[j].
 //
 // compile_time_args = [cb_part, cb_stat, cb_n, cb_q8, cb_qo, cb_a, cb_xb, cb_info, X_TILE, NA, NP, TP,
-//                      TensorAccessorArgs(qr, kv, q)...]
-// runtime args      = [qr, kv, q addresses, hub_nx, hub_ny, p (0xFFFF: none), my_pos, n_q, j * n_q]
+//                      TensorAccessorArgs(qr, kv, q)..., KVW, cb_k8, cb_ring, cb_exp, cb_line, NK, K8_TILE,
+//                      TensorAccessorArgs(pool, ring)...]
+// runtime args      = [qr, kv, q addresses, hub_nx, hub_ny, p (0xFFFF: none), my_pos, n_q, j * n_q,
+//                      (KVW) pool, ring addresses, dst_base, stride, users, gatherer nx, ny, ring bytes]
+//
+// KVW (V41_SK_ATTN=...,kvw): kv owner c = p - NA holds dims 32 c ..
+// 32 c + 31 of every user as one bfloat8_b tile (cb_k8). For user u < users whose ring index is not the sentinel,
+// pool row r = dst_base + u * stride + ring[u] (BFP8_ROWS: tile r / 2, half h = r % 2; scatter_rows.cpp mode 3) takes
+// the owner's two 16-byte mantissa rows (face (u / 16) * 2 + f, row u % 16) at 64 + 512 h + 256 f + 16 c: two DRAM
+// writes. The exponent bytes are single bytes of the row's 32-byte line at 32 h + 16 f + c, so each owner sends its
+// tile's 64 exponent bytes to the gatherer (the kv owner of column 0), which builds each user's line and writes it.
+// Every byte written for user u comes from row u of the owners' tiles: no other row is read.
 
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"
 
-constexpr uint32_t SEM_PARTS = 2, SEM_STATS = 3, SEM_QR = 4;
+constexpr uint32_t SEM_PARTS = 2, SEM_STATS = 3, SEM_QR = 4, SEM_KEXP = 5;
+constexpr uint32_t SENTINEL = 0xFFFFFFFFu;
 constexpr uint32_t SK_NO_COL = 0xFFFF;
 
 void kernel_main() {
@@ -47,6 +58,16 @@ void kernel_main() {
     constexpr auto kv_args = TensorAccessorArgs<qr_args.next_compile_time_args_offset()>();
     constexpr auto q_args = TensorAccessorArgs<kv_args.next_compile_time_args_offset()>();
     constexpr uint32_t F_TILE = 4096;
+    constexpr uint32_t KOFF = q_args.next_compile_time_args_offset();
+    constexpr uint32_t KVW = get_compile_time_arg_val(KOFF);
+    constexpr uint32_t cb_k8 = get_compile_time_arg_val(KOFF + 1);
+    constexpr uint32_t cb_ring = get_compile_time_arg_val(KOFF + 2);
+    constexpr uint32_t cb_exp = get_compile_time_arg_val(KOFF + 3);
+    constexpr uint32_t cb_line = get_compile_time_arg_val(KOFF + 4);
+    constexpr uint32_t NK = get_compile_time_arg_val(KOFF + 5);
+    constexpr uint32_t K8_TILE = get_compile_time_arg_val(KOFF + 6);
+    constexpr auto pool_args = TensorAccessorArgs<KOFF + 7>();
+    constexpr auto ring_args = TensorAccessorArgs<pool_args.next_compile_time_args_offset()>();
 
     const auto qr = TensorAccessor(qr_args, qr_addr, X_TILE);
     const auto kv = TensorAccessor(kv_args, kv_addr, X_TILE);
@@ -87,6 +108,65 @@ void kernel_main() {
             noc_async_write_barrier();
             noc_semaphore_inc(get_noc_addr(hub_nx, hub_ny, get_semaphore(SEM_QR)), 1);
             q8.pop_front(1);
+        }
+    }
+    if constexpr (KVW) {
+        if (p != SK_NO_COL && p >= NA) {
+            static_assert(NK == 16, "a 512-wide kv row: 16 owners, one exponent byte each a face row");
+            const uint32_t c = p - NA;
+            const uint32_t a = UNITS + n_q;
+            const auto pool = TensorAccessor(pool_args, get_arg_val<uint32_t>(a), K8_TILE);
+            const uint32_t ring_addr = get_arg_val<uint32_t>(a + 1);
+            const uint32_t dst_base = get_arg_val<uint32_t>(a + 2);
+            const uint32_t stride = get_arg_val<uint32_t>(a + 3);
+            const uint32_t users = get_arg_val<uint32_t>(a + 4);
+            const uint32_t g_nx = get_arg_val<uint32_t>(a + 5);
+            const uint32_t g_ny = get_arg_val<uint32_t>(a + 6);
+            const uint32_t ring_bytes = get_arg_val<uint32_t>(a + 7);
+            const auto ring = TensorAccessor(ring_args, ring_addr, ring_bytes);
+            DataflowBuffer rb(cb_ring), k8(cb_k8), ex(cb_exp), ln(cb_line);
+            rb.reserve_back(1);
+            noc_async_read(ring.get_noc_addr(0), rb.get_write_ptr(), ring_bytes);
+            noc_async_read_barrier();
+            volatile tt_l1_ptr uint32_t* idx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rb.get_write_ptr());
+            k8.wait_front(1);
+            const uint32_t t = k8.get_read_ptr();
+            noc_async_write(t, get_noc_addr(g_nx, g_ny, ex.get_write_ptr() + c * 64), 64);
+            for (uint32_t u = 0; u < users; ++u) {
+                const uint32_t target = idx[u];
+                if (target == SENTINEL) {
+                    continue;
+                }
+                const uint32_t r = dst_base + u * stride + target;
+                const uint32_t src = t + 64 + ((u >> 4) * 2) * 256 + (u & 15u) * 16;
+                const uint32_t off = 64 + (r & 1u) * 512 + c * 16;
+                noc_async_write(src, pool.get_noc_addr(r >> 1, off), 16);
+                noc_async_write(src + 256, pool.get_noc_addr(r >> 1, off + 256), 16);
+            }
+            noc_async_write_barrier();
+            noc_semaphore_inc(get_noc_addr(g_nx, g_ny, get_semaphore(SEM_KEXP)), 1);
+            k8.pop_front(1);
+            if (c == 0) {  // the gatherer: each user's 32-byte exponent line
+                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_KEXP)), NK);
+                ln.reserve_back(1);
+                volatile tt_l1_ptr uint8_t* e = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(ex.get_write_ptr());
+                volatile tt_l1_ptr uint8_t* l = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(ln.get_write_ptr());
+                for (uint32_t u = 0; u < users; ++u) {
+                    const uint32_t target = idx[u];
+                    if (target == SENTINEL) {
+                        continue;
+                    }
+                    const uint32_t r = dst_base + u * stride + target;
+                    const uint32_t face = (u >> 4) * 2, row = u & 15u;
+                    for (uint32_t f = 0; f < 2; ++f) {
+                        for (uint32_t k = 0; k < NK; ++k) {
+                            l[u * 32 + f * 16 + k] = e[k * 64 + (face + f) * 16 + row];
+                        }
+                    }
+                    noc_async_write(ln.get_write_ptr() + u * 32, pool.get_noc_addr(r >> 1, (r & 1u) * 32), 32);
+                }
+                noc_async_write_barrier();
+            }
         }
     }
     for (uint32_t u = 0; u < n_q; ++u) {

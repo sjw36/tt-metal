@@ -27,6 +27,10 @@ PIN_PAGE = 8  # entries of the per-chip ``query_first`` pin page (V41ChunkTables
 SENTINEL = 0xFFFFFFFF
 GATHER_SEGMENT_BYTES = 64 << 10  # gather_runs streams each source row through L1 in segments of this size
 GATHER_MAX_SEGMENTS = 64  # gather_runs.cpp MAX_SEGS
+# V41_SK_ATTN=...,isplit: a segment_max of fewer rows than half the
+# grid splits each row's chunks over several cores (each output from its own chunk, as before: bit for bit)
+SEGMAX_SPLIT = "isplit" in os.environ.get("V41_SK_ATTN", "").split(",")
+_SEGMAX_SPLIT_SEEN: set = set()  # said once a shape
 
 
 def _round_up(x: int, m: int) -> int:
@@ -79,7 +83,7 @@ def _pin_rows(pin, rows: int) -> int:
     return pin.shape[3]
 
 
-def segment_max(x, seg: int, pin, pin_base: int, pin_mask: int, bound: bool = False):
+def segment_max(x, seg: int, pin, pin_base: int, pin_mask: int, bound: bool = False, split: bool | None = None):
     """Row-major bf16 ``x`` [1, 1, R, W] (DRAM-interleaved, W a multiple of 32) -> row-major bf16
     [1, 1, R, round_up(W / seg, 32)]: output j of row i is ``max(x[i, seg * j : seg * (j + 1)])`` (-inf past W / seg),
     except the row's pinned output: +inf at ``e // seg`` with ``e = (pin_base + q_i) & pin_mask`` when ``e < W``,
@@ -87,7 +91,10 @@ def segment_max(x, seg: int, pin, pin_base: int, pin_mask: int, bound: bool = Fa
     ``pin`` (``_pin_rows``), ``q_i = pin[i]`` (none when it is the sentinel). ``bound``: the outputs after the pinned
     one are -inf (the segments past the row's newest element: rows the query may not see; for an unmasked score,
     ``TT_V41_PREFILL_INDEX_BOUND``). ``seg`` 8 or 32. One fused op (kernels/segmax_*): per 4096-element chunk a
-    tilize and a MAX row reduce (for 8, after adding four column masks)."""
+    tilize and a MAX row reduce (for 8, after adding four column masks). ``split`` (default ``SEGMAX_SPLIT``): with
+    fewer rows than half the compute grid, each row's chunks are dealt in contiguous ranges over ``grid // rows``
+    cores; every output is still its own chunk's, so the result is the same bit for bit and a row's outputs never
+    depend on another row's."""
     assert seg in (8, 32)
     _check_row_major(x, ttnn.bfloat16, "segment_max input")
     rows, width = x.shape[2], x.shape[3]
@@ -103,21 +110,32 @@ def segment_max(x, seg: int, pin, pin_base: int, pin_mask: int, bound: bool = Fa
     per_tile = 4 if seg == 8 else 1
     results, out_per_chunk = block * per_tile, block * 32 * per_tile
     chunks = -(-width // (block * 1024))
-    coords, cores = _cores(device, rows)
+    grid = device.compute_with_storage_grid_size()
+    n_grid = grid.x * grid.y
+    if (SEGMAX_SPLIT if split is None else split) and 2 * rows <= n_grid and chunks > 1:
+        per_row = min(n_grid // rows, chunks)
+        units = [(r, 1, c0, cc) for r in range(rows) for c0, cc in _split(chunks, per_row)]
+        if (rows, width) not in _SEGMAX_SPLIT_SEEN:
+            _SEGMAX_SPLIT_SEEN.add((rows, width))
+            print(f"V41_SK_ATTN isplit segment_max {rows} x {width}: {per_row} cores a row")
+    else:
+        units = [(first, count, 0, chunks) for first, count in _split(rows, min(rows, n_grid))]
+    coords, cores = _cores(device, len(units))
     reader_args, writer_args, compute_args = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    for (cx, cy), (first, count) in zip(coords, _split(rows, len(coords))):
-        reader_args[cx][cy] = [x.buffer_address(), first, count, width * 2]
+    for (cx, cy), (first, count, c0, cc) in zip(coords, units):
+        reader_args[cx][cy] = [x.buffer_address(), first, count, width * 2, c0, cc]
         writer_args[cx][cy] = [
             out.buffer_address(),
             first,
             count,
-            chunks,
+            cc,
             pin.buffer_address(),
             pin_base,
             pin_mask,
             int(bound),
+            c0,
         ]
-        compute_args[cx][cy] = [count * chunks]
+        compute_args[cx][cy] = [count * cc]
     kernels = [
         ttnn.KernelDescriptor(
             kernel_source=f"{_KERNEL_DIR}/segmax_reader.cpp",

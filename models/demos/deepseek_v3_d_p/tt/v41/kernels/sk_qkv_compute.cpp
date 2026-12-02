@@ -16,7 +16,13 @@
 //
 // compile_time_args = [cb_x, cb_w, cb_xb, cb_sum, cb_ones, cb_r, cb_g, cb_scaler, cb_a, cb_t32, cb_z, cb_abs,
 //                      cb_scale, cb_sbc, cb_nn, cb_part, cb_y, cb_stat, cb_n, cb_q8, cb_rout, cb_qo, KT, KB, BLK, NA,
-//                      eps_bits, inv_wq_bits, inv_wkv_bits]
+//                      eps_bits, inv_wq_bits, inv_wkv_bits, KVW, NK, cb_cos, cb_sin, cb_trans, cb_rot, cb_sini,
+//                      cb_cosi, cb_nr, cb_k8, RND_MUL, RND_ADD]
+// KVW (V41_SK_ATTN=...,kvw), kv owner p: n -> cb_nn as well; the last
+// two columns (the RoPE dims) RoPE'd by rotary_embedding_llama's op sequence (kernels/ska_round.hpp, bf16
+// intermediates, each product rounded RND_MUL and the sum RND_ADD in DST as the op's bf16 DST does)
+// -> cb_nr; the FP8 QDQ of that tile as above, packed bfloat8_b -> cb_k8 for the writer (the packer's
+// bfloat8_b from fp32 DST rounds half away from zero, as the reference tilize does: exact). Element- and row-local.
 // runtime args      = [is_hub, p (0xFFFF: none), n_q]
 
 #include <cstdint>
@@ -36,6 +42,7 @@
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "ska_round.hpp"
 
 #ifdef TRISC_MATH
 namespace ckernel::sfpu {
@@ -137,6 +144,18 @@ void kernel_main() {
     constexpr uint32_t EPS_BITS = get_compile_time_arg_val(26);
     constexpr uint32_t INV_WQ = get_compile_time_arg_val(27);
     constexpr uint32_t INV_WKV = get_compile_time_arg_val(28);
+    constexpr uint32_t KVW = get_compile_time_arg_val(29);
+    constexpr uint32_t NK = get_compile_time_arg_val(30);
+    constexpr uint32_t cb_cos = get_compile_time_arg_val(31);
+    constexpr uint32_t cb_sin = get_compile_time_arg_val(32);
+    constexpr uint32_t cb_trans = get_compile_time_arg_val(33);
+    constexpr uint32_t cb_rot = get_compile_time_arg_val(34);
+    constexpr uint32_t cb_sini = get_compile_time_arg_val(35);
+    constexpr uint32_t cb_cosi = get_compile_time_arg_val(36);
+    constexpr uint32_t cb_nr = get_compile_time_arg_val(37);
+    constexpr uint32_t cb_k8 = get_compile_time_arg_val(38);
+    constexpr uint32_t RND_MUL = get_compile_time_arg_val(39);
+    constexpr uint32_t RND_ADD = get_compile_time_arg_val(40);
 
     DataflowBuffer xb(cb_x), wb(cb_w), xbb(cb_xb), sum(cb_sum), ones(cb_ones), rb(cb_r), gb(cb_g), scal(cb_scaler);
     DataflowBuffer ab(cb_a), t32(cb_t32), zb(cb_z), absb(cb_abs), scale(cb_scale), sbc(cb_sbc), nn(cb_nn);
@@ -176,6 +195,7 @@ void kernel_main() {
         tile_regs_release();
     };
 
+    const bool qdq = p != SK_NO_COL && (p < NA || KVW);  // a q owner, or a kv owner under KVW
     if (p != SK_NO_COL) {
         // the partial
         xb.wait_front(KT);
@@ -242,7 +262,7 @@ void kernel_main() {
         nb.reserve_back(1);
         pack_tile(0, cb_n);
         nb.push_back(1);
-        if (p < NA) {
+        if (qdq) {
             nn.reserve_back(1);
             pack_tile(0, cb_nn);
             nn.push_back(1);
@@ -250,14 +270,31 @@ void kernel_main() {
         tile_regs_release();
         t32.pop_front(1);
 
-        if (p < NA) {
+        uint32_t cb_src = cb_nn;  // the QDQ's input
+        if constexpr (KVW) {
+            if (p >= NA && p - NA >= NK - 2) {  // a RoPE column: rotary_embedding_llama's sequence, bf16 interms
+                DataflowBuffer cs(cb_cos), sn(cb_sin), tr(cb_trans);
+                cs.wait_front(1);
+                sn.wait_front(1);
+                tr.wait_front(1);
+                reconfig_data_format(cb_trans, cb_nn);  // matmul: in1 -> srcA, in0 -> srcB
+                pack_reconfig_data_format(cb_rot);
+                rope_tail_rnd<RND_MUL, RND_ADD, cb_nn, cb_cos, cb_sin, cb_trans, cb_rot, cb_sini, cb_cosi, cb_nr>();
+                cs.pop_front(1);
+                sn.pop_front(1);
+                tr.pop_front(1);
+                cb_src = cb_nr;
+            }
+        }
+        if (qdq) {
             // FP8 QDQ of n (kernels/qdq_compute.cpp, one tile, group 32)
-            nn.wait_front(1);
-            reconfig_data_format_srca(cb_nn);
-            copy_init(cb_nn);
+            DataflowBuffer src(cb_src);
+            src.wait_front(1);
+            reconfig_data_format_srca(cb_src);
+            copy_init(cb_src);
             abs_tile_init();
             tile_regs_acquire();
-            copy_tile(cb_nn, 0, 0);
+            copy_tile(cb_src, 0, 0);
             abs_tile(0);
             pack_one(0, cb_abs);
             absb.wait_front(1);
@@ -280,18 +317,18 @@ void kernel_main() {
             unary_bcast_uninit<BroadcastType::COL>(cb_scale);
             scale.pop_front(1);
             sbc.wait_front(1);
-            reconfig_data_format_srca(cb_nn);
-            copy_init(cb_nn);
+            reconfig_data_format_srca(cb_src);
+            copy_init(cb_src);
             MATH((SFPU_BINARY_INIT(unused)));
             tile_regs_acquire();
-            copy_tile(cb_nn, 0, 0);
+            copy_tile(cb_src, 0, 0);
             reconfig_data_format_srca(cb_sbc);
             copy_init(cb_sbc);
             copy_tile(cb_sbc, 0, 1);
             MATH((SFPU_BINARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, sk_qdq, (8), 0, 1, 0, VectorMode::RC)));
-            pack_one(0, cb_q8);
+            pack_one(0, p < NA ? cb_q8 : cb_k8);  // kv: bfloat8_b, the pool's rows' exponent groups
             sbc.pop_front(1);
-            nn.pop_front(1);
+            src.pop_front(1);
         }
     }
 
