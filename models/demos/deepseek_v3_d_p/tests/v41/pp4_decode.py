@@ -503,6 +503,10 @@ class StageDecoder(TtV41BatchDecoder):
             self.inputs["token"] = ttnn.reshape(self.inputs["token"], (1, 1, ROWS))
         else:
             self.inputs = self.buffers
+        if self.sk_inputs:  # V41_SK_INPUTS: the page's fields, the gathered RoPE rows
+            self.inputs = bd.sk_inputs.Inputs(
+                self.buffers, self.buffers[bd.sk_inputs.PAGE], self.sk_inputs, self.iota, self.sk_tables
+            )
         self._neg_sin = {}
         if self.single_query:
             masks = {ratio: None for ratio in self.iota}

@@ -69,6 +69,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.ska_index import score_rr, topk_rows
 from models.demos.deepseek_v3_d_p.tt.v41.indexer import INDEX_ORDER as _SKA_INDEX_ORDER
 from models.demos.deepseek_v3_d_p.tt.v41.qdq import fp4_e4m3_qdq, fp8_qdq
 from models.demos.deepseek_v3_d_p.tt.v41.rope import RopeTables, cos_sin
+from models.demos.deepseek_v3_d_p.tt.v41 import sk_inputs
 from models.demos.deepseek_v3_d_p.tt.v41.transformer import TtV41Transformer
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
@@ -797,6 +798,14 @@ class TtV41BatchDecoder(TtV41Decoder):
         self.replay_sync = os.environ.get("V41_DECODE_REPLAY_SYNC", "1") == "1"
         self.next_histories: dict[int, torch.Tensor] = {}  # slot -> its Engram history after this step's token
         self.rope_tables = RopeTables(self.config, self.pool.max_seq_len) if self.packer else None
+        # V41_SK_INPUTS (tt/v41/sk_inputs.py): unset, nothing changes
+        self.sk_inputs = sk_inputs.SK_INPUTS
+        if self.sk_inputs:
+            assert self.packer is None and not self.c1, "V41_SK_INPUTS: not with V41_DECODE_HOST_INPUTS or c1"
+            self.sk_tables = sk_inputs.device_tables(self.mesh_device, self.config, self.pool.max_seq_len)
+            from loguru import logger
+
+            logger.info(f"V41_SK_INPUTS={sorted(self.sk_inputs)}: page {sk_inputs.fields(self.sk_inputs, self.iota)}")
         self.inputs = self.buffers  # what the graph reads: the buffers, or their unpacked slices (``_forward``)
         # a join's compressed index is as wide as the prompt's bucket, not the pool: at a 1M pool the full-width
         # index was ~200 MB of host sharding and copies per join, 65 ms on the path between two prefills at c32
@@ -989,7 +998,8 @@ class TtV41BatchDecoder(TtV41Decoder):
             active[r, u] = True
         tick("rows")
         ints, floats, rope, visible_cols = {"token": ids.view(sp, ROWS)}, {}, {}, {}
-        inputs = {} if packed else {"token": self.pool.per_rank(ids, ttnn.uint32, device=False)}
+        sk = self.sk_inputs  # V41_SK_INPUTS: the page below carries what it names (sk_inputs.fields)
+        inputs = {} if packed or "page" in sk else {"token": self.pool.per_rank(ids, ttnn.uint32, device=False)}
         tick("token")
         if self.c1:
             live = divmod(next(iter(tokens)), users) if len(tokens) == 1 else None
@@ -1046,19 +1056,24 @@ class TtV41BatchDecoder(TtV41Decoder):
             tick("rope_tensors")
             return tuple(out)
 
-        rope["rope0"], rope["ropec"] = rope_rows(False, positions), rope_rows(True, positions)
-        rope["ropeg"] = rope_rows(True, positions // 2 * 2)
+        if not sk:
+            rope["rope0"], rope["ropec"] = rope_rows(False, positions), rope_rows(True, positions)
+            rope["ropeg"] = rope_rows(True, positions // 2 * 2)
+        else:
+            page = sk_inputs.host_page(sk, self.iota, ids, positions, active, step % RING, self.pool)
+            inputs[sk_inputs.PAGE] = page
+            tick("skpage")
         if not packed:
             inputs.update(rope)
         ring = torch.full((sp, ROWS), step % RING, dtype=torch.int32)
         if packed:
             ints["ring"] = ring
-        else:
+        elif "page" not in sk:
             inputs["ring"] = self._replicated(
                 ring[:1].view(1, 1, 1, ROWS), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, device=False
             )
         tick("ring")
-        for ratio in sorted(self.iota):
+        for ratio in sorted(self.iota) if "page" not in sk else ():
             visible = torch.where(active, (positions + 1) // ratio, torch.zeros_like(positions)).float()
             # the selection's per-row pins: each row's newest compressed row, the sentinel for an idle or empty row
             newest = torch.where(visible > 0, visible - 1, torch.full_like(visible, -1)).to(torch.int32)

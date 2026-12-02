@@ -125,6 +125,10 @@ from models.demos.deepseek_v3_d_p.tt.v41.weights import resolve_checkpoint
 CUT = os.environ.get("V41_PP4_CUT", "literal")
 CHUNK = int(os.environ.get("V41_PP4_CHUNK", 5120))
 PROMPT = int(os.environ.get("V41_PP4_PROMPT", 1023))
+# distinct prompt k is its text's last PROMPT - k * PROMPT_STEP tokens
+# (the continuation, targets and book unchanged), so the rows sit at distinct positions; 0 (default): as before
+PROMPT_STEP = int(os.environ.get("V41_PP4_PROMPT_STEP", 0))
+assert PROMPT_STEP % 2 == 0 and PROMPT - 64 * PROMPT_STEP >= 128, f"V41_PP4_PROMPT_STEP={PROMPT_STEP}"
 USERS = int(os.environ.get("V41_PP4_USERS_PER_RANK", 4))
 STEPS = int(os.environ.get("V41_PP4_STEPS", 32))
 TRACE = os.environ.get("V41_PP4_DEC_TRACE", "0") == "1"
@@ -295,6 +299,7 @@ def test_v41_pp4_decode(mesh_device, device_params):
         "cut": CUT,
         "chunk": CHUNK,
         "prompt": PROMPT,
+        "prompt_step": PROMPT_STEP,
         "users_per_rank": USERS,
         "slots_per_stage": 2 * USERS,
         "steps": STEPS,
@@ -362,7 +367,7 @@ def test_v41_pp4_decode(mesh_device, device_params):
         if NDIST > 1:
             # each distinct prompt prefilled into the same states (reset by the prefill) and joined into its users
             for k in range(NDIST):
-                p_k = text[_off(k) : _off(k) + PROMPT]
+                p_k = text[_off(k) + k * PROMPT_STEP : _off(k) + PROMPT]
                 if k:
                     pipe.prefill(p_k, 1, states=states, schedule="serial")
                     _drain(meshes)
