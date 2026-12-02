@@ -56,7 +56,10 @@ def test_sk_phase(mesh_device, device_params):
                                memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensor2dMesh(sub, (sp, tp), dims=(2, None)))
 
     def chips(t):
-        return [ttnn.to_torch(d).reshape(-1).float() for d in ttnn.get_device_tensors(t)]
+        # a 64-row output (h, its QDQ at the FFN site) has its tile row 0 written and row 1 left as allocated
+        # (sk_mhc.SkSplit: the only row the router reads), so only the written row is compared
+        rows = int(t.padded_shape[-2])
+        return [ttnn.to_torch(d).reshape(rows, -1)[: min(rows, 32)].reshape(-1).float() for d in ttnn.get_device_tensors(t)]
 
     def differ(a, b):
         return sum(int((p != q).sum()) for p, q in zip(chips(a), chips(b)))
