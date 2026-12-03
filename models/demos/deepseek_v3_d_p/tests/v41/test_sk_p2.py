@@ -40,7 +40,7 @@ TOPK_MAP = {0: 37, 1: 39, 7: 40, 8: 41, 11: 42, 12: 43, 13: 44, 14: 45, 15: 25, 
 # the shared rows (no split, no router there): bf16 and bfp8 on SkOut's indices of the same class, the fp32 recv (an
 # unpack mode) and the down weights and header on fresh indices of their own
 TOPK_MAP.update({16: 37, 17: 38, 18: 58, 19: 59, 20: 39, 21: 40, 22: 60, 23: 50, 24: 41, 25: 42, 26: 43})
-SEM_OUT, SEM_SPLIT, SEM_TOPK, SEM_BAR = 0, 5, 8, 14
+SEM_OUT, SEM_SPLIT, SEM_TOPK, SEM_BAR = 0, 5, 0, 8  # the router's window is SkOut's (two phases apart: zeroed); the connections need three ids a core
 
 
 @pytest.mark.timeout(2400)

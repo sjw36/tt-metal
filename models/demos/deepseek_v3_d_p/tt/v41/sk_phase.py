@@ -11,7 +11,7 @@ kernels that use any), its runtime arguments at index RT0; the standalone kernel
 (0[, 0], 0). A segment kernel, ``kernels/seg_<segment>_<group>_<risc>.cpp`` (``gen_seg.py``), calls one group's phase
 headers in order with the barrier of ``kernels/phase/seg_barrier.hpp`` between them; a group is the cores that run the
 same header (or none) in every phase. Every segment kernel takes the compile-time prefix ``[NPH, SEM_BAR, SEM_GO, NBAR,
-HUB_X, HUB_Y] + [CTO_k, SEMO_k] a phase`` and the runtime prefix ``[NPH] + [len_k] a phase`` (the hub group's reader:
+HUB_X, HUB_Y] + [CTO_k, SEMO_k, NSEM_k] a phase`` and the runtime prefix ``[NPH] + [len_k] a phase`` (the hub group's reader:
 then ``[NC, x, y, ...]``, the cores it releases), then the phases' blocks (a skipped phase: len 0, no block).
 
 Fabric connections: a phase whose kernel reads its connection arguments right after its own last argument must be the
@@ -254,6 +254,13 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
             if not any(s == s2 and str(cores) == str(c2) for s2, c2 in sem_pairs):
                 sem_pairs.append((s, cores))
     assert sem_go < 16, sem_go
+    # a phase's window [sem_base, sem_base + nsem): two phases may share one only two or more phases apart (the
+    # readers zero phase k + 1's window once past the barrier into k: seg_barrier.hpp)
+    nsem = [len({s for s, _ in _sem_descs(p)}) for p in pieces]
+    bases = [getattr(p, "sem_base", 0) for p in pieces]
+    for k in range(nph - 1):
+        a, b = set(range(bases[k], bases[k] + nsem[k])), set(range(bases[k + 1], bases[k + 1] + nsem[k + 1]))
+        assert not (a & b), (k, sorted(a & b), "adjacent phases share semaphore ids")
     program_cores = _rect_set(all_cores)
     # --- the compute config a group: one fidelity, the fp32 unpack modes by index
     def merged_compute(roles, cores):
@@ -310,13 +317,13 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
                 is_hub_group = hub_xy in cores
                 for risc in RISCS:
                     cts = [list(pieces[k].roles[role][risc][1]) if role else [] for k, role in enumerate(roles)]
-                    offs, o = [], 6 + 2 * nph
+                    offs, o = [], 6 + 3 * nph
                     for ct in cts:
                         offs.append(o)
                         o += len(ct)
                     ct_all = [nph, sem_bar, sem_go, nbar, hub_noc.x, hub_noc.y]
                     for k in range(nph):
-                        ct_all += [offs[k], getattr(pieces[k], "sem_base", 0)]
+                        ct_all += [offs[k], getattr(pieces[k], "sem_base", 0), nsem[k]]
                     for ct in cts:
                         ct_all += ct
                     ra = ttnn.RuntimeArgs()

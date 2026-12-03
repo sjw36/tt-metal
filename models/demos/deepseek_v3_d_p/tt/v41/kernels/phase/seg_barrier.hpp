@@ -53,6 +53,18 @@ inline void seg_hub_release_mcast(uint32_t k, uint32_t nbar, uint32_t r0, uint32
     noc_async_write_barrier();
 }
 
+// a reader, once past the barrier into phase k, zeroes phase k + 1's semaphore window on its own core. A
+// program's semaphores are set to their initial values at launch only, so a window two phases may share (SkOut's and
+// the router's in segment B, with the split between them: 16 ids a core, the fabric connections need three each) is
+// zeroed here: every core does it before it can finish phase k, so before the hub can release phase k + 1, and no
+// traffic of the window's earlier user remains (its writers were done before the barrier into k). Adjacent phases
+// may not share a window (the composer checks).
+inline void seg_zero_window(uint32_t sem0, uint32_t n) {
+    for (uint32_t i = 0; i < n; ++i) {
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem0 + i)) = 0;
+    }
+}
+
 // any other reader before phase k (k >= 1)
 template <uint32_t SEM_GO>
 inline void seg_reader_wait(uint32_t k) {
