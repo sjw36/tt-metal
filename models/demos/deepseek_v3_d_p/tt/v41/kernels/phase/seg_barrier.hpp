@@ -76,3 +76,44 @@ inline void seg_reader_wait(uint32_t k) {
     volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_GO));
     noc_semaphore_wait_min(go, k);
 }
+
+// A core's CB state belongs to a program, not to a phase. Every
+// RISC's cb_interface (the read and write pointers, the packer's tile pointer, the compute threads' local page counts)
+// and the stream registers' received and acked counters persist from one phase into the next, and a phase's kernels,
+// written as a program's, assume them fresh: a raw multicast into another core's CB is addressed with the sender's own
+// write pointer, a reserve_back of a CB's whole capacity needs every page free (the shared rows' sx on SkOut's xb).
+// So at the barrier into phase k the reader zeroes every CB's counters (nothing of phase k - 1 is in flight), resets
+// its own pointers and raises the flag: the received register of FLAG_CB, an index no phase uses on this core (the
+// composer picks it, compile-time word 6), set to k. The writer and the three compute threads wait for the flag, then
+// reset their own pointers, before their phase k (phase/seg_compute.hpp has the compute side). The flag is a stream
+// register: uncached, readable from every RISC, zero at launch like every counter.
+constexpr uint32_t SEG_NUM_CBS = 64;  // Blackhole
+
+inline void seg_reset_cb_pointers() {
+    for (uint32_t i = 0; i < SEG_NUM_CBS; ++i) {
+        LocalCBInterface& c = get_local_cb_interface(i);
+        const uint32_t base = c.fifo_limit - c.fifo_size;
+        c.fifo_rd_ptr = base;
+        c.fifo_wr_ptr = base;
+        c.fifo_wr_tile_ptr = 0;
+        c.tiles_acked_received_init = 0;
+    }
+}
+
+inline void seg_zero_cb_counters(uint32_t flag_cb) {
+    for (uint32_t i = 0; i < SEG_NUM_CBS; ++i) {
+        if (i == flag_cb) {
+            continue;
+        }
+        get_cb_tiles_received_ptr(i)[0] = 0;
+        get_cb_tiles_acked_ptr(i)[0] = 0;
+    }
+}
+
+inline void seg_flag_set(uint32_t flag_cb, uint32_t k) { get_cb_tiles_received_ptr(flag_cb)[0] = k; }
+
+inline void seg_flag_wait(uint32_t flag_cb, uint32_t k) {
+    volatile tt_reg_ptr uint32_t* p = get_cb_tiles_received_ptr(flag_cb);
+    while ((p[0] & 0xFFFFu) < k) {
+    }
+}
