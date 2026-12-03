@@ -234,7 +234,7 @@ inline void phase_sk_out_compute(const uint32_t RT0) {
                 }
                 tile_regs_commit();
                 tile_regs_wait();
-                pack_tile<true>(0, cb_new, j);
+                pack_tile(0, cb_new);  // in order (was pack_tile<true>(0, cb_new, j))
                 tile_regs_release();
             }
             nw.push_back(NJ);
