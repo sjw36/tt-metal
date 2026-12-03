@@ -82,6 +82,7 @@ SEL = bool(os.environ.get("V41_SKM_SEL", "") or SEL_SERVED)
 SEL_SKS = []  # (mesh id, layer, SkTopk) in first-call order
 TIMERS = []  # (kind, mesh id, tensor) in creation order
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_post  # noqa: E402
+from models.demos.deepseek_v3_d_p.tt.v41 import sk_seg  # noqa: E402  (V41_SK_SEG=b)
 
 _KERNELS = "models/demos/deepseek_v3_d_p/tt/v41/kernels"
 _TILE = 32
@@ -1174,13 +1175,17 @@ class SkTopk:
         pieces.cb_specs = cb_specs_of(cbs, fmt_of)
         return pieces
 
-    def __call__(self, logits, actual_isl=None, padding_side="right", padding_config=None, actual_start=0):
+    def __call__(self, logits, actual_isl=None, padding_side="right", padding_config=None, actual_start=0, standalone=False):
         g = self.gate
         if padding_config is None and actual_isl is not None:
             padding_config = g.build_padding_config(actual_isl, padding_side, actual_start)
         assert padding_side == "right", padding_side
         if self.route is None:
             return self._call_plain(logits, padding_config)
+        if not standalone and sk_seg.SEG_B:  # segment B, the deferred FFN split then this program as one
+            entry = sk_seg.take_split(logits)
+            if entry is not None:
+                return sk_seg.run_b(self, entry, logits, padding_config)
         pieces = self._pieces(logits, padding_config)
         mpd = ttnn.MeshProgramDescriptor()
         for r in range(self.sp):

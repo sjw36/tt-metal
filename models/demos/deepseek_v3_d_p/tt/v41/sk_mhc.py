@@ -22,6 +22,7 @@ import os
 import struct
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tt.v41 import sk_seg  # V41_SK_SEG=b
 
 SK_MHC = frozenset(p for p in os.environ.get("V41_SK_MHC", "").split(",") if p)
 assert SK_MHC <= {"split", "sfpu", "norm", "post", "qdq"}, SK_MHC
@@ -337,9 +338,15 @@ class SkSplit:
         pieces.sem_base = sem_base  # the window the segment kernels are told (unused by these headers)
         return pieces
 
-    def __call__(self, x, pre_prev=None):
-        """The standalone program (the kernels ``kernels/<name>.cpp``, each the one-phase wrapper of its header)."""
+    def __call__(self, x, pre_prev=None, standalone=False):
+        """The standalone program (the kernels ``kernels/<name>.cpp``, each the one-phase wrapper of its header); at the
+        FFN site under ``V41_SK_SEG=b`` the pieces are kept for the router's call, which runs them as the first
+        phase of segment B (``sk_seg``), and the outputs come back allocated, not written; ``standalone`` forces the
+        program (the segment check's reference)."""
         pieces = self._pieces(x, pre_prev)
+        if not standalone and self.__dict__.get("_defer", False):
+            sk_seg.pend_split(pieces, x, pre_prev)
+            return pieces.outputs
         mpd = ttnn.MeshProgramDescriptor()
         for r in range(self.rows):
             for col in range(self.tp):
@@ -429,6 +436,11 @@ def sk_split_for(site, norm=None) -> SkSplit:
             from loguru import logger
 
             extra = f", the FP8 QDQ out, {rows} rows" if qdq else ""
+            if sk_seg.SEG_B and rows == 64:  # segment B, run at the router's call (sk_seg.run_b)
+                for var in ("V41_SK_TRACECHECK", "V41_SK_MHC_CHECK", "V41_SK_QDQ_CHECK"):
+                    assert not int(os.environ.get(var, "0") or 0), f"V41_SK_SEG=b: {var} would read the split's outputs before the router writes them"
+                sk._defer = True
+                extra += ", deferred to the router's call (V41_SK_SEG=b)"
             logger.info(f"SkSplit with the collapse and the norm: site {id(site)}, {sk.NCN} collapse cores{extra}")
     return sk
 
