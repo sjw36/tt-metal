@@ -139,6 +139,7 @@ inline void phase_sk_cn_compute(const uint32_t RT0) {
     constexpr uint32_t cb_scale = get_compile_time_arg_val(CTO + 19);
     constexpr uint32_t cb_sbc = get_compile_time_arg_val(CTO + 20);
     constexpr uint32_t cb_q = get_compile_time_arg_val(CTO + 21);
+    constexpr uint32_t QDQ_FIX = get_compile_time_arg_val(CTO + 22);
     constexpr auto FP32 = static_cast<uint32_t>(DataFormat::Float32);
     constexpr auto BF16 = static_cast<uint32_t>(DataFormat::Float16_b);
     constexpr uint32_t ONE = 0x3F800000u;
@@ -302,6 +303,9 @@ inline void phase_sk_cn_compute(const uint32_t RT0) {
             o.push_back(1);
             tile_regs_release();
         };
+        if constexpr (QDQ_FIX & 1) {
+            compute_kernel_hw_startup(cb_o, cb_scaler, cb_abs);  // variant 1
+        }
         ob.wait_front(NU);
         scal.wait_front(1);
         for (uint32_t b = 0; b < NU; ++b) {
@@ -316,6 +320,13 @@ inline void phase_sk_cn_compute(const uint32_t RT0) {
             reconfig_data_format(cb_abs, cb_scaler);
             reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_abs, cb_scaler, cb_scale);
             tile_regs_acquire();
+            if constexpr (QDQ_FIX & 2) {  // variant 2: DST tile 0 = the packed |x|, not the abs leftovers
+                reconfig_data_format_srca(cb_abs);
+                copy_init(cb_abs);
+                copy_tile(cb_abs, 0, 0);
+                reconfig_data_format(cb_abs, cb_scaler);
+                reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_abs, cb_scaler, cb_scale);
+            }
             reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_abs, cb_scaler, 0, 0, 0);
             reduce_uninit();
             MATH((SFPU_UNARY_INIT(unused)));

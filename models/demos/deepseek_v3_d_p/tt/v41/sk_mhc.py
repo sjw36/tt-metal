@@ -257,6 +257,7 @@ class SkSplit:
             cn_cp_ct = [cb_x, cb_w, cb_h, cb_out, cb_const, cb_mix, cb_p, cb_nsb, cb_lo, cb_t, cb_o, n, self.NU, self.NCN]
             cn_cp_ct += [_f32(1.0 / (self.C * self.tp)), _f32(self.norm[1])]
             cn_cp_ct += [int(self.qdq), cb_scaler, cb_abs, cb_scale, cb_sbc, cb_q]
+            cn_cp_ct += [int(os.environ.get("V41_SK_QDQ_FIX", "0"))]  # the QDQ variants under test, 0 = as before
             cn_wr_ct = [cb_mix, cb_p, cb_nsb, cb_o, self.NU] + acc(h_out)
             cn_wr_ct += [int(self.qdq), cb_q] + acc(q_out if q_out is not None else h_out)
             cn_rd_ct += [int(self.qdq), cb_scaler]
