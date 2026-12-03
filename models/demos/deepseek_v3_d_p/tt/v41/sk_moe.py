@@ -1343,6 +1343,12 @@ class TopkPieces:
     def sem_descs(self):
         return list(self.sems)
 
+    def role_mask(self, role, rt_role, core) -> int:
+        """the dm's role (its first runtime argument) as a bit; the shared rows' kernels take no mask"""
+        if role != "router":
+            return 0xFFFFFFFF
+        return 1 << int(rt_role["reader"][core][0])
+
     def __init__(self, topk, roles, rt, connections, cbs, sems, io, outputs, finish, extra, sem_base):
         self.topk, self.roles, self.rt, self.connections, self.cbs, self.sems = topk, roles, rt, connections, cbs, sems
         self.io, self.outputs, self.finish, self.extra, self.sem_base = io, outputs, finish, extra, sem_base

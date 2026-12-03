@@ -704,6 +704,15 @@ class OutPieces:
     def sem_descs(self):
         return list(self.sems)
 
+    def role_mask(self, role, rt_role, core) -> int:
+        """the core's roles as bits from its reader arguments: 0 the chip hub, 1 a wo_a owner, 2 an x sender, 3
+        a final owner, 4 a core with wo_b units, 5 a group hub (sk_out_reader.cpp's argument order)"""
+        rd = rt_role["reader"][core]
+        tp = self.out.tp
+        n_b = rd[28 + 3 * tp]
+        return (int(rd[3]) | (int(rd[18] != NONE) << 1) | (int(rd[19]) << 2) | (int(rd[27] != NONE) << 3)
+                | (int(n_b > 0) << 4) | (int(rd[4]) << 5))
+
 
 def _column_copy(w, mesh_device):
     """A column-sharded DRAM copy of ``w`` (``decode_dense.column_memory_config``), made at build, before any

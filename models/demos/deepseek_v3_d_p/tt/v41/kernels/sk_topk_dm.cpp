@@ -7,4 +7,4 @@
 
 #include "phase/sk_topk_dm.hpp"
 
-void kernel_main() { phase_sk_topk_dm<0, 0>(0); }
+void kernel_main() { phase_sk_topk_dm<0, 0, 0xFFFFFFFFu>(0); }

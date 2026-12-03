@@ -64,8 +64,9 @@ static inline uint32_t as_bits(float f) {
     return v.u;
 }
 
-template <uint32_t CTO, uint32_t SEMO>
+template <uint32_t CTO, uint32_t SEMO, uint32_t MASK>
 inline void phase_sk_topk_dm(const uint32_t RT0) {
+#define SK_ROLE(r) ((MASK >> (r)) & 1u)  // the roles this kernel's cores take
     const uint32_t role = get_arg_val<uint32_t>(RT0 + 0);
     const uint32_t idx = get_arg_val<uint32_t>(RT0 + 1);
     const uint32_t logits_addr = get_arg_val<uint32_t>(RT0 + 2);
@@ -183,11 +184,11 @@ inline void phase_sk_topk_dm(const uint32_t RT0) {
             gx.push_back(LQ);
             gw.push_back(LQ);
         };
-        if (role == 4) {  // helper (idx, q): its segment's reads; its compute and writer do the rest
+        if (SK_ROLE(4) && role == 4) {  // helper (idx, q): its segment's reads; its compute and writer do the rest
             gate_reads(get_arg_val<uint32_t>(RT0 + GA + 4), idx);
             return;
         }
-        if (role == 0) {
+        if (SK_ROLE(0) && role == 0) {
             const auto bias = TensorAccessor(bias_args, bias_addr, X_TILE);
             DataflowBuffer bb(cb_bias);
             bb.reserve_back(1);
@@ -216,7 +217,7 @@ inline void phase_sk_topk_dm(const uint32_t RT0) {
             gs.push_back(TP);
             return;
         }
-        if (role == 5) {  // the gate hub: the chip partials to the three peers, one line multicast a direction (rung 3b)
+        if (SK_ROLE(5) && role == 5) {  // the gate hub: the chip partials to the three peers, one line multicast a direction
             const uint32_t my_pos = get_arg_val<uint32_t>(RT0 + GA + 1);
             const uint32_t hx = get_arg_val<uint32_t>(RT0 + GA + 2), hy = get_arg_val<uint32_t>(RT0 + GA + 3);
             const uint32_t gready_addr = get_arg_val<uint32_t>(RT0 + GA + 5), grx_addr = get_arg_val<uint32_t>(RT0 + GA + 6);
@@ -295,7 +296,7 @@ inline void phase_sk_topk_dm(const uint32_t RT0) {
             return;
         }
     }
-    if (role == 0) {  // a column core
+    if (SK_ROLE(0) && role == 0) {  // a column core
         const auto logits = TensorAccessor(logits_args, logits_addr, X_TILE);
         const auto bias = TensorAccessor(bias_args, bias_addr, X_TILE);
         DataflowBuffer lb(cb_l), bb(cb_bias);
@@ -323,7 +324,7 @@ inline void phase_sk_topk_dm(const uint32_t RT0) {
         }
     };
 
-    if (role == 1) {  // row core r
+    if (SK_ROLE(1) && role == 1) {  // row core r
         const uint32_t r = idx;
         noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEMO + SEM_COL)), NC);
         DataflowBuffer ub(cb_u), kb(cb_b), tl(cb_tiles);
@@ -384,7 +385,7 @@ inline void phase_sk_topk_dm(const uint32_t RT0) {
         noc_async_atomic_barrier();
         return;
     }
-    if (role != 2) {
+    if (!SK_ROLE(2) || role != 2) {
         return;
     }
     // the out core

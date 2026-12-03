@@ -36,8 +36,9 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/dataflow_buffer.h"
 
-template <uint32_t CTO>
+template <uint32_t CTO, uint32_t MASK>
 inline void phase_sk_topk_compute(const uint32_t RT0) {
+#define SK_ROLE(r) ((MASK >> (r)) & 1u)  // the roles this kernel's cores take
     const uint32_t is_col = get_arg_val<uint32_t>(RT0 + 0);
     constexpr uint32_t cb_l = get_compile_time_arg_val(CTO + 0);
     constexpr uint32_t cb_bias = get_compile_time_arg_val(CTO + 1);
@@ -58,7 +59,7 @@ inline void phase_sk_topk_compute(const uint32_t RT0) {
     if constexpr (GATE) {
         static_assert(TP == 4, "the sum is (s0 + s1) + (s2 + s3)");
         const uint32_t grole = get_arg_val<uint32_t>(RT0 + 1);
-        if (grole == 0) {
+        if (!(SK_ROLE(0) || SK_ROLE(4)) || grole == 0) {  // no column or helper core here: no gate body
             return;
         }
         DataflowBuffer gx(cb_gx), gw(cb_gw), gp(cb_gp), gr(cb_grecv), gc(cb_gc), gs(cb_gsum);
@@ -128,7 +129,7 @@ inline void phase_sk_topk_compute(const uint32_t RT0) {
         tile_regs_release();
         gs.pop_front(TP);
     } else {
-        if (!is_col) {
+        if (SK_ROLE(1) && !is_col) {  // a row core's top-k, only where a group has row cores
             return;
         }
         compute_kernel_hw_startup(cb_l, cb_bias, cb_u);

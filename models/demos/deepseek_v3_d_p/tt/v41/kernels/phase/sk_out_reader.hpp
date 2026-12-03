@@ -34,7 +34,13 @@
 constexpr uint32_t SEM_GO = 0, SEM_XREADY = 1, SEM_GGO = 2, SEM_QR = 3, SEM_PARTS = 4;
 constexpr uint32_t SK_NO_COL = 0xFFFF;
 
-template <uint32_t CTO, uint32_t SEMO>
+#define SK_HUB (MASK & 1u)       // the roles this kernel's cores take: 0 the chip hub, 1 a wo_a owner,
+#define SK_OWNER (MASK & 2u)     // 2 an x sender, 3 a final owner, 4 a core with wo_b units, 5 a group hub; the
+#define SK_XS (MASK & 4u)        // paths of the others are compiled out (the core's kernel config ring is 70,656 B
+#define SK_FIN (MASK & 8u)       // for every RISC's text and the arguments); the standalone kernel has every bit
+#define SK_UNITS (MASK & 16u)
+#define SK_GHUB (MASK & 32u)
+template <uint32_t CTO, uint32_t SEMO, uint32_t MASK>
 inline void phase_sk_out_reader(const uint32_t RT0) {
     const uint32_t o_addr = get_arg_val<uint32_t>(RT0 + 0);
     const uint32_t wa_addr = get_arg_val<uint32_t>(RT0 + 1);
@@ -144,7 +150,7 @@ inline void phase_sk_out_reader(const uint32_t RT0) {
     // the row's stripe first
     xbuf.reserve_back(KA);
     const uint32_t x_l1 = xbuf.get_write_ptr();
-    if (x_sender) {
+    if (SK_XS && x_sender) {
         noc_async_read_set_trid(4);
         for (uint32_t t = x_first; t < x_first + x_count; ++t) {
             noc_async_read(o.get_noc_addr(g * KA + t), x_l1 + t * X_TILE, X_TILE);
@@ -206,13 +212,13 @@ inline void phase_sk_out_reader(const uint32_t RT0) {
     }
 
     // phase 1: the group's row, gathered by the group hub and multicast in the group's rows
-    if (x_sender) {
+    if (SK_XS && x_sender) {
         noc_async_read_barrier_with_trid(4);
         noc_async_write(x_l1 + x_first * X_TILE, get_noc_addr(ghub_nx, ghub_ny, x_l1 + x_first * X_TILE), x_count * X_TILE);
         noc_async_write_barrier();
         noc_semaphore_inc(get_noc_addr(ghub_nx, ghub_ny, get_semaphore(SEMO + SEM_XREADY)), 1);
     }
-    if (is_ghub) {
+    if (SK_GHUB && is_ghub) {
         noc_semaphore_wait_min(sem_ptr(SEM_XREADY), X_SENDERS);
         noc_async_write_multicast(x_l1, get_noc_multicast_addr(rx0, ry0, rx1, ry1, x_l1), KA * X_TILE, GROUP_N - 1);
         noc_async_write_barrier();
@@ -235,7 +241,7 @@ inline void phase_sk_out_reader(const uint32_t RT0) {
             issue_wob();
         }
     }
-    if (a_col != SK_NO_COL) {
+    if (SK_OWNER && a_col != SK_NO_COL) {
         noc_async_read_barrier_with_trid(1);
         wbuf.push_back(NBA * BLK);
         if constexpr (WOB_LATE == 2 || WOB_LATE == 3) {
@@ -277,7 +283,7 @@ inline void phase_sk_out_reader(const uint32_t RT0) {
         }
     };
     uint32_t send_l1 = 0, recv_l1 = 0;
-    if (is_hub) {
+    if (SK_HUB && is_hub) {
         DataflowBuffer sb(cb_send), rb(cb_recv);
         send_l1 = sb.get_write_ptr();
         recv_l1 = rb.get_write_ptr();
@@ -317,7 +323,7 @@ inline void phase_sk_out_reader(const uint32_t RT0) {
     xbb.reserve_back(KB);
     DataflowBuffer info(cb_info);
     volatile tt_l1_ptr uint32_t* inf = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(info.get_write_ptr());
-    if (is_hub) {
+    if (SK_HUB && is_hub) {
         inf[0] = send_l1;  // the hub's send and receive areas, multicast with the row
         inf[1] = recv_l1;
         noc_semaphore_wait_min(sem_ptr(SEM_QR), G * NA);
@@ -333,12 +339,12 @@ inline void phase_sk_out_reader(const uint32_t RT0) {
     xbb.push_back(KB);
     noc_async_read_barrier_with_trid(2);
     stamp();  // wo_b's blocks in
-    if (n_b) {
+    if (SK_UNITS && n_b) {
         wbuf.push_back(n_b * NBB * BLK);
     }
 
     // phase 3: the reduce-scatter's exchange (the hub), then the final owners pull the peers' partials
-    if (is_hub) {
+    if (SK_HUB && is_hub) {
         noc_semaphore_wait_min(sem_ptr(SEM_PARTS), (TP - 1) * NF);
         stamp();  // hub: the partials for the peers in
         noc_semaphore_wait_min(gsem_ready, TP - 1);
@@ -367,7 +373,7 @@ inline void phase_sk_out_reader(const uint32_t RT0) {
         *go = 3;
         noc_semaphore_set_multicast(get_semaphore(SEMO + SEM_GO), get_noc_multicast_addr(gx0, gy0, gx1, gy1, get_semaphore(SEMO + SEM_GO)), GRID_N - 1);
     }
-    if (fin != SK_NO_COL) {
+    if (SK_FIN && fin != SK_NO_COL) {
         if constexpr (POST) {
             // the residual's four tiles of column fin, post and comb; the 20 coefficient tiles built
             // here as mhc_mix_reader.cpp builds them (tile j * 5 + k: term k of output j, h first), while the
@@ -442,7 +448,7 @@ inline void phase_sk_out_reader(const uint32_t RT0) {
         }
     }
 
-    if (is_hub) {
+    if (SK_HUB && is_hub) {
         noc_semaphore_inc(get_noc_addr(my_nx, my_ny, gsem_rx_addr), (uint32_t)(0u - LINKS * (TP - 1)));
         fabric.close();
         if constexpr (LINKS == 2) {

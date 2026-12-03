@@ -7,4 +7,4 @@
 
 #include "phase/sk_out_reader.hpp"
 
-void kernel_main() { phase_sk_out_reader<0, 0>(0); }
+void kernel_main() { phase_sk_out_reader<0, 0, 0xFFFFFFFFu>(0); }

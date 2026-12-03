@@ -11,7 +11,7 @@ kernels that use any), its runtime arguments at index RT0; the standalone kernel
 (0[, 0], 0). A segment kernel, ``kernels/seg_<segment>_<group>_<risc>.cpp`` (``gen_seg.py``), calls one group's phase
 headers in order with the barrier of ``kernels/phase/seg_barrier.hpp`` between them; a group is the cores that run the
 same header (or none) in every phase. Every segment kernel takes the compile-time prefix ``[NPH, SEM_BAR, SEM_GO, NBAR,
-HUB_X, HUB_Y] + [CTO_k, SEMO_k, NSEM_k] a phase`` and the runtime prefix ``[NPH] + [len_k] a phase`` (the hub group's reader:
+HUB_X, HUB_Y] + [CTO_k, SEMO_k, NSEM_k, MASK_k] a phase`` and the runtime prefix ``[NPH] + [len_k] a phase`` (the hub group's reader:
 then ``[NC, x, y, ...]``, the cores it releases), then the phases' blocks (a skipped phase: len 0, no block).
 
 Fabric connections: a phase whose kernel reads its connection arguments right after its own last argument must be the
@@ -355,13 +355,20 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
                 is_hub_group = hub_xy in cores
                 for risc in RISCS:
                     cts = [list(pieces[k].roles[role][risc][1]) if role else [] for k, role in enumerate(roles)]
-                    offs, o = [], 6 + 3 * nph
+                    offs, o = [], 6 + 4 * nph
                     for ct in cts:
                         offs.append(o)
                         o += len(ct)
                     ct_all = [nph, sem_bar, sem_go, nbar, hub_noc.x, hub_noc.y]
                     for k in range(nph):
-                        ct_all += [offs[k], getattr(pieces[k], "sem_base", 0), nsem[k]]
+                        # the role mask: the OR over the group's cores of the piece's role bits (a kernel drops the
+                        # paths of roles none of its cores take, the kernel config ring)
+                        mask = 0xFFFFFFFF
+                        if roles[k] and hasattr(pieces[k], "role_mask"):
+                            mask = 0
+                            for core in cores:
+                                mask |= pieces[k].role_mask(roles[k], rts[k][roles[k]], core)
+                        ct_all += [offs[k], getattr(pieces[k], "sem_base", 0), nsem[k], mask]
                     for ct in cts:
                         ct_all += ct
                     ra = ttnn.RuntimeArgs()

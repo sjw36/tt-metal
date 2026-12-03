@@ -7,4 +7,4 @@
 
 #include "phase/sk_out_compute.hpp"
 
-void kernel_main() { phase_sk_out_compute<0>(0); }
+void kernel_main() { phase_sk_out_compute<0, 0xFFFFFFFFu>(0); }

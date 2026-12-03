@@ -40,7 +40,13 @@
 
 constexpr uint32_t SK_NO_COL = 0xFFFF;
 
-template <uint32_t CTO>
+#define SK_HUB (MASK & 1u)       // the roles this kernel's cores take: 0 the chip hub, 1 a wo_a owner,
+#define SK_OWNER (MASK & 2u)     // 2 an x sender, 3 a final owner, 4 a core with wo_b units, 5 a group hub; the
+#define SK_XS (MASK & 4u)        // paths of the others are compiled out (the core's kernel config ring is 70,656 B
+#define SK_FIN (MASK & 8u)       // for every RISC's text and the arguments); the standalone kernel has every bit
+#define SK_UNITS (MASK & 16u)
+#define SK_GHUB (MASK & 32u)
+template <uint32_t CTO, uint32_t MASK>
 inline void phase_sk_out_compute(const uint32_t RT0) {
     const uint32_t a_col = get_arg_val<uint32_t>(RT0 + 0);
     const uint32_t n_b = get_arg_val<uint32_t>(RT0 + 1);
@@ -106,7 +112,7 @@ inline void phase_sk_out_compute(const uint32_t RT0) {
         tile_regs_release();
     };
 
-    if (a_col != SK_NO_COL) {
+    if (SK_OWNER && a_col != SK_NO_COL) {
         xb.wait_front(KA);
         product(cb_x, KA, cb_nn);  // wo_a's column, bf16 as the reference's
         xb.pop_front(KA);
@@ -153,7 +159,7 @@ inline void phase_sk_out_compute(const uint32_t RT0) {
         nn.pop_front(1);
     }
 
-    if (n_b) {
+    if (SK_UNITS && n_b) {
         xbb.wait_front(KB);
         for (uint32_t u = 0; u < n_b; ++u) {
             product(cb_xb, KB, cb_bo);  // a wo_b partial, bf16 as the reference's
@@ -161,7 +167,7 @@ inline void phase_sk_out_compute(const uint32_t RT0) {
         xbb.pop_front(KB);
     }
 
-    if (is_fin) {  // the reduce-scatter's sum, (s0 + s1) + (s2 + s3), fp32, packed bf16
+    if (SK_FIN && is_fin) {  // the reduce-scatter's sum, (s0 + s1) + (s2 + s3), fp32, packed bf16
         sum.wait_front(4);
         reconfig_data_format(cb_sum, cb_sum);
         add_init(cb_sum, cb_sum);
