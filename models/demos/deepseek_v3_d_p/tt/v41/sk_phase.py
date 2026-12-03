@@ -215,7 +215,7 @@ def pool_cbs(pieces: list, max_indices: int = 64):
     return out, regions, per_core
 
 
-def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem_bar: int, finish=True, pool=None) -> list:
+def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem_bar: int, finish=True, pool=None, extra_connections=()) -> list:
     """One program a chip from the ``pieces`` of each phase's program, in phase order; returns each phase's outputs.
     ``name`` picks the generated kernels ``seg_<name>_<group>_<risc>.cpp``; ``hub`` is the logical core whose reader
     runs the barrier's release (a core of every phase's first-reader group or any group: it must be in the program);
@@ -415,6 +415,14 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
                         ref.append(int(has))
                         if has:
                             ref.extend(ttnn.setup_fabric_connection(me, nb, link, prog, core))
+            # a probe's knob: connections registered on a core's reader to the TP neighbours that no kernel opens
+            # (their words sit after the list, unread), to see whether a connection's existence alone disturbs another's
+            for core, link in extra_connections:
+                ref = prog.kernels[kindex[((core.x, core.y), "reader")]].runtime_args[core.x][core.y]
+                for nb_col, has in ((col + 1, col + 1 < tp), (col - 1, col > 0)):
+                    if has:
+                        nb, _, _ = node(r, nb_col)
+                        ref.extend(ttnn.setup_fabric_connection(me, nb, link, prog, core))
             coord = ttnn.MeshCoordinate(r, col)
             mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
     io = []

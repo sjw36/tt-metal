@@ -159,9 +159,10 @@ def test_sk_p2(mesh_device, device_params):
         o, post = out_inputs(0)
         pre = pres(100)
         y0, st0 = sko0(o, post=post)
-        if only == "out":
+        if only in ("out", "outconn"):
             po = sko._pieces(o, post, cb_map=OUT_MAP, sem_base=SEM_OUT)
-            run_phases([po], "p2a", sub, sp, tp, skn._node, hub=sko.hub_logical, sem_bar=5)
+            extra = [(ttnn.CoreCoord(0, 0), 0)] if only == "outconn" else []  # a second, never opened connection on link 0
+            run_phases([po], "p2a", sub, sp, tp, skn._node, hub=sko.hub_logical, sem_bar=5, extra_connections=extra)
             got = list(po.outputs)
             names = ["y", "streams"]
             ref = [y0, st0]
