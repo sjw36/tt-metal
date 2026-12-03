@@ -31,6 +31,28 @@ inline void seg_hub_release(uint32_t k, uint32_t nbar, uint32_t xy0, uint32_t nc
     noc_async_atomic_barrier();
 }
 
+// the hub's reader releases every core by multicast, one write a rectangle of the program's cores (the
+// runtime arguments [r0, 5 words a rectangle): NoC x0, y0, x1, y1 and the destination count, the hub itself not
+// counted where it lies inside), the pattern of sk_shared_reader's SEM_ACT release: the local semaphore set
+// to k, then its value multicast. 118 unicasts cost ~8 us a barrier, a multicast a few hundred ns.
+template <uint32_t SEM_BAR, uint32_t SEM_GO>
+inline void seg_hub_release_mcast(uint32_t k, uint32_t nbar, uint32_t r0, uint32_t nrect) {
+    volatile tt_l1_ptr uint32_t* bar = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_BAR));
+    noc_semaphore_wait_min(bar, k * nbar);
+    volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_GO));
+    *go = k;
+    for (uint32_t i = 0; i < nrect; ++i) {
+        const uint32_t a = r0 + 5 * i;
+        const uint32_t x0 = get_arg_val<uint32_t>(a), y0 = get_arg_val<uint32_t>(a + 1);
+        const uint32_t x1 = get_arg_val<uint32_t>(a + 2), y1 = get_arg_val<uint32_t>(a + 3);
+        const uint32_t nd = get_arg_val<uint32_t>(a + 4);
+        if (nd) {
+            noc_semaphore_set_multicast(get_semaphore(SEM_GO), get_noc_multicast_addr(x0, y0, x1, y1, get_semaphore(SEM_GO)), nd);
+        }
+    }
+    noc_async_write_barrier();
+}
+
 // any other reader before phase k (k >= 1)
 template <uint32_t SEM_GO>
 inline void seg_reader_wait(uint32_t k) {

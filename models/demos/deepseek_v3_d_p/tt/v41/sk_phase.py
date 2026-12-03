@@ -51,7 +51,7 @@ def run_segment(calls: list) -> list:
     for other in (c[0] for c in calls[1:]):
         assert other.mesh is sk.mesh and other.split_coords == sk.split_coords and other.cn_coords == sk.cn_coords, "one core layout a segment"
     pieces = [c[0]._pieces(c[1], c[2], sem_base=SEMS_PER_PHASE * k) for k, c in enumerate(calls)]
-    return run_phases(pieces, "p0", sk.mesh, sk.rows, sk.tp, sk._node, hub=ttnn.CoreCoord(0, 0), sem_bar=SEMS_PER_PHASE * nph)
+    return run_phases(pieces, "p0" if nph == 2 else "p0a", sk.mesh, sk.rows, sk.tp, sk._node, hub=ttnn.CoreCoord(0, 0), sem_bar=SEMS_PER_PHASE * nph)
 
 
 def _sem_descs(p):
@@ -97,7 +97,28 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
     all_noc = [noc(c) for c in all_cores]
     hub_noc = noc(hub_xy)
     nbar = len(all_cores)  # every core's writer increments the hub's SEM_BAR once a phase
-    xy = [v for c in all_noc for v in (c.x, c.y)]
+    # the release: a multicast a rectangle of the program's cores (runs of logical x a row, equal runs on consecutive
+    # rows merged), NoC coordinates and the destination count (the hub not counted inside its own rectangle)
+    runs = {}
+    for cx, cy in all_cores:
+        runs.setdefault(cy, []).append(cx)
+    rects = []  # [x0, y0, x1, y1] logical
+    for cy in sorted(runs):
+        xs = sorted(runs[cy])
+        start = xs[0]
+        for a, b in zip(xs, xs[1:] + [None]):
+            if b != a + 1:
+                if rects and rects[-1][3] == cy - 1 and rects[-1][0] == start and rects[-1][2] == a:
+                    rects[-1][3] = cy
+                else:
+                    rects.append([start, cy, a, cy])
+                start = b
+    rect_words = []
+    for x0, y0, x1, y1 in rects:
+        n = (x1 - x0 + 1) * (y1 - y0 + 1) - (1 if x0 <= hub_xy[0] <= x1 and y0 <= hub_xy[1] <= y1 else 0)
+        n0, n1 = noc((x0, y0)), noc((x1, y1))
+        rect_words += [n0.x, n0.y, n1.x, n1.y, n]
+    assert sum(w for w in rect_words[4::5]) == nbar - 1, (rects, nbar)
     sem_go = sem_bar + 1
     # --- the CBs: the union, same size where an index is shared across pieces
     cbs, seen = [], {}
@@ -122,11 +143,18 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
     def merged_compute(roles):
         cfgs = [pieces[k].roles[role]["compute"][2] for k, role in enumerate(roles) if role]
         c0 = cfgs[0]
-        out = ttnn.ComputeConfigDescriptor(math_fidelity=c0.math_fidelity, fp32_dest_acc_en=c0.fp32_dest_acc_en, math_approx_mode=c0.math_approx_mode)
+        same = ("math_fidelity", "fp32_dest_acc_en", "math_approx_mode", "bfp8_pack_precise", "enable_trisc2_rvv")
+        for c in cfgs:
+            assert all(getattr(c, f) == getattr(c0, f) for f in same), ("one compute config a group", [(f, getattr(c, f), getattr(c0, f)) for f in same])
+        # dst_full_sync_en: the whole kernel's DST sync mode; a phase written for the half-sync mode is correct under the
+        # full one (fewer DST tiles in use, the same arithmetic), so the group takes it if any phase needs it
+        out = ttnn.ComputeConfigDescriptor(math_fidelity=c0.math_fidelity, fp32_dest_acc_en=c0.fp32_dest_acc_en, math_approx_mode=c0.math_approx_mode,
+                                           dst_full_sync_en=any(c.dst_full_sync_en for c in cfgs))
+        out.bfp8_pack_precise = c0.bfp8_pack_precise
+        out.enable_trisc2_rvv = c0.enable_trisc2_rvv
         modes = [ttnn.UnpackToDestMode.Default] * 64
         any_mode = False
         for c in cfgs:
-            assert (c.math_fidelity, c.fp32_dest_acc_en, c.math_approx_mode) == (c0.math_fidelity, c0.fp32_dest_acc_en, c0.math_approx_mode), "one compute config a group"
             for i, m in enumerate(list(c.unpack_to_dest_mode)):
                 if m != ttnn.UnpackToDestMode.Default:
                     assert modes[i] in (ttnn.UnpackToDestMode.Default, m), (i, modes[i], m)
@@ -164,8 +192,8 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
                         idx_phases = [k for k, role in enumerate(roles) if role and any(
                             c[0] == role and c[1] == risc and (c[2].x, c[2].y) == core and c[5] for c in _connections(pieces[k], r, col))]
                         prefix = [nph] + [len(b) + (1 if k in idx_phases else 0) for k, b in enumerate(blocks)]
-                        if is_hub_group and risc == "reader" and core == hub_xy:
-                            prefix += [nbar] + xy
+                        if is_hub_group and risc == "reader" and core == hub_xy and nph > 1:
+                            prefix += [len(rects)] + rect_words
                         total = len(prefix) + sum(len(b) for b in blocks) + len(idx_phases)
                         args = list(prefix)
                         for k, b in enumerate(blocks):

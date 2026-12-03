@@ -8,7 +8,7 @@
 //
 // spec: p0 hub_hub reader: sk_split_hub_reader,sk_split_hub_reader
 // compile_time_args = [NPH, SEM_BAR, SEM_GO, NBAR, HUB_X, HUB_Y] + [CTO_k, SEMO_k] a phase + the phases' blocks
-// runtime args      = [NPH] + [len_k] a phase, NC, (x, y) x NC + the phases' blocks
+// runtime args      = [NPH] + [len_k] a phase, NRECT, (x0, y0, x1, y1, ndests) x NRECT + the phases' blocks
 #include "phase/sk_split_hub_reader.hpp"
 #include "phase/sk_split_hub_reader.hpp"
 #include "phase/seg_barrier.hpp"
@@ -21,11 +21,11 @@ void kernel_main() {
     constexpr uint32_t nbar = get_compile_time_arg_val(3), hub_x = get_compile_time_arg_val(4), hub_y = get_compile_time_arg_val(5);
     (void)nbar; (void)hub_x; (void)hub_y;
     uint32_t rt = 1 + NPH;
-    const uint32_t nc = get_arg_val<uint32_t>(rt), xy0 = rt + 1;
-    rt += 1 + 2 * nc;
+    const uint32_t nrect = get_arg_val<uint32_t>(rt), r0 = rt + 1;
+    rt += 1 + 5 * nrect;
     phase_sk_split_hub_reader<get_compile_time_arg_val(6)>(rt);  // phase 0
     rt += get_arg_val<uint32_t>(1);
-    seg_hub_release<SEM_BAR, SEM_GO>(1, nbar, xy0, nc);
+    seg_hub_release_mcast<SEM_BAR, SEM_GO>(1, nbar, r0, nrect);
     phase_sk_split_hub_reader<get_compile_time_arg_val(8)>(rt);  // phase 1
     (void)rt;
 }
