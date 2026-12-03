@@ -5,7 +5,7 @@
 // Phase header: kernels/mhc_proj_reader.cpp's body with its compile-time arguments at
 // offset CTO and its runtime arguments at index RT0 (the phase framework); the standalone
 // kernel is the wrapper kernels/mhc_proj_reader.cpp (CTO = 0, RT0 = 0). Converted mechanically: no other
-// change to the body but the hub reader's connection index word.
+// change to the body but the hub reader's connection index word and two end-of-phase CB pops.
 #pragma once
 // Reader of the fused V4.1 mHC projection (mhc_proj_compute.cpp): streams the KT tiles of each tile row r of x
 // [T, KT tiles], BK per block; the writer (mhc_proj_writer.cpp) streams the matching weight blocks. Each core starts

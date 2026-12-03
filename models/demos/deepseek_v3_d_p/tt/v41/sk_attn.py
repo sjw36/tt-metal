@@ -458,21 +458,25 @@ class SkOut:
         n = self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
         return n, int(n.chip_id), int(n.mesh_id)
 
-    def __call__(self, o, post=None):
-        """``post``: ``(residual, post, comb)`` of the attention site's ``hc_post``: then returns
-        ``(y, streams)``, ``streams`` = ``fused_hc_post(y, residual, post, comb, 4)`` built by the final
-        owners as an epilogue."""
+    def _pieces(self, o, post=None, cb_map=None, sem_base: int = 0):
+        """The program's pieces (the phase framework; ``SkTopk._pieces`` is the pattern): the one
+        role ``out`` on the grid with its three (header, compile-time list, config), ``rt(r, col)``, ``connections(r,
+        col)`` (the hub's, one a link, read through an index word), the CBs through ``cb_map`` with their specs, the
+        five semaphores at the window ``sem_base`` and the io tensors and outputs. ``post``: ``(residual, post, comb)``
+        of the attention site's ``hc_post``: then the outputs are ``(y, streams)``, ``streams`` =
+        ``fused_hc_post(y, residual, post, comb, 4)`` built by the final owners as an epilogue; else ``(y,)``."""
         assert o.dtype == ttnn.bfloat16 and o.layout == ttnn.TILE_LAYOUT, (o.dtype, o.layout)
         assert tuple(int(d) for d in o.padded_shape) == (1, self.G, _TILE, self.KA * _TILE), o.padded_shape
         assert not o.memory_config().is_sharded() and o.memory_config().buffer_type == ttnn.BufferType.DRAM
+        m = (lambda i: i) if cb_map is None else (lambda i: cb_map[i])
         y = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, 1, _TILE, self.NF * _TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
         )
         wa, wb = self.ws
-        cb_x, cb_w, cb_xb, cb_sum, cb_scaler, cb_abs, cb_scale, cb_sbc, cb_nn, cb_t32 = 0, 1, 2, 3, 4, 5, 6, 7, 8, 9
-        cb_info, cb_a8, cb_bo, cb_y = 10, 16, 17, 18
-        cb_send, cb_recv, cb_hdr = 19, 20, 21
-        cb_res, cb_coef, cb_csrc, cb_h, cb_new = 11, 12, 13, 22, 23  # post only
+        cb_x, cb_w, cb_xb, cb_sum, cb_scaler, cb_abs, cb_scale, cb_sbc, cb_nn, cb_t32 = (m(i) for i in range(10))
+        cb_info, cb_a8, cb_bo, cb_y = m(10), m(16), m(17), m(18)
+        cb_send, cb_recv, cb_hdr = m(19), m(20), m(21)
+        cb_res, cb_coef, cb_csrc, cb_h, cb_new = m(11), m(12), m(13), m(22), m(23)  # post only
         streams = None
         if post is not None:
             res, pst, cmb = post
@@ -509,99 +513,124 @@ class SkOut:
         ct_compute += [int(post is not None), cb_res, cb_coef, cb_h, cb_new]
         h = self.noc[self.hub_index]
 
-        cbs = self._cbs(post is not None)
+        cbs = self._cbs(post is not None, cb_map)
         post_rd = [res.buffer_address(), pst.buffer_address(), cmb.buffer_address()] if post is not None else []
         post_wr = [streams.buffer_address()] if post is not None else []
         rows_per_group = self.gy // self.G
+        this = self
+        X_SENDERS = self.X_SENDERS
+
+        def rt(r, col):
+            """every kernel's runtime arguments on chip (r, col): {"out": {risc: {(x, y): [...]}}}; the hub reader's
+            list ends with its units: the index word of its connection words follows (the builder's)"""
+            pos = col
+            peers = []
+            for q in range(this.tp):
+                if q == pos:
+                    peers += [0, 0, 0]
+                else:
+                    _, chip, mesh = this._node(r, q)
+                    peers += [chip, mesh, int(q > pos)]
+            rd, wr, cm = {}, {}, {}
+            for i in range(this.n_cores):
+                cx, cy = i % this.gx, i // this.gx
+                g = cy // rows_per_group
+                ghub = this.noc[g * this.per_group]
+                r0, r1 = this.noc[g * this.per_group], this.noc[(g + 1) * this.per_group - 1]
+                local = i - g * this.per_group
+                a_col = local - 1 if 1 <= local <= this.NA else NONE  # wo_a's column of group g, or none
+                x_sender = local < X_SENDERS
+                stripe, extra = divmod(this.KA, X_SENDERS)
+                x_first = local * stripe + min(local, extra) if x_sender else 0
+                x_count = (stripe + (local < extra)) if x_sender else 0
+                units = this.bunits[i]
+                fin = [j % this.NF for j in units if j // this.NF == pos]  # the final column this core owns
+                mn = this.noc[i]
+                rd[(cx, cy)] = (
+                    [o.buffer_address(), wa.buffer_address(), wb.buffer_address(), int(i == this.hub_index), int(local == 0)]
+                    + [h.x, h.y, ghub.x, ghub.y, r0.x, r0.y, r1.x, r1.y]
+                    + list(this.noc_rect())
+                    + [g, a_col, int(x_sender), x_first, x_count, pos, gready, grx, mn.x, mn.y]
+                    + [fin[0] if fin else NONE]
+                    + peers
+                    + [len(units)]
+                    + units
+                    + (post_rd if fin else [])  # never the hub's: its index word and fabric args follow its units
+                )
+                wr[(cx, cy)] = [y.buffer_address(), h.x, h.y, g, a_col, pos, fin[0] if fin else NONE, len(units)] + units + post_wr
+                cm[(cx, cy)] = [a_col, len(units), int(bool(fin))]
+            return {"out": {"reader": rd, "writer": wr, "compute": cm}}
+
+        def connections(r, col):
+            """the hub's fabric connections, one a link, to the TP neighbours, read through the index word after the
+            hub reader's units (index_word True): (role, risc, logical core, link, [(has, neighbour node)], True)"""
+            out_c = []
+            for link in range(this.links):  # a connection manager a link
+                dirs = []
+                for nb_col, has in ((col + 1, col + 1 < this.tp), (col - 1, col > 0)):
+                    dirs.append((has, this._node(r, nb_col)[0] if has else None))
+                out_c.append(("out", "reader", this.hub_logical, link, dirs, True))
+            return out_c
+
+        roles = {"out": {"cores": self.cores,
+                         "reader": ("sk_out_reader", ct_reader, ttnn.ReaderConfigDescriptor()),
+                         "writer": ("sk_out_writer", ct_writer, ttnn.WriterConfigDescriptor()),
+                         "compute": ("sk_out_compute", ct_compute, self.compute if post is None else self._post_compute(cb_res, cb_coef))}}
+        sems = [(sem_base + s, self.cores) for s in range(5)]
+        io = [o, wa, wb] + ([res, pst, cmb] if post is not None else []) + [y] + ([streams] if streams is not None else [])
+        outputs = (y, streams) if post is not None else (y,)
+        from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import cb_specs_of
+
+        pieces = OutPieces(self, roles, rt, connections, cbs, sems, io, outputs, sem_base)
+        pieces.cb_specs = cb_specs_of(cbs, self._fmt_of)
+        return pieces
+
+    def __call__(self, o, post=None):
+        """The standalone program from the pieces (its kernels the one-phase wrappers): ``y``, or ``(y,
+        streams)`` with ``post``."""
+        pieces = self._pieces(o, post)
         mpd = ttnn.MeshProgramDescriptor()
         for r in range(self.rows):
             for col in range(self.cols):
-                pos = col
                 me, _, _ = self._node(r, col)
-                peers = []
-                for q in range(self.tp):
-                    if q == pos:
-                        peers += [0, 0, 0]
-                    else:
-                        _, chip, mesh = self._node(r, q)
-                        peers += [chip, mesh, int(q > pos)]
-                rd, wr, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-                for i in range(self.n_cores):
-                    cx, cy = i % self.gx, i // self.gx
-                    g = cy // rows_per_group
-                    ghub = self.noc[g * self.per_group]
-                    r0, r1 = self.noc[g * self.per_group], self.noc[(g + 1) * self.per_group - 1]
-                    local = i - g * self.per_group
-                    a_col = local - 1 if 1 <= local <= self.NA else NONE  # wo_a's column of group g, or none
-                    x_sender = local < self.X_SENDERS
-                    stripe, extra = divmod(self.KA, self.X_SENDERS)
-                    x_first = local * stripe + min(local, extra) if x_sender else 0
-                    x_count = (stripe + (local < extra)) if x_sender else 0
-                    units = self.bunits[i]
-                    fin = [j % self.NF for j in units if j // self.NF == pos]  # the final column this core owns
-                    mn = self.noc[i]
-                    rd[cx][cy] = (
-                        [o.buffer_address(), wa.buffer_address(), wb.buffer_address(), int(i == self.hub_index), int(local == 0)]
-                        + [h.x, h.y, ghub.x, ghub.y, r0.x, r0.y, r1.x, r1.y]
-                        + list(self.noc_rect())
-                        + [g, a_col, int(x_sender), x_first, x_count, pos, gready, grx, mn.x, mn.y]
-                        + [fin[0] if fin else NONE]
-                        + peers
-                        + [len(units)]
-                        + units
-                        + (post_rd if fin else [])  # never the hub's: its fabric args follow its units
-                    )
-                    wr[cx][cy] = [y.buffer_address(), h.x, h.y, g, a_col, pos, fin[0] if fin else NONE, len(units)] + units + post_wr
-                    cm[cx][cy] = [a_col, len(units), int(bool(fin))]
-                kernels = [
-                    ttnn.KernelDescriptor(
-                        kernel_source=f"{_KERNELS}/sk_out_reader.cpp",
-                        core_ranges=self.cores,
-                        compile_time_args=ct_reader,
-                        runtime_args=rd,
-                        config=ttnn.ReaderConfigDescriptor(),
-                    ),
-                    ttnn.KernelDescriptor(
-                        kernel_source=f"{_KERNELS}/sk_out_writer.cpp",
-                        core_ranges=self.cores,
-                        compile_time_args=ct_writer,
-                        runtime_args=wr,
-                        config=ttnn.WriterConfigDescriptor(),
-                    ),
-                    ttnn.KernelDescriptor(
-                        kernel_source=f"{_KERNELS}/sk_out_compute.cpp",
-                        core_ranges=self.cores,
-                        compile_time_args=ct_compute,
-                        runtime_args=cm,
-                        config=self.compute if post is None else self._post_compute(cb_res, cb_coef),
-                    ),
-                ]
-                sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=self.cores, initial_value=0) for s in range(5)]
-                prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
+                rt = pieces.rt(r, col)
+                kernels, index = [], {}
+                for role in pieces.order():
+                    for risc in ("reader", "writer", "compute"):
+                        name, ct, config = pieces.roles[role][risc]
+                        ra = ttnn.RuntimeArgs()
+                        for (x, yy), args in rt[role][risc].items():
+                            ra[x][yy] = list(args)
+                        index[(role, risc)] = len(kernels)
+                        kernels.append(ttnn.KernelDescriptor(kernel_source=f"{_KERNELS}/{name}.cpp", core_ranges=pieces.roles[role]["cores"],
+                                                             compile_time_args=ct, runtime_args=ra, config=config))
+                sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=cores, initial_value=0) for s, cores in pieces.sems]
+                prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=pieces.cbs)
                 hl = self.hub_logical
-                ref = prog.kernels[0].runtime_args[hl.x][hl.y]
-                for link in range(self.links):  # a connection manager a link
-                    for nb_col, has in ((col + 1, pos + 1 < self.tp), (col - 1, pos > 0)):
+                ref = prog.kernels[index[("out", "reader")]].runtime_args[hl.x][hl.y]
+                ref.append(len(ref) + 1)  # the index word: the connection words follow it
+                for role, risc, core, link, dirs, _index_word in pieces.connections(r, col):
+                    for has, nb in dirs:
                         ref.append(int(has))
                         if has:
-                            nb, _, _ = self._node(r, nb_col)
-                            ref.extend(ttnn.setup_fabric_connection(me, nb, link, prog, hl))
+                            ref.extend(ttnn.setup_fabric_connection(me, nb, link, prog, core))
                 coord = ttnn.MeshCoordinate(r, col)
                 mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
-        if post is not None:
-            ttnn.generic_op([o, wa, wb, res, pst, cmb, y, streams], mpd)
-            return y, streams
-        ttnn.generic_op([o, wa, wb, y], mpd)
-        return y
+        ttnn.generic_op(pieces.io, mpd)
+        return pieces.outputs if post is not None else pieces.outputs[0]
 
-    def _cbs(self, post: bool) -> list:
-        """The program's CBs (also read by the budget probe), indices as :meth:`__call__` names them."""
-        cb_x, cb_w, cb_xb, cb_sum, cb_scaler, cb_abs, cb_scale, cb_sbc, cb_nn, cb_t32 = 0, 1, 2, 3, 4, 5, 6, 7, 8, 9
-        cb_info, cb_a8, cb_bo, cb_y = 10, 16, 17, 18
-        cb_send, cb_recv, cb_hdr = 19, 20, 21
-        cb_res, cb_coef, cb_csrc, cb_h, cb_new = 11, 12, 13, 22, 23  # post only
+    def _cbs(self, post: bool, cb_map=None) -> list:
+        """The program's CBs (also read by the budget probe), indices as :meth:`__call__` names them, through
+        ``cb_map`` (a segment relocates them); ``self._fmt_of`` records each index's (format, page) for the pool."""
+        m = (lambda i: i) if cb_map is None else (lambda i: cb_map[i])
+        cb_x, cb_w, cb_xb, cb_sum, cb_scaler, cb_abs, cb_scale, cb_sbc, cb_nn, cb_t32 = (m(i) for i in range(10))
+        cb_info, cb_a8, cb_bo, cb_y = m(10), m(16), m(17), m(18)
+        cb_send, cb_recv, cb_hdr = m(19), m(20), m(21)
+        cb_res, cb_coef, cb_csrc, cb_h, cb_new = m(11), m(12), m(13), m(22), m(23)  # post only
+        fmt_of = self._fmt_of = {}
 
         def cb(index, fmt, pages, page, cores=None):
+            fmt_of[index] = (fmt, page)
             f = ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=page)
             return ttnn.CBDescriptor(total_size=pages * page, core_ranges=cores or self.cores, format_descriptors=[f])
 
@@ -649,6 +678,24 @@ class SkOut:
     def noc_rect(self):
         c00, c11 = self.noc[0], self.noc[-1]
         return c00.x, c00.y, c11.x, c11.y
+
+
+
+
+class OutPieces:
+    """What :meth:`SkOut._pieces` returns: ``roles["out"]`` = {"cores", "reader": (phase name, compile-time
+    list, config), "writer": ..., "compute": ...}; ``rt(r, col)``; ``connections(r, col)``; ``cbs`` (+ ``cb_specs``);
+    ``sems`` [(id, cores)]; ``io``; ``outputs``; ``sem_base``."""
+
+    def __init__(self, out, roles, rt, connections, cbs, sems, io, outputs, sem_base):
+        self.out, self.roles, self.rt, self.connections, self.cbs, self.sems = out, roles, rt, connections, cbs, sems
+        self.io, self.outputs, self.sem_base = io, outputs, sem_base
+
+    def order(self):
+        return ["out"]
+
+    def sem_descs(self):
+        return list(self.sems)
 
 
 def _column_copy(w, mesh_device):

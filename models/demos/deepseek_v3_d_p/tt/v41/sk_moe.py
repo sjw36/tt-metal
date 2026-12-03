@@ -881,7 +881,10 @@ class SkTopk:
                 "writer": ("sk_shared_writer", ct_wr, ttnn.WriterConfigDescriptor()),
                 "compute": ("sk_shared_compute", ct_cm, cfg)}
 
+        fmt_of = {}
+
         def cb(index, fmt, page, pages, cores):
+            fmt_of[index] = (fmt, page)
             f = ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=page)
             return ttnn.CBDescriptor(total_size=pages * page, core_ranges=cores, format_descriptors=[f])
 
@@ -902,7 +905,7 @@ class SkTopk:
         ]
         # the six semaphores at the window S0 on the shared rows (the kernels' ids are relative; they were 6 to 11)
         sems = [(S0 + i, self.srect) for i in range(6)]
-        return role, rt, cbs, sems
+        return role, rt, cbs, sems, fmt_of
 
     def _hub_logical(self):
         i = self.n - 1
@@ -1002,7 +1005,10 @@ class SkTopk:
         addrs = [logits.buffer_address(), bias.buffer_address(), weights.buffer_address(), indices.buffer_address()]
         addrs += [padding_config.buffer_address() if padding_config is not None else 0, out.x, out.y]
 
+        fmt_of = {}  # index -> (format, page) for the pool
+
         def cb(index, fmt, page, pages=1):
+            fmt_of[index] = (fmt, page)
             f = ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=page)
             return ttnn.CBDescriptor(total_size=pages * page, core_ranges=self.cores, format_descriptors=[f])
 
@@ -1061,9 +1067,10 @@ class SkTopk:
                 ttnn.DRAM_MEMORY_CONFIG,
             )
             sio = [xq, xg, sp, self.wg, self.wu, self.wd]
-            srole, shared_rt, scbs, ssems = self._shared_pieces(xq, xg, sp, m, S0)
+            srole, shared_rt, scbs, ssems, sfmt = self._shared_pieces(xq, xg, sp, m, S0)
             roles["shared"] = srole
             cbs = cbs + scbs
+            fmt_of.update(sfmt)
             sems = sems + ssems
         gready = ttnn.get_global_semaphore_address(self.gsem_ready)
         grx = ttnn.get_global_semaphore_address(self.gsem_rx)
@@ -1157,7 +1164,11 @@ class SkTopk:
                 this.out = (xg, sp)
             this.calls += 1
 
-        return TopkPieces(self, roles, rt, connections, cbs, sems, io, outputs, finish, (vrm, vg, wgt, xg, sp), S0)
+        from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import cb_specs_of
+
+        pieces = TopkPieces(self, roles, rt, connections, cbs, sems, io, outputs, finish, (vrm, vg, wgt, xg, sp), S0)
+        pieces.cb_specs = cb_specs_of(cbs, fmt_of)
+        return pieces
 
     def __call__(self, logits, actual_isl=None, padding_side="right", padding_config=None, actual_start=0):
         g = self.gate

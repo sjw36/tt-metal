@@ -91,7 +91,83 @@ def _rect_set(cores) -> ttnn.CoreRangeSet:
     return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x1, y1)) for x0, y0, x1, y1 in _rects(cores)])
 
 
-def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem_bar: int, finish=True) -> list:
+def _cores_of(crs) -> frozenset:
+    out = set()
+    for r in crs.ranges():
+        for y in range(r.start.y, r.end.y + 1):
+            for x in range(r.start.x, r.end.x + 1):
+                out.add((x, y))
+    return frozenset(out)
+
+
+def _lcm(a: int, b: int) -> int:
+    from math import gcd
+
+    return a * b // gcd(a, b)
+
+
+def pool_cbs(pieces: list, max_indices: int = 64) -> list:
+    """One L1 region a set of CBs that are never live together, as ONE CBDescriptor with
+    a format descriptor an index (the split's own cb_x/cb_xsq trick): a phase's CBs may not share a region with each
+    other; a CB joins a region whose cores contain its cores and whose size holds it (the region's size is rounded
+    up to a multiple of every member's page), the smallest such; an index used by two phases must be the same
+    (format, page) and lands in one region; otherwise the CB opens a region of its own. Phases are placed largest
+    first, their CBs largest first. The per-core index count is checked against ``max_indices``."""
+    specs = []
+    for k, p in enumerate(pieces):
+        for s in p.cb_specs:
+            specs.append((k, s, _cores_of(s["cores"])))
+    # an index's class, consistent across phases
+    klass, idx_cores = {}, {}
+    for k, s, cores in specs:
+        for i, f, pg in zip(s["idx"], s["fmt"], s["page"]):
+            if i in klass:
+                assert klass[i] == (f, pg), (i, klass[i], (f, pg), "one class an index across the phases")
+            klass[i] = (f, pg)
+            idx_cores.setdefault(i, set()).update(cores)
+    per_core = {}
+    for i, cs in idx_cores.items():
+        for c in cs:
+            per_core.setdefault(c, set()).add(i)
+    worst = max(per_core.items(), key=lambda kv: len(kv[1])) if per_core else (None, set())
+    assert len(worst[1]) <= max_indices, (worst[0], len(worst[1]), sorted(worst[1]), f"{max_indices} CB indices a core")
+    # regions: {"size", "cores", "members": {phase: (idx tuple)}, "idx": set}
+    regions = []
+    by_phase = {}
+    for k, s, cores in specs:
+        by_phase.setdefault(k, []).append((s, cores))
+    order = sorted(by_phase, key=lambda k: -sum(s["total"] for s, _ in by_phase[k]))
+    for k in order:
+        for s, cores in sorted(by_phase[k], key=lambda t: -t[0]["total"]):
+            idx = tuple(s["idx"])
+            pages = [klass[i][1] for i in idx]
+            home = [r for r in regions if any(i in r["idx"] for i in idx)]
+            if home:  # the index is placed already (another phase): the same region
+                assert len(home) == 1, (idx, "an index in two regions")
+                r = home[0]
+                assert k not in r["members"], (idx, k, "two of one phase's CBs on one region")
+                r["cores"] = r["cores"] | cores
+            else:
+                fits = [r for r in regions if k not in r["members"] and cores <= r["cores"] and r["size"] >= s["total"]]
+                if fits:
+                    r = min(fits, key=lambda r: r["size"])
+                else:
+                    r = {"size": 0, "cores": frozenset(cores), "members": {}, "idx": set(), "lcm": 1}
+                    regions.append(r)
+            r["members"][k] = idx
+            r["idx"].update(idx)
+            for pg in pages:
+                r["lcm"] = _lcm(r["lcm"], pg)
+            size = max(r["size"], s["total"])
+            r["size"] = -(-size // r["lcm"]) * r["lcm"]
+    out = []
+    for r in regions:
+        fds = [ttnn.CBFormatDescriptor(buffer_index=i, data_format=klass[i][0], page_size=klass[i][1]) for i in sorted(r["idx"])]
+        out.append(ttnn.CBDescriptor(total_size=r["size"], core_ranges=_rect_set(sorted(r["cores"])), format_descriptors=fds))
+    return out, regions, per_core
+
+
+def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem_bar: int, finish=True, pool=None) -> list:
     """One program a chip from the ``pieces`` of each phase's program, in phase order; returns each phase's outputs.
     ``name`` picks the generated kernels ``seg_<name>_<group>_<risc>.cpp``; ``hub`` is the logical core whose reader
     runs the barrier's release (a core of every phase's first-reader group or any group: it must be in the program);
@@ -132,16 +208,27 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
         rect_words += [n0.x, n0.y, n1.x, n1.y, n]
     assert sum(w for w in rect_words[4::5]) == nbar - 1, (rects, nbar)
     sem_go = sem_bar + 1
-    # --- the CBs: the union, same size where an index is shared across pieces
-    cbs, seen = [], {}
-    for k, p in enumerate(pieces):
-        for d in p.cbs:
-            key = tuple(f.buffer_index for f in d.format_descriptors)
-            if key in seen and seen[key][0] != k:
-                assert seen[key][1] == d.total_size, (key, seen[key][1], d.total_size, "an index shared by two phases must have one size")
-                continue
-            seen.setdefault(key, (k, d.total_size))
-            cbs.append(d)
+    # --- the CBs: pooled when every piece carries cb_specs and ``pool`` is not False, else the union, same
+    # size where an index is shared across pieces (the two splits' rule)
+    if pool is None:
+        pool = all(hasattr(p, "cb_specs") for p in pieces)
+    if pool:
+        cbs, regions, per_core = pool_cbs(pieces)
+        run_phases.last_pool = {"regions": len(regions), "bytes_total": sum(r["size"] for r in regions),
+                                "max_indices_a_core": max(len(v) for v in per_core.values()),
+                                "bytes_a_core": {}}
+        for c in sorted(per_core):
+            run_phases.last_pool["bytes_a_core"][str(c)] = sum(r["size"] for r in regions if c in r["cores"])
+    else:
+        cbs, seen = [], {}
+        for k, p in enumerate(pieces):
+            for d in p.cbs:
+                key = tuple(f.buffer_index for f in d.format_descriptors)
+                if key in seen and seen[key][0] != k:
+                    assert seen[key][1] == d.total_size, (key, seen[key][1], d.total_size, "an index shared by two phases must have one size")
+                    continue
+                seen.setdefault(key, (k, d.total_size))
+                cbs.append(d)
     # --- the semaphores: the union of (id, cores), the barrier pair on every core
     sem_pairs = []
     for p in pieces:

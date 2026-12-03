@@ -162,9 +162,12 @@ class SkSplit:
         cb_out = 16  # mhc.py's _CB_OUT: the projection's partial
         cb_pre, cb_post, cb_comb, cb_ma, cb_mb, cb_rs, cb_recip, cb_tmp, cb_hdr = 17, 18, 19, 20, 21, 22, 23, 24, 25
         cb_log, cb_skin, cb_skout = 26, 27, 28
-        page = lambda i, fmt=ttnn.float32, size=F_TILE: ttnn.CBFormatDescriptor(
-            buffer_index=i, data_format=fmt, page_size=size
-        )
+        fmt_of = {}  # index -> (format, page), what the pool needs and the binding does not read back
+
+        def page(i, fmt=ttnn.float32, size=F_TILE):
+            fmt_of[i] = (fmt, size)
+            return ttnn.CBFormatDescriptor(buffer_index=i, data_format=fmt, page_size=size)
+
         cb = lambda i, pages: ttnn.CBDescriptor(total_size=pages * F_TILE, core_ranges=self.cores, format_descriptors=[page(i)])
         cbs = [
             ttnn.CBDescriptor(
@@ -329,6 +332,7 @@ class SkSplit:
                            "compute": ("sk_cn_compute", cn_cp_ct, cn_compute)}
         sems = [S0 + 0] + ([S0 + 1, S0 + 2] if NORM else [])
         pieces = SplitPieces(self, roles, rt, cbs, sems, split_io, outputs, norm_t)
+        pieces.cb_specs = cb_specs_of(cbs, fmt_of)
         pieces.sem_base = sem_base  # the window the segment kernels are told (unused by these headers)
         return pieces
 
@@ -362,6 +366,18 @@ class SkSplit:
                 mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
         ttnn.generic_op(pieces.io, mpd)
         return pieces.outputs
+
+
+def cb_specs_of(cbs, fmt_of) -> list:
+    """The CB pool: a CBDescriptor list as specs the composer can re-shape: {"idx": [indices], "fmt":
+    [formats], "page": [page sizes], "total": bytes, "cores": CoreRangeSet}; ``fmt_of`` maps an index to its (format,
+    page), recorded where the descriptor was built (the binding does not read a format back)."""
+    out = []
+    for d in cbs:
+        idx = [f.buffer_index for f in d.format_descriptors]
+        out.append({"idx": idx, "fmt": [fmt_of[i][0] for i in idx], "page": [fmt_of[i][1] for i in idx],
+                    "total": int(d.total_size), "cores": d.core_ranges})
+    return out
 
 
 class SplitPieces:

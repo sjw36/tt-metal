@@ -5,7 +5,7 @@
 // Phase header: kernels/mhc_proj_compute.cpp's body with its compile-time arguments at
 // offset CTO and its runtime arguments at index RT0 (the phase framework); the standalone
 // kernel is the wrapper kernels/mhc_proj_compute.cpp (CTO = 0, RT0 = 0). Converted mechanically: no other
-// change to the body but the hub reader's connection index word.
+// change to the body but the hub reader's connection index word and two end-of-phase CB pops.
 #pragma once
 // Compute of the fused V4.1 mHC projection: one pass over the fp32 streams x computes, per tile row,
 //   out = x @ w                                    (the unnormalized mixes; w is zero from column MIX_COL on)

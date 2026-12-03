@@ -5,7 +5,7 @@
 // Phase header: kernels/sk_split_hub_compute.cpp's body with its compile-time arguments at
 // offset CTO and its runtime arguments at index RT0 (the phase framework); the standalone
 // kernel is the wrapper kernels/sk_split_hub_compute.cpp (CTO = 0, RT0 = 0). Converted mechanically: no other
-// change to the body but the hub reader's connection index word.
+// change to the body but the hub reader's connection index word and two end-of-phase CB pops.
 #pragma once
 // The mHC site's split as one program (tt/v41/sk_mhc.py SkSplit): the hub's compute.
 //
