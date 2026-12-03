@@ -208,7 +208,9 @@ inline void phase_sk_out_reader(const uint32_t RT0) {
         for (uint32_t w = 0; w < X_TILE / 4; ++w) {
             s[w] = (w % 128) < 8 ? 0x3F803F80u : 0u;
         }
-        scal.push_back(1);
+        if (SK_OWNER && a_col != SK_NO_COL) {  // pushed where the compute pops it
+            scal.push_back(1);
+        }
     }
 
     // phase 1: the group's row, gathered by the group hub and multicast in the group's rows
@@ -227,7 +229,9 @@ inline void phase_sk_out_reader(const uint32_t RT0) {
     }
     noc_semaphore_wait_min(ggo, 1);
     stamp();  // the group's row in
-    xbuf.push_back(KA);
+    if (SK_OWNER && a_col != SK_NO_COL) {  // pushed where the compute pops it
+        xbuf.push_back(KA);
+    }
     if constexpr (WA_LATE == 1) {
         if (a_col != SK_NO_COL) {
             issue_wa();
@@ -297,7 +301,7 @@ inline void phase_sk_out_reader(const uint32_t RT0) {
         DataflowBuffer hb(cb_hdr);
         hb.reserve_back(6 + (TP - 1) * PKTS);
         const uint32_t h0 = hb.get_write_ptr();
-        hb.push_back(6 + (TP - 1) * PKTS);
+        // the headers are scratch (reserved, written, never waited for): not pushed, so the phase leaves cb_hdr empty
         constexpr uint32_t HSZ = (sizeof(PACKET_HEADER_TYPE) + 63) & ~63u;
         static_assert(HSZ <= 256, "a header a cb_hdr page");
         h_data = h0 + 6 * 256;
@@ -336,7 +340,9 @@ inline void phase_sk_out_reader(const uint32_t RT0) {
     }
     noc_semaphore_wait_min(go, 2);
     stamp();  // wo_b's row in
-    xbb.push_back(KB);
+    if (SK_UNITS && n_b) {  // pushed where the compute pops it
+        xbb.push_back(KB);
+    }
     noc_async_read_barrier_with_trid(2);
     stamp();  // wo_b's blocks in
     if (SK_UNITS && n_b) {

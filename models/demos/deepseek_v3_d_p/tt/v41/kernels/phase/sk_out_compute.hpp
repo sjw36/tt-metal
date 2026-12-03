@@ -157,6 +157,7 @@ inline void phase_sk_out_compute(const uint32_t RT0) {
         pack_one(0, cb_a8);
         sbc.pop_front(1);
         nn.pop_front(1);
+        scal.pop_front(1);  // waited for at the block's start; popped so the phase leaves cb_scaler empty
     }
 
     if (SK_UNITS && n_b) {
