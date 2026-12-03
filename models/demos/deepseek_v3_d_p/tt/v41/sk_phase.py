@@ -66,6 +66,31 @@ def _connections(p, r, col):
     return []
 
 
+def _rects(cores) -> list:
+    """Logical cores -> rectangles [x0, y0, x1, y1]: runs of x a row, equal runs on consecutive rows merged."""
+    runs = {}
+    for cx, cy in cores:
+        runs.setdefault(cy, []).append(cx)
+    rects = []
+    for cy in sorted(runs):
+        xs = sorted(runs[cy])
+        start = xs[0]
+        for a, b in zip(xs, xs[1:] + [None]):
+            if b != a + 1:
+                if rects and rects[-1][3] == cy - 1 and rects[-1][0] == start and rects[-1][2] == a:
+                    rects[-1][3] = cy
+                else:
+                    rects.append([start, cy, a, cy])
+                start = b
+    return rects
+
+
+def _rect_set(cores) -> ttnn.CoreRangeSet:
+    """a core set as few rectangles: a kernel or semaphore on single-core ranges is dispatched a range (the
+    first router segments on 118 of them cost ~8 us over the two programs)."""
+    return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x1, y1)) for x0, y0, x1, y1 in _rects(cores)])
+
+
 def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem_bar: int, finish=True) -> list:
     """One program a chip from the ``pieces`` of each phase's program, in phase order; returns each phase's outputs.
     ``name`` picks the generated kernels ``seg_<name>_<group>_<risc>.cpp``; ``hub`` is the logical core whose reader
@@ -99,20 +124,7 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
     nbar = len(all_cores)  # every core's writer increments the hub's SEM_BAR once a phase
     # the release: a multicast a rectangle of the program's cores (runs of logical x a row, equal runs on consecutive
     # rows merged), NoC coordinates and the destination count (the hub not counted inside its own rectangle)
-    runs = {}
-    for cx, cy in all_cores:
-        runs.setdefault(cy, []).append(cx)
-    rects = []  # [x0, y0, x1, y1] logical
-    for cy in sorted(runs):
-        xs = sorted(runs[cy])
-        start = xs[0]
-        for a, b in zip(xs, xs[1:] + [None]):
-            if b != a + 1:
-                if rects and rects[-1][3] == cy - 1 and rects[-1][0] == start and rects[-1][2] == a:
-                    rects[-1][3] = cy
-                else:
-                    rects.append([start, cy, a, cy])
-                start = b
+    rects = _rects(all_cores)  # [x0, y0, x1, y1] logical
     rect_words = []
     for x0, y0, x1, y1 in rects:
         n = (x1 - x0 + 1) * (y1 - y0 + 1) - (1 if x0 <= hub_xy[0] <= x1 and y0 <= hub_xy[1] <= y1 else 0)
@@ -138,7 +150,7 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
             if not any(s == s2 and str(cores) == str(c2) for s2, c2 in sem_pairs):
                 sem_pairs.append((s, cores))
     assert sem_go < 16, sem_go
-    program_cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*c), ttnn.CoreCoord(*c)) for c in all_cores])
+    program_cores = _rect_set(all_cores)
     # --- the compute config a group: one fidelity, the fp32 unpack modes by index
     def merged_compute(roles):
         cfgs = [pieces[k].roles[role]["compute"][2] for k, role in enumerate(roles) if role]
@@ -172,7 +184,7 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
             kernels, kindex = [], {}
             for roles, cores in groups.items():
                 lab = label(roles)
-                core_set = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*c), ttnn.CoreCoord(*c)) for c in cores])
+                core_set = _rect_set(cores)
                 is_hub_group = hub_xy in cores
                 for risc in RISCS:
                     cts = [list(pieces[k].roles[role][risc][1]) if role else [] for k, role in enumerate(roles)]
