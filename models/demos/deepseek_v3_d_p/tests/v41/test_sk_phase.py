@@ -20,6 +20,7 @@ from models.demos.deepseek_v3_d_p.tests.v41.galaxy_meshes import galaxy_meshes
 from models.demos.deepseek_v3_d_p.tests.v41.test_sk_chain import _trace_us
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.v41.mhc import _V41Site, mhc_config
+from models.demos.deepseek_v3_d_p.tt.v41.qdq import fp8_qdq
 from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import SkSplit
 from models.demos.deepseek_v3_d_p.tt.v41.sk_phase import SplitSegment, run_segment
 
@@ -197,6 +198,35 @@ def test_sk_phase(mesh_device, device_params):
         for t in [t for o in refs.values() for t in o] + [t for o in list(mixed) + list(outs2) for t in o] + [x, pp]:
             ttnn.deallocate(t)
         exp[trial] = e
+    # F: the main sweep's inputs where the words are (the composition form, trial 0: streams(0) and (1),
+    # pres(100) and (101)); the record's fp8_qdq(h) as the referee for both arms' q; the h and q values at the words;
+    # the two inputs swapped (do the words follow the input or stay at the positions?)
+    skc = forms["composition"]
+    ins = [(streams(0), pres(100)), (streams(1), pres(101))]
+    for order, pair in (("x0_then_x1", ins), ("x1_then_x0", ins[::-1])):
+        refs = [skc(x, pp) for x, pp in pair]
+        outs = run_segment([(skc, x, pp) for x, pp in pair])
+        f = {"trial": f"F_{order}"}
+        for k in range(2):
+            h_ref, q_ref = refs[k][3], refs[k][4]
+            q_seg = outs[k][4]
+            q_host = fp8_qdq(h_ref)  # the record's QDQ of the standalone's h (h is identical in both arms)
+            note(f, f"phase{k}_q_segment_vs_standalone", differ(q_ref, q_seg))
+            note(f, f"phase{k}_q_standalone_vs_record_qdq", differ(q_ref, q_host))
+            note(f, f"phase{k}_q_segment_vs_record_qdq", differ(q_seg, q_host))
+            vals = []
+            for ci, (pa, pb, ph, pr) in enumerate(zip(chips(q_ref), chips(q_seg), chips(h_ref), chips(q_host))):
+                for idx in (pa != pb).nonzero().flatten().tolist()[:4]:
+                    vals.append({"chip": ci, "idx": idx, "row": idx // int(pa.numel() // 32), "col": idx % int(pa.numel() // 32),
+                                 "h": float(ph[idx]), "q_standalone": float(pa[idx]), "q_segment": float(pb[idx]), "q_record": float(pr[idx])})
+            note(f, f"phase{k}_words", vals[:8])
+            ttnn.deallocate(q_host)
+        for t in [t for o in refs + outs for t in o]:
+            ttnn.deallocate(t)
+        exp[f["trial"]] = f
+    for x, pp in ins:
+        ttnn.deallocate(x)
+        ttnn.deallocate(pp)
     result["localize"] = exp
     logger.info(f"V41_SK_RESULT {json.dumps(result)}")
     out = os.environ.get("V41_SK_OUT")
