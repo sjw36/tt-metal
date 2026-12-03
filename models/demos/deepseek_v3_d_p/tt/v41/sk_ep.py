@@ -41,6 +41,7 @@ class SkEpFfn(EpFfnDecode):
 
     def __init__(self, routed, device, hidden: int, epc: int, E: int, rows: int, stationary: tuple):
         super().__init__(routed, device, hidden, epc, E, rows, stationary=stationary)
+        self.device = device  # the fabric node ids of the pieces
         self.scr_page += self.gtiles * 2048  # the gathered weight tiles after the index tiles
         # epx: the x exchange's core, the grid's last (no gate / up column, no down column, not a sender)
         self.epx = "epx" in sk_moe.SK_MOE
@@ -57,10 +58,23 @@ class SkEpFfn(EpFfnDecode):
             self.gsem_xready = ttnn.create_global_semaphore(device, xh, 0)
             self.gsem_xrx = ttnn.create_global_semaphore(device, xh, 0)
 
-    def __call__(self, x_rm, counts, region, gathered, wg, xg=None):
-        """``wg``: the SP all-gather of the routing weights, bf16 TILE ``[1, 1, chips * rows, 32]`` (columns ``k < K``
-        the weights, the index tiles' layout). Returns bf16 TILE ``[1, 1, 32, hidden]``: row ``16 h + t`` is token
-        ``(h, t)``'s sum over this chip's selected experts of weight x output."""
+    def _node(self, r, c):
+        n = self.device.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
+        return n, int(n.chip_id), int(n.mesh_id)
+
+    def _pieces(self, x_rm, counts, region, gathered, wg, xg=None, cb_map=None, sem_base: int = 0, hub_role: bool = False, sparse_sems: bool = False):
+        """The FFN program's pieces (the phase framework;
+        ``SkTopk._pieces`` is the pattern): the one role ``ffn`` on the grid with its three (header, compile-time list,
+        config), ``rt(r, col)`` the per-core runtime lists a chip (the SP rank, the x hub's and the x row hub's words
+        under ``epx``), ``connections(r, col)`` (the x hub's to its SP partner, link 0, read through the index word
+        after its arguments, so a later phase may run on that core), the CBs through ``cb_map`` with their specs for
+        the pool, the seven program semaphores at the window ``sem_base`` (the kernels take the ids 0 to 6 relative to
+        it: the reader's six runtime ids and its literal 6 are both windowed by SEMO), the io tensors and the output.
+        ``defines``: the reader's and the writer's kernel defines (``SKM_XS``, ``SKM_PRE``, the timers), which the
+        standalone program passes and which a segment kernel must carry itself (``gen_seg.py``'s ``DEFINES``: the
+        composer passes none). ``fidelity_in_kernel``: the compute header pins its matmuls at LoFi
+        (kernels/phase/sk_mm_fid.hpp), so a segment's compute kernel may be another phase's fidelity; the standalone
+        wrapper passes the kernel's."""
         assert x_rm.dtype == ttnn.bfloat16 and x_rm.layout == ttnn.ROW_MAJOR_LAYOUT, (x_rm.dtype, x_rm.layout)
         assert gathered.dtype == ttnn.uint16 and gathered.layout == ttnn.TILE_LAYOUT, (gathered.dtype, gathered.layout)
         assert wg.dtype == ttnn.bfloat16 and wg.layout == ttnn.TILE_LAYOUT, (wg.dtype, wg.layout)
@@ -74,23 +88,23 @@ class SkEpFfn(EpFfnDecode):
         else:
             assert tuple(x_rm.shape)[-2:] == (self.rows, self.hidden), (tuple(x_rm.shape), self.rows, self.hidden)
         device = x_rm.device()
+        m = (lambda i: i) if cb_map is None else (lambda i: cb_map[i])
         out = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, 1, _TILE, self.hidden]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
         )
         X_TILE, RM_TILE, W_TILE, ACT_TILE = 2048, 2048, 576, 2048
-        cb_x, cb_gate, cb_up, cb_down, cb_act, cb_actf, cb_scr, cb_done, cb_stage = range(9)
-        cb_xrm, cb_xt, cb_P, cb_yx, cb_acc, cb_out = 9, 10, 11, 12, 13, 16
+        cb_x, cb_gate, cb_up, cb_down, cb_act, cb_actf, cb_scr, cb_done, cb_stage = (m(i) for i in range(9))
+        cb_xrm, cb_xt, cb_P, cb_yx, cb_acc, cb_out = (m(i) for i in (9, 10, 11, 12, 13, 16))
         ngu_cores = -(-self.NT_GU // self.tpc)
         full_rows, part = divmod(ngu_cores, self.gx)
         noc = lambda x, y: device.worker_core_from_logical_core(ttnn.CoreCoord(x, y))  # noqa: E731
         assert full_rows > 0, (ngu_cores, self.gx)
         mc1_y1 = noc(0, full_rows - 1).y
         mc2 = [noc(part - 1, full_rows).x, noc(0, full_rows).y, part] if part > 0 else [0, 0, 0]
-        rd, wr, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-        allargs = {}
+        allargs, cm = {}, {}
         for c in self.per_core:
             cx, cy = c["xy"]
-            rd[cx][cy] = args = (
+            args = (
                 [
                     x_rm.buffer_address(),
                     counts.buffer_address(),
@@ -113,9 +127,8 @@ class SkEpFfn(EpFfnDecode):
             )
             if epx and not self.xs:
                 args[21] = 0  # no x senders: the x exchange's core writes core 0's row
-            wr[cx][cy] = args
             allargs[(cx, cy)] = args
-            cm[cx][cy] = [c["ngu"], c["nd_count"], 0 if epx else c["x_sender"]]
+            cm[(cx, cy)] = [c["ngu"], c["nd_count"], 0 if epx else c["x_sender"]]
         if epx and self.xs:  # the x senders on cores that read no weights (theirs queue behind their own)
             idle = [c["xy"] for c in self.per_core if c["ngu"] == self.NONE and c["nd_count"] == 0 and c is not self.per_core[self.XH]]
             assert len(idle) > self.X_SENDERS, (len(idle), self.X_SENDERS)
@@ -141,45 +154,20 @@ class SkEpFfn(EpFfnDecode):
             + _accessors(xg if epx else wg)
             + [self.XPAYLOAD]
         )
-        wdef = {"defines": [("SKM_TIMER", str(self.timer.buffer_address()))]} if self.timer is not None else {}
+        ct_cm = (
+            [cb_x, cb_gate, cb_up, cb_down, cb_act, cb_actf, cb_scr, cb_done, cb_out]
+            + [self.epc, self.E, self.KT, self.NT_GU, self.KD, self.BLK_GU, self.BLK_D, self.probe, self.tpc]
+            + [cb_xrm, cb_xt, self.X_PER_SENDER, self.npass_max, cb_P, cb_yx, cb_acc]
+        )
+        wdl = [("SKM_TIMER", str(self.timer.buffer_address()))] if self.timer is not None else []
         # the reader's stamps (timers) and V41_SK_MOE=...,pre
         rdl = ([("SKM_TIMER", str(self.timer.buffer_address()))] if self.timer is not None else [])
         rdl += [("SKM_PRE", "1")] if "pre" in sk_moe.SK_MOE else []
         rdl += [("SKM_XS", "1")] if self.xs else []
-        rdef = {"defines": rdl} if rdl else {}
-
-        def mk(rd, wr, cm):
-            return [
-                ttnn.KernelDescriptor(
-                    kernel_source=f"{_KERNELS}/sk_ep_reader.cpp",
-                    core_ranges=self.cores,
-                    compile_time_args=ct,
-                    runtime_args=rd,
-                    config=ttnn.ReaderConfigDescriptor(),
-                    **rdef,
-                ),
-                ttnn.KernelDescriptor(
-                    kernel_source=f"{_KERNELS}/sk_ep_writer.cpp",
-                    core_ranges=self.cores,
-                    compile_time_args=ct,
-                    runtime_args=wr,
-                    config=ttnn.WriterConfigDescriptor(),
-                    **wdef,
-                ),
-                ttnn.KernelDescriptor(
-                    kernel_source=f"{_KERNELS}/sk_ep_compute.cpp",
-                    core_ranges=self.cores,
-                    compile_time_args=[cb_x, cb_gate, cb_up, cb_down, cb_act, cb_actf, cb_scr, cb_done, cb_out]
-                    + [self.epc, self.E, self.KT, self.NT_GU, self.KD, self.BLK_GU, self.BLK_D, self.probe, self.tpc]
-                    + [cb_xrm, cb_xt, self.X_PER_SENDER, self.npass_max, cb_P, cb_yx, cb_acc],
-                    runtime_args=cm,
-                    config=self.compute,
-                ),
-            ]
-
-        kernels = mk(rd, wr, cm)
+        fmt_of = {}  # (index, cores) -> (format, page) for the pool
 
         def cb(index, fmt, pages, page):
+            fmt_of[(index, str(self.cores))] = (fmt, page)
             f = ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=page)
             return ttnn.CBDescriptor(total_size=pages * page, core_ranges=self.cores, format_descriptors=[f])
 
@@ -200,49 +188,142 @@ class SkEpFfn(EpFfnDecode):
             cb(cb_P, bf16, 2, X_TILE),  # the pass's weight tile
             cb(cb_acc, f32, 4, 4096),  # the call's partial between passes
         ]
-        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=self.cores, initial_value=0) for i in range(7 if self.xs else 6)]
-        if not epx:
-            ttnn.generic_op(
-                [x_rm, counts, self.table, region, out, gathered, wg],
-                ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs),
-            )
-            return out
-        # epx: a program a chip, the x exchange core's SP rank, partner and fabric connection
-        mesh = device
-        mrows, mcols = tuple(mesh.shape)
+        triple = {"reader": ("sk_ep_reader", ct, ttnn.ReaderConfigDescriptor()),
+                  "writer": ("sk_ep_writer", ct, ttnn.WriterConfigDescriptor()),
+                  "compute": ("sk_ep_compute", ct_cm, self.compute)}
+        roles = {"ffn": dict(cores=self.cores, **triple)}
+        hub_xy = (0, 0)
+        if hub_role:  # core 0 as a role of its own, ``ffnh``, so the composer's hub group is that core alone
+            hub_set = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
+            roles = {"ffn": dict(cores=sk_moe._cores_but(self.gx, self.gy, hub_xy), **triple), "ffnh": dict(cores=hub_set, **triple)}
+        sems = [(sem_base + i, self.cores) for i in range(7 if self.xs else 6)]
+        if sparse_sems:
+            # a fabric connection takes three program semaphore ids on its core (fabric.cpp's
+            # find_available_semaphore_id), so a segment declares each id only where a kernel waits on it or a remote
+            # write lands: 0 (xgo) on the gate / up multicast rows, 1 (act), 3 (done) on core 0, 4 (xready) on core 0
+            # and the x row hub, 2 (actgo) and 6 (the xs release) everywhere (grid multicasts); 5 (xfree) is read by no
+            # kernel and is not declared. The standalone program keeps declaring all of them everywhere.
+            rect = lambda x0, y0, x1, y1: ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x1, y1))])  # noqa: E731
+            core0 = rect(0, 0, 0, 0)
+            gu_rows = rect(0, 0, self.gx - 1, full_rows - 1 + (1 if part else 0))
+            xready = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))] + (
+                [ttnn.CoreRange(ttnn.CoreCoord(*self.xr_xy), ttnn.CoreCoord(*self.xr_xy))] if epx and self.xs else []))
+            sems = [(sem_base + 0, gu_rows), (sem_base + 1, core0), (sem_base + 2, self.cores), (sem_base + 3, core0), (sem_base + 4, xready)]
+            if self.xs:
+                sems.append((sem_base + 6, self.cores))
         hx, hy = self.xh_logical.x, self.xh_logical.y
         xh_noc = device.worker_core_from_logical_core(self.xh_logical)
-        gready = ttnn.get_global_semaphore_address(self.gsem_xready)
-        grx = ttnn.get_global_semaphore_address(self.gsem_xrx)
-        node = lambda r, c: mesh.get_fabric_node_id(ttnn.MeshCoordinate(r, c))  # noqa: E731
+        gready = ttnn.get_global_semaphore_address(self.gsem_xready) if epx else 0
+        grx = ttnn.get_global_semaphore_address(self.gsem_xrx) if epx else 0
+        this = self
+
+        def rt(r, col):
+            """every kernel's runtime arguments on chip (r, col): {role: {risc: {(x, y): [...]}}}; under epx the SP rank,
+            the x hub's partner words (its connection index word follows: the standalone appends it, the composer places
+            it) and the x row hub's coordinates"""
+            rd2, wr2 = {}, {}
+            for (cx, cy), a in allargs.items():
+                a = list(a)
+                if epx:
+                    a[-2] = r  # this chip's SP rank
+                    q = 1 - r
+                    _, pchip, pmesh = this._node(q, col)
+                    if (cx, cy) == (hx, hy):
+                        a += [gready, grx, pchip, pmesh, int(q > r)]
+                    elif this.xs:  # the x hub's and the x row hub's coordinates, the hub's flag
+                        xr_noc = device.worker_core_from_logical_core(ttnn.CoreCoord(*this.xr_xy))
+                        a += [xh_noc.x, xh_noc.y, xr_noc.x, xr_noc.y, int((cx, cy) == tuple(this.xr_xy))]
+                rd2[(cx, cy)] = a
+                wr2[(cx, cy)] = list(a)
+            cm2 = {k: list(v) for k, v in cm.items()}
+            if hub_role:
+                return {"ffn": {"reader": {k: v for k, v in rd2.items() if k != hub_xy}, "writer": {k: v for k, v in wr2.items() if k != hub_xy},
+                                "compute": {k: v for k, v in cm2.items() if k != hub_xy}},
+                        "ffnh": {"reader": {hub_xy: rd2[hub_xy]}, "writer": {hub_xy: wr2[hub_xy]}, "compute": {hub_xy: cm2[hub_xy]}}}
+            return {"ffn": {"reader": rd2, "writer": wr2, "compute": cm2}}
+
+        def connections(r, col):
+            """the x hub's fabric connection to its SP partner (link 0), read through the index word after its
+            arguments (index_word True): (role, risc, logical core, link, [(has, neighbour node)], True); none without epx"""
+            if not epx:
+                return []
+            q = 1 - r
+            pn, _, _ = this._node(q, col)
+            return [("ffn", "reader", this.xh_logical, 0, [(q > r, pn if q > r else None), (q < r, pn if q < r else None)], True)]
+
+        io = [x_rm, counts, self.table, region, out, gathered, wg] + ([xg] if epx else [])
+        from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import cb_specs_of
+
+        pieces = EpPieces(self, roles, rt, connections, cbs, sems, io, (out,), sem_base)
+        pieces.cb_specs = cb_specs_of(cbs, fmt_of)
+        pieces.defines = {("ffn", "reader"): rdl, ("ffn", "writer"): wdl}
+        pieces.fidelity_in_kernel = {"ffn", "ffnh"}  # kernels/phase/sk_ep_compute.hpp: the matmuls at LoFi whatever the kernel's
+        pieces.pinned_fidelity = "lofi"
+        return pieces
+
+    def _kernels(self, pieces, rt):
+        """The three kernel descriptors of the standalone program from the pieces and one chip's runtime lists."""
+        kernels = []
+        for risc in ("reader", "writer", "compute"):
+            name, ct, config = pieces.roles["ffn"][risc]
+            ra = ttnn.RuntimeArgs()
+            for (x, y), args in rt["ffn"][risc].items():
+                ra[x][y] = list(args)
+            dl = pieces.defines.get(("ffn", risc), [])
+            kernels.append(ttnn.KernelDescriptor(kernel_source=f"{_KERNELS}/{name}.cpp", core_ranges=pieces.roles["ffn"]["cores"],
+                                                 compile_time_args=ct, runtime_args=ra, config=config, **({"defines": dl} if dl else {})))
+        return kernels
+
+    def __call__(self, x_rm, counts, region, gathered, wg, xg=None):
+        """``wg``: the SP all-gather of the routing weights, bf16 TILE ``[1, 1, chips * rows, 32]`` (columns ``k < K``
+        the weights, the index tiles' layout). Returns bf16 TILE ``[1, 1, 32, hidden]``: row ``16 h + t`` is token
+        ``(h, t)``'s sum over this chip's selected experts of weight x output. The standalone program from the pieces
+        is: without ``epx`` one program for every chip, with it a program a chip (the x exchange core's SP
+        rank, partner and fabric connection)."""
+        pieces = self._pieces(x_rm, counts, region, gathered, wg, xg)
+        sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=cores, initial_value=0) for s, cores in pieces.sems]
+        if xg is None:
+            ttnn.generic_op(pieces.io, ttnn.ProgramDescriptor(kernels=self._kernels(pieces, pieces.rt(0, 0)), semaphores=sems, cbs=pieces.cbs))
+            return pieces.outputs[0]
+        mrows, mcols = tuple(self.device.shape)
         mpd = ttnn.MeshProgramDescriptor()
-        base_rd = allargs
         for r in range(mrows):
             for col in range(mcols):
-                q = 1 - r
-                pn = node(q, col)
-                rd2, wr2 = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-                for (cx, cy), a in base_rd.items():
-                    a = list(a)
-                    a[-2] = r  # this chip's SP rank
-                    if (cx, cy) == (hx, hy):
-                        a += [gready, grx, int(pn.chip_id), int(pn.mesh_id), int(q > r)]
-                    elif self.xs:  # the x hub's and the x row hub's coordinates, the hub's flag
-                        xr_noc = device.worker_core_from_logical_core(ttnn.CoreCoord(*self.xr_xy))
-                        a += [xh_noc.x, xh_noc.y, xr_noc.x, xr_noc.y, int((cx, cy) == tuple(self.xr_xy))]
-                    rd2[cx][cy] = a
-                    wr2[cx][cy] = list(a)
-                prog = ttnn.ProgramDescriptor(kernels=mk(rd2, wr2, cm), semaphores=sems, cbs=cbs)
-                ref = prog.kernels[0].runtime_args[hx][hy]
-                me = node(r, col)
-                for has in (q > r, q < r):
-                    ref.append(int(has))
-                    if has:
-                        ref.extend(ttnn.setup_fabric_connection(me, pn, 0, prog, self.xh_logical))
+                me, _, _ = self._node(r, col)
+                rt = pieces.rt(r, col)
+                prog = ttnn.ProgramDescriptor(kernels=self._kernels(pieces, rt), semaphores=sems, cbs=pieces.cbs)
+                for role, risc, core, link, dirs, index_word in pieces.connections(r, col):
+                    ref = prog.kernels[0].runtime_args[core.x][core.y]
+                    if index_word:  # the word after the arguments holds the connection words' index
+                        ref.append(len(rt[role][risc][(core.x, core.y)]) + 1)
+                    for has, nb in dirs:
+                        ref.append(int(has))
+                        if has:
+                            ref.extend(ttnn.setup_fabric_connection(me, nb, link, prog, core))
                 coord = ttnn.MeshCoordinate(r, col)
                 mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
-        ttnn.generic_op([x_rm, counts, self.table, region, out, gathered, wg, xg], mpd)
-        return out
+        ttnn.generic_op(pieces.io, mpd)
+        return pieces.outputs[0]
+
+
+class EpPieces:
+    """What :meth:`SkEpFfn._pieces` returns: ``roles["ffn"]`` = {"cores", "reader": (phase name, compile-time
+    list, config), "writer": ..., "compute": ...}; ``rt(r, col)``; ``connections(r, col)``; ``cbs`` (+ ``cb_specs``);
+    ``sems`` [(id, cores)]; ``io``; ``outputs``; ``sem_base``; ``defines`` {(role, risc): [(name, value)]};
+    ``fidelity_in_kernel``."""
+
+    def __init__(self, ffn, roles, rt, connections, cbs, sems, io, outputs, sem_base):
+        self.ffn, self.roles, self.rt, self.connections, self.cbs, self.sems = ffn, roles, rt, connections, cbs, sems
+        self.io, self.outputs, self.sem_base = io, outputs, sem_base
+
+    def order(self):
+        return [r for r in ("ffn", "ffnh") if r in self.roles]
+
+    def sem_descs(self):
+        return list(self.sems)
+
+    def finish(self):
+        pass
 
 
 class SkEpRouted:

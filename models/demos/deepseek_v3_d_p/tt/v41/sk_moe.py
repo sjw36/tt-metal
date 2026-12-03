@@ -203,15 +203,14 @@ class SkMoeTail:
         n = self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
         return n, int(n.chip_id), int(n.mesh_id)
 
-    def __call__(self, combine, scores, indices, table, shared, post=None, ep=None):
-        """``combine``: row-major bf16 ``[1, 1, TT, K, H]`` (TT >= 32, the first 32 token rows used); ``scores``
-        row-major bf16 ``[.., TT, K]``; ``indices`` row-major uint16, the same; ``table`` this chip's dispatch
-        table row, int32 row-major; ``shared`` the shared expert's chip partial, bf16 TILE ``[.., TT, H]`` DRAM.
-        Returns bf16 TILE ``[1, 1, 32, H / TP]`` DRAM: the routed and shared outputs reduce-scattered.
-
-        ``post``: ``(residual, post, comb)`` of the FFN site's ``hc_post`` (``V41_SK_MHC=...,post``):
-        then returns ``(y, streams)``, ``streams`` = ``fused_hc_post(y, residual, post, comb, 4)``, fp32 TILE
-        ``[1, 1, 32, 4 H / TP]``, built by the final owners as an epilogue."""
+    def _pieces(self, combine, scores, indices, table, shared, post=None, ep=None, cb_map=None, sem_base: int = 0, hub_role: bool = False, sparse_sems: bool = False):
+        """The tail program's pieces (the phase framework;
+        ``SkTopk._pieces`` is the pattern): the one role ``tail`` on the grid with its three (header, compile-time list,
+        config), ``rt(r, col)`` the per-core runtime lists a chip, ``connections(r, col)`` (the hub's to its TP
+        neighbours and, under ``ep``, the SP hub's to its partner, link 0, both read right after the core's last
+        argument: the tail must be the last phase on those cores), the CBs through ``cb_map`` with their specs for the
+        pool, the program semaphores (4, 7 with ``ep``) at the window ``sem_base`` (the kernels' literal ids are
+        windowed by SEMO), the io tensors and the outputs. The arguments are :meth:`__call__`'s."""
         if ep is not None:  # V41_SK_MOE=ep: (the chip's partial tile row, the gathered index tiles, the sentinel)
             ycol, vg, esent = ep
             assert self.ep, "SkMoeTail(ep=...) needs V41_SK_MOE=...,ep"
@@ -234,14 +233,15 @@ class SkMoeTail:
         for t in (combine, scores, indices, table, shared):
             mc = t.memory_config()
             assert not mc.is_sharded() and mc.buffer_type == ttnn.BufferType.DRAM, mc
+        m = (lambda i: i) if cb_map is None else (lambda i: cb_map[i])
         K1 = K + 1
         table_words = int(table.shape[-1]) if ep is None else 1
         y = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, 1, _TILE, self.NF * _TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
         )
-        cb_act, cb_score, cb_scratch, cb_sum, cb_send, cb_recv, cb_hdr, cb_info = 0, 1, 2, 3, 4, 5, 6, 7
-        cb_out, cb_t32, cb_y = 16, 17, 18
-        cb_res, cb_coef, cb_csrc, cb_h, cb_new = 8, 9, 10, 19, 20  # post only
+        cb_act, cb_score, cb_scratch, cb_sum, cb_send, cb_recv, cb_hdr, cb_info = (m(i) for i in range(8))
+        cb_out, cb_t32, cb_y = m(16), m(17), m(18)
+        cb_res, cb_coef, cb_csrc, cb_h, cb_new = m(8), m(9), m(10), m(19), m(20)  # post only
         streams = None
         if post is not None:
             res, pst, cmb = post
@@ -270,7 +270,7 @@ class SkMoeTail:
             ct_reader += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         mode = os.environ.get("V41_SK_POST_MODE", "x")  # timing variants: x, self, nomix
         ct_reader += [int(mode == "self")]
-        cb_sps, cb_spr = 11, 12  # V41_SK_MOE=ep: the SP hub's send and receive areas
+        cb_sps, cb_spr = m(11), m(12)  # V41_SK_MOE=ep: the SP hub's send and receive areas
         spn = self.noc[self.SPI]
         gtl = int(indices.padded_shape[-2]) // _TILE // self.mrows if ep is not None else 1
         ct_reader += [int(ep is not None), spn.x, spn.y, cb_sps, cb_spr, ep[2] if ep is not None else 0, self.mrows, gtl]
@@ -281,8 +281,10 @@ class SkMoeTail:
         ct_writer += list(ttnn.TensorAccessorArgs(streams if streams is not None else y).get_compile_time_args())
         ct_compute = [self.TPC, K1, cb_act, cb_score, cb_out, cb_sum, cb_t32, cb_y, self.tp]
         ct_compute += [int(post is not None), cb_res, cb_coef, cb_h, cb_new, int(mode == "nomix")]
+        fmt_of = {}  # (index, cores) -> (format, page) for the pool
 
         def cb(index, fmt, pages, page, cores=None):
+            fmt_of[(index, str(cores or self.cores))] = (fmt, page)
             f = ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=page)
             return ttnn.CBDescriptor(total_size=pages * page, core_ranges=cores or self.cores, format_descriptors=[f])
 
@@ -317,105 +319,142 @@ class SkMoeTail:
             ]
         h = self.noc[0]
         c00, c11 = self.noc[0], self.noc[-1]
+        wdl = [("SKM_TIMER", str(self.timer.buffer_address()))] if self.timer is not None else []
+        triple = {"reader": ("sk_tail_reader", ct_reader, ttnn.ReaderConfigDescriptor()),
+                  "writer": ("sk_tail_writer", ct_writer, ttnn.WriterConfigDescriptor()),
+                  "compute": ("sk_tail_compute", ct_compute, self.compute if post is None else self._post_compute(cb_res, cb_coef))}
+        roles = {"tail": dict(cores=self.cores, **triple)}
+        hub_xy = (0, 0)
+        if hub_role:  # the hub core as a role of its own, ``tailh``, so the composer's hub group is that core alone
+            roles = {"tail": dict(cores=_cores_but(self.gx, self.gy, hub_xy), **triple), "tailh": dict(cores=self.hub, **triple)}
+        nsem = 7 if ep is not None else 4
+        sems = [(sem_base + s, self.cores) for s in range(nsem)]
+        if sparse_sems:
+            # each id only where a kernel waits on it or a remote write lands (the fabric connections need three
+            # free ids on their cores): GO (0) everywhere (the hub's multicast), PARTS (1) on the hub, OWN (2) and COEF (3)
+            # on the workers, SPS (4) and SPR (5) everywhere (the SP hub's multicasts), SPP (6) on the SP hub
+            workers = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(i % self.gx, i // self.gx), ttnn.CoreCoord(i % self.gx, i // self.gx)) for i in range(1, self.NW + 1)])
+            sems = [(sem_base + 0, self.cores), (sem_base + 1, self.hub), (sem_base + 2, workers), (sem_base + 3, workers)]
+            if ep is not None:
+                sems += [(sem_base + 4, self.cores), (sem_base + 5, self.cores), (sem_base + 6, self.sp_core)]
+        this = self
+
+        def rt(r, col):
+            """every kernel's runtime arguments on chip (r, col): {role: {risc: {(x, y): [...]}}}"""
+            pos = col
+            peers = []
+            for q in range(this.tp):
+                if q == pos:
+                    peers += [0, 0, 0]
+                else:
+                    _, chip, mesh = this._node(r, q)
+                    peers += [chip, mesh, int(q > pos)]
+            rd, wr, cm = {}, {}, {}
+            owners = [i for i in range(1, this.NW + 1) if ((i - 1) * this.TPC) // this.NF == pos]
+            owner_xy = [v for i in owners for v in (this.noc[i].x, this.noc[i].y)]
+
+            def post_args(i, fin):  # the owners' epilogue arguments, after the peers
+                if post is None or not fin:
+                    return []
+                addrs = [res.buffer_address(), pst.buffer_address(), cmb.buffer_address()]
+                return addrs + [owners.index(i), len(owners)] + owner_xy
+
+            if ep is not None:  # the SP hub's: its global semaphores, the partner's fabric node and direction
+                q = 1 - r
+                _, pchip, pmesh = this._node(q, col)
+                sp_args = [ttnn.get_global_semaphore_address(this.gsem_sp_ready)]
+                sp_args += [ttnn.get_global_semaphore_address(this.gsem_sp_rx), pchip, pmesh, int(q > r)]
+            for i in range(this.n_cores):
+                cx, cy = i % this.gx, i // this.gx
+                worker = 1 <= i <= this.NW
+                j0 = (i - 1) * this.TPC if worker else 0
+                fin = worker and j0 // this.NF == pos
+                mn = this.noc[i]
+                rd[(cx, cy)] = (
+                    [combine.buffer_address(), scores.buffer_address(), indices.buffer_address()]
+                    + [table.buffer_address() if ep is None else r, shared.buffer_address(), int(i == 0), int(worker), j0, pos]
+                    + [h.x, h.y, c00.x, c00.y, c11.x, c11.y, gready, grx, mn.x, mn.y]
+                    + peers
+                    + post_args(i, fin)
+                    + (sp_args if ep is not None and i == this.SPI else [])
+                )
+                wrow = [y.buffer_address(), h.x, h.y, j0, pos, int(worker)] + [
+                    streams.buffer_address() if streams is not None else 0
+                ]
+                if this.timer is not None:  # V41_SK_MOE_TIMERS: the first final owner stamps
+                    wrow = wrow + [int(fin and i == owners[0])]
+                wr[(cx, cy)] = wrow
+                cm[(cx, cy)] = [int(worker), int(fin)]
+            if hub_role:
+                return {"tail": {"reader": {k: v for k, v in rd.items() if k != hub_xy}, "writer": {k: v for k, v in wr.items() if k != hub_xy},
+                                 "compute": {k: v for k, v in cm.items() if k != hub_xy}},
+                        "tailh": {"reader": {hub_xy: rd[hub_xy]}, "writer": {hub_xy: wr[hub_xy]}, "compute": {hub_xy: cm[hub_xy]}}}
+            return {"tail": {"reader": rd, "writer": wr, "compute": cm}}
+
+        def connections(r, col):
+            """the fabric connections to set up on chip (r, col), in the order the standalone program sets them up: the
+            hub's to its TP neighbours (link 0) and, under ep, the SP hub's to its partner (link 0), both read right after
+            the kernel's last argument (index_word False): (role, risc, logical core, link, [(has, neighbour node)], False)"""
+            pos = col
+            dirs = []
+            for nb_col, has in ((col + 1, pos + 1 < this.tp), (col - 1, pos > 0)):
+                dirs.append((has, this._node(r, nb_col)[0] if has else None))
+            out_c = [("tailh" if hub_role else "tail", "reader", ttnn.CoreCoord(0, 0), 0, dirs, False)]
+            if ep is not None:  # the SP hub's fabric connection to its partner (forward if the partner's row is after)
+                dirs = [(has, this._node(1 - r, col)[0] if has else None) for has in (1 - r > r, 1 - r < r)]
+                out_c.append(("tail", "reader", this.sp_logical, 0, dirs, False))
+            return out_c
+
+        if ep is not None:
+            io = [combine, indices, shared] + ([res, pst, cmb] if post is not None else []) + ([y, streams] if post is not None else [y])
+        elif post is not None:
+            io = [combine, scores, indices, table, shared, res, pst, cmb, y, streams]
+        else:
+            io = [combine, scores, indices, table, shared, y]
+        from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import cb_specs_of
+
+        pieces = TailPieces(self, roles, rt, connections, cbs, sems, io, (y, streams) if post is not None else (y,), sem_base)
+        pieces.cb_specs = cb_specs_of(cbs, fmt_of)
+        pieces.defines = {("tail", "writer"): wdl}
+        return pieces
+
+    def __call__(self, combine, scores, indices, table, shared, post=None, ep=None):
+        """``combine``: row-major bf16 ``[1, 1, TT, K, H]`` (TT >= 32, the first 32 token rows used); ``scores``
+        row-major bf16 ``[.., TT, K]``; ``indices`` row-major uint16, the same; ``table`` this chip's dispatch
+        table row, int32 row-major; ``shared`` the shared expert's chip partial, bf16 TILE ``[.., TT, H]`` DRAM.
+        Returns bf16 TILE ``[1, 1, 32, H / TP]`` DRAM: the routed and shared outputs reduce-scattered.
+
+        ``post``: ``(residual, post, comb)`` of the FFN site's ``hc_post`` (``V41_SK_MHC=...,post``):
+        then returns ``(y, streams)``, ``streams`` = ``fused_hc_post(y, residual, post, comb, 4)``, fp32 TILE
+        ``[1, 1, 32, 4 H / TP]``, built by the final owners as an epilogue. The standalone program from the pieces
+        is a program a chip."""
+        pieces = self._pieces(combine, scores, indices, table, shared, post=post, ep=ep)
         mpd = ttnn.MeshProgramDescriptor()
         for r in range(self.mrows):
             for col in range(self.mcols):
-                pos = col
                 me, _, _ = self._node(r, col)
-                peers = []
-                for q in range(self.tp):
-                    if q == pos:
-                        peers += [0, 0, 0]
-                    else:
-                        _, chip, mesh = self._node(r, q)
-                        peers += [chip, mesh, int(q > pos)]
-                rd, wr, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-                owners = [i for i in range(1, self.NW + 1) if ((i - 1) * self.TPC) // self.NF == pos]
-                owner_xy = [v for i in owners for v in (self.noc[i].x, self.noc[i].y)]
-
-                def post_args(i, fin):  # the owners' epilogue arguments, after the peers
-                    if post is None or not fin:
-                        return []
-                    addrs = [res.buffer_address(), pst.buffer_address(), cmb.buffer_address()]
-                    return addrs + [owners.index(i), len(owners)] + owner_xy
-
-                if ep is not None:  # the SP hub's: its global semaphores, the partner's fabric node and direction
-                    q = 1 - r
-                    _, pchip, pmesh = self._node(q, col)
-                    sp_args = [ttnn.get_global_semaphore_address(self.gsem_sp_ready)]
-                    sp_args += [ttnn.get_global_semaphore_address(self.gsem_sp_rx), pchip, pmesh, int(q > r)]
-                for i in range(self.n_cores):
-                    cx, cy = i % self.gx, i // self.gx
-                    worker = 1 <= i <= self.NW
-                    j0 = (i - 1) * self.TPC if worker else 0
-                    fin = worker and j0 // self.NF == pos
-                    mn = self.noc[i]
-                    rd[cx][cy] = (
-                        [combine.buffer_address(), scores.buffer_address(), indices.buffer_address()]
-                        + [table.buffer_address() if ep is None else r, shared.buffer_address(), int(i == 0), int(worker), j0, pos]
-                        + [h.x, h.y, c00.x, c00.y, c11.x, c11.y, gready, grx, mn.x, mn.y]
-                        + peers
-                        + post_args(i, fin)
-                        + (sp_args if ep is not None and i == self.SPI else [])
-                    )
-                    wrow = [y.buffer_address(), h.x, h.y, j0, pos, int(worker)] + [
-                        streams.buffer_address() if streams is not None else 0
-                    ]
-                    if self.timer is not None:  # V41_SK_MOE_TIMERS: the first final owner stamps
-                        wrow = wrow + [int(fin and i == owners[0])]
-                    wr[cx][cy] = wrow
-                    cm[cx][cy] = [int(worker), int(fin)]
-                kernels = [
-                    ttnn.KernelDescriptor(
-                        kernel_source=f"{_KERNELS}/sk_tail_reader.cpp",
-                        core_ranges=self.cores,
-                        compile_time_args=ct_reader,
-                        runtime_args=rd,
-                        config=ttnn.ReaderConfigDescriptor(),
-                    ),
-                    ttnn.KernelDescriptor(
-                        kernel_source=f"{_KERNELS}/sk_tail_writer.cpp",
-                        core_ranges=self.cores,
-                        compile_time_args=ct_writer,
-                        runtime_args=wr,
-                        config=ttnn.WriterConfigDescriptor(),
-                        **({"defines": [("SKM_TIMER", str(self.timer.buffer_address()))]} if self.timer is not None else {}),
-                    ),
-                    ttnn.KernelDescriptor(
-                        kernel_source=f"{_KERNELS}/sk_tail_compute.cpp",
-                        core_ranges=self.cores,
-                        compile_time_args=ct_compute,
-                        runtime_args=cm,
-                        config=self.compute if post is None else self._post_compute(cb_res, cb_coef),
-                    ),
-                ]
-                nsem = 7 if ep is not None else 4
-                sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=self.cores, initial_value=0) for s in range(nsem)]
-                prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
-                ref = prog.kernels[0].runtime_args[0][0]
-                for nb_col, has in ((col + 1, pos + 1 < self.tp), (col - 1, pos > 0)):
-                    ref.append(int(has))
-                    if has:
-                        nb, _, _ = self._node(r, nb_col)
-                        ref.extend(ttnn.setup_fabric_connection(me, nb, 0, prog, ttnn.CoreCoord(0, 0)))
-                if ep is not None:  # the SP hub's fabric connection to its partner (forward if the partner's row is after)
-                    sref = prog.kernels[0].runtime_args[self.sp_logical.x][self.sp_logical.y]
-                    for has in (1 - r > r, 1 - r < r):
-                        sref.append(int(has))
+                rt = pieces.rt(r, col)
+                kernels = []
+                for risc in ("reader", "writer", "compute"):
+                    name, ct, config = pieces.roles["tail"][risc]
+                    ra = ttnn.RuntimeArgs()
+                    for (x, yy), args in rt["tail"][risc].items():
+                        ra[x][yy] = list(args)
+                    dl = pieces.defines.get(("tail", risc), [])
+                    kernels.append(ttnn.KernelDescriptor(kernel_source=f"{_KERNELS}/{name}.cpp", core_ranges=pieces.roles["tail"]["cores"],
+                                                         compile_time_args=ct, runtime_args=ra, config=config, **({"defines": dl} if dl else {})))
+                sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=cores, initial_value=0) for s, cores in pieces.sems]
+                prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=pieces.cbs)
+                for role, risc, core, link, dirs, _index_word in pieces.connections(r, col):
+                    ref = prog.kernels[0].runtime_args[core.x][core.y]
+                    for has, nb in dirs:
+                        ref.append(int(has))
                         if has:
-                            nb, _, _ = self._node(1 - r, col)
-                            sref.extend(ttnn.setup_fabric_connection(me, nb, 0, prog, self.sp_logical))
+                            ref.extend(ttnn.setup_fabric_connection(me, nb, link, prog, core))
                 coord = ttnn.MeshCoordinate(r, col)
                 mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
-        if ep is not None:
-            io = [combine, indices, shared] + ([res, pst, cmb] if post is not None else [])
-            ttnn.generic_op(io + ([y, streams] if post is not None else [y]), mpd)
-            return (y, streams) if post is not None else y
-        if post is not None:
-            ttnn.generic_op([combine, scores, indices, table, shared, res, pst, cmb, y, streams], mpd)
-            return y, streams
-        ttnn.generic_op([combine, scores, indices, table, shared, y], mpd)
-        return y
+        ttnn.generic_op(pieces.io, mpd)
+        return pieces.outputs if post is not None else pieces.outputs[0]
 
     def _post_compute(self, cb_res, cb_coef):
         """The compute config with the epilogue's fp32 operands unpacked straight to DST (as ``_stream_mix``)."""
@@ -426,6 +465,41 @@ class SkMoeTail:
         modes[cb_res] = modes[cb_coef] = ttnn.UnpackToDestMode.UnpackToDestFp32
         c.unpack_to_dest_mode = modes
         return c
+
+
+class TailPieces:
+    """What :meth:`SkMoeTail._pieces` returns: ``roles["tail"]`` (and ``"tailh"``, the hub core, with
+    ``hub_role``) = {"cores", "reader": (phase name, compile-time list, config), "writer": ..., "compute": ...};
+    ``rt(r, col)``; ``connections(r, col)``; ``cbs`` (+ ``cb_specs``); ``sems`` [(id, cores)]; ``io``; ``outputs``;
+    ``sem_base``; ``defines`` {(role, risc): [(name, value)]}."""
+
+    def __init__(self, tail, roles, rt, connections, cbs, sems, io, outputs, sem_base):
+        self.tail, self.roles, self.rt, self.connections, self.cbs, self.sems = tail, roles, rt, connections, cbs, sems
+        self.io, self.outputs, self.sem_base = io, outputs, sem_base
+
+    def order(self):
+        return [r for r in ("tail", "tailh") if r in self.roles]
+
+    def sem_descs(self):
+        return list(self.sems)
+
+    def finish(self):
+        pass
+
+
+def _cores_but(gx: int, gy: int, xy) -> ttnn.CoreRangeSet:
+    """The gx x gy grid without the core ``xy``, as rectangles (the hub role split)."""
+    x0, y0 = xy
+    rects = []
+    if y0 > 0:
+        rects.append(ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, y0 - 1)))
+    if x0 > 0:
+        rects.append(ttnn.CoreRange(ttnn.CoreCoord(0, y0), ttnn.CoreCoord(x0 - 1, y0)))
+    if x0 + 1 < gx:
+        rects.append(ttnn.CoreRange(ttnn.CoreCoord(x0 + 1, y0), ttnn.CoreCoord(gx - 1, y0)))
+    if y0 + 1 < gy:
+        rects.append(ttnn.CoreRange(ttnn.CoreCoord(0, y0 + 1), ttnn.CoreCoord(gx - 1, gy - 1)))
+    return ttnn.CoreRangeSet(rects)
 
 
 class SkSharedPartial:
