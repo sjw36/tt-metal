@@ -45,7 +45,7 @@ def _cores(crs) -> frozenset:
     return frozenset(sk_phase._cores_of(crs))
 
 
-BIG = int(os.environ.get("V41_SK_BUDGET_BIG", str(64 * 1024)))  # a CB at least this large takes an index of its own (the arena's)
+BIG = int(os.environ.get("V41_SK_BUDGET_BIG", "3"))  # the N largest CBs of a phase take indices of their own (the arena's)
 
 
 def _reindex(specs_by_phase: list, big: int = BIG) -> tuple:
@@ -59,7 +59,7 @@ def _reindex(specs_by_phase: list, big: int = BIG) -> tuple:
     per_core = defaultdict(set)
     for specs in specs_by_phase:
         m, taken = {}, defaultdict(int)  # class -> how many of its indices this phase has used
-        for s in sorted(specs, key=lambda s: -s["total"]):
+        for rank, s in enumerate(sorted(specs, key=lambda s: -s["total"])):
             cores = _cores(s["cores"])
             for pos, (old, f, pg) in enumerate(zip(s["idx"], s["fmt"], s["page"])):
                 if old in m:
@@ -67,8 +67,9 @@ def _reindex(specs_by_phase: list, big: int = BIG) -> tuple:
                 # a descriptor of several indices (the split's cb_x / cb_xsq pair) is one region in the pool, so its indices
                 # must home together: its class carries the descriptor's arity and the index's position in it
                 cls = (str(f), int(pg)) if len(s["idx"]) == 1 else (str(f), int(pg), len(s["idx"]), pos)
-                if s["total"] >= big:  # the arena's: an index of its own, so the pool's least-cost join stacks it into the
-                    # largest region another phase opened (a shared index would pin it to that index's region instead)
+                if rank < big and len(s["idx"]) == 1:  # the arena's: the phase's largest CBs on indices of their own, so the
+                    # pool's least-cost join stacks them into the largest regions other phases opened (an index shared by
+                    # class pinned a big CB to a small CB's region, 2.04 MB a core)
                     cls = ("big", len(owners))
                 lst = owners.setdefault(cls, [])
                 n = taken[cls]
@@ -215,8 +216,8 @@ def test_sk_budget_bc(mesh_device, device_params):
     # --- (2) the re-indexing by class and the pool on it
     specs_by_phase = [list(p.cb_specs) for p in pieces]
     maps, per_core, owners, nidx = _reindex(specs_by_phase)
-    result["reindex"] = {"big_threshold": BIG, "indices_chip_wide": nidx, "max_indices_a_core": max(per_core.values()), "indices_a_class": owners, "maps": [{str(a): b for a, b in m.items()} for m in maps]}
-    logger.info(f"V41_SK_BUDGET_BC re-indexed by class, chip-wide (CBs of {BIG} B and more on indices of their own): {nidx} indices in all, max {max(per_core.values())} a core; a class {json.dumps(owners)}; maps {json.dumps(result['reindex']['maps'])}")
+    result["reindex"] = {"big_a_phase": BIG, "indices_chip_wide": nidx, "max_indices_a_core": max(per_core.values()), "indices_a_class": owners, "maps": [{str(a): b for a, b in m.items()} for m in maps]}
+    logger.info(f"V41_SK_BUDGET_BC re-indexed by class, chip-wide (the {BIG} largest CBs of a phase on indices of their own): {nidx} indices in all, max {max(per_core.values())} a core; a class {json.dumps(owners)}; maps {json.dumps(result['reindex']['maps'])}")
     fakes = []
     for k, p in enumerate(pieces):
         specs = []
