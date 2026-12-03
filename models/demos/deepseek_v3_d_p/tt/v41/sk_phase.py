@@ -236,6 +236,12 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
                                 "region_list": [{"size": r["size"], "cores": len(r["cores"]), "idx": sorted(r["classes"]), "phases": sorted(r["members"])} for r in regions]}
         for c in sorted(per_core):
             run_phases.last_pool["bytes_a_core"][str(c)] = sum(r["size"] for r in regions if c in r["cores"])
+        from loguru import logger
+
+        lp = run_phases.last_pool
+        worst = max(lp["bytes_a_core"].items(), key=lambda kv: kv[1])
+        logger.info(f"V41_SK_POOL {name}: {lp['regions']} regions, {lp['bytes_total']} B in all, worst core {worst[0]} {worst[1]} B, "
+                    f"max {lp['max_indices_a_core']} indices a core; regions {lp['region_list']}")
     else:
         cbs, seen = [], {}
         for k, p in enumerate(pieces):
