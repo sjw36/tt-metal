@@ -36,10 +36,15 @@ OUT_HUB = 58  # (10, 4): idle in the P1 layout
 # split there) on SkOut's indices where the class matches, else fresh. 64 of 64 on a K-split core.
 OUT_MAP = {0: 37, 1: 38, 2: 39, 3: 40, 4: 41, 5: 42, 6: 43, 7: 44, 8: 45, 9: 46, 10: 47, 11: 48, 12: 49, 13: 50,
            16: 51, 17: 52, 18: 53, 19: 54, 20: 55, 21: 25, 22: 56, 23: 57}
-TOPK_MAP = {0: 37, 1: 39, 7: 40, 8: 41, 11: 42, 12: 43, 13: 44, 14: 45, 15: 25, 2: 17, 3: 18, 9: 58, 10: 59, 4: 60, 5: 61, 6: 62, 27: 63}
-# the shared rows (no split, no router there): bf16 and bfp8 on SkOut's indices of the same class, the fp32 recv (an
-# unpack mode) and the down weights and header on fresh indices of their own
-TOPK_MAP.update({16: 37, 17: 38, 18: 58, 19: 59, 20: 39, 21: 40, 22: 60, 23: 50, 24: 41, 25: 42, 26: 43})
+# the router's CBs named onto SkOut indices of the same class AND of a size that holds them (a named join grows the
+# region otherwise): gx, gw (40 KB) on send / recv (240), grecvh (96) on xb (128), gsend (24) on x (256),
+# gsum (8) on sum (8), cb_l, bias, gc (2) on scaler, abs, scale (2); u, b (fp32 4 KB) on the split's 17, 18; ghdr on
+# 25; gp, grecv (fp32, an unpack mode), stage, tiles, route, vrm fresh at 58..63 (the odd pages open their own regions)
+TOPK_MAP = {7: 54, 8: 55, 14: 39, 13: 37, 12: 40, 0: 41, 1: 42, 11: 43, 2: 17, 3: 18, 15: 25, 9: 58, 10: 59, 4: 60, 5: 61, 6: 62, 27: 63}
+# the shared rows (no split, no router there): sx (80 KB) on x, sw (130, bfp8) on w, sact (36) on xb, sp (8) on csrc,
+# xrecv (320, the x hub) fresh (its own region, which others may join), sdw (bfp8), srecv (fp32, a mode), shdr, sacto,
+# sout, sgu fresh at 58..63 on these cores (the router's 58..63 are on other cores)
+TOPK_MAP.update({16: 37, 17: 38, 20: 39, 23: 50, 21: 58, 18: 59, 19: 60, 22: 61, 24: 62, 25: 63, 26: 44})
 SEM_OUT, SEM_SPLIT, SEM_TOPK, SEM_BAR = 0, 6, 0, 9  # the router window [0, 6) is SkOut [0, 5) widened (two phases apart: zeroed); the split at [6, 9); the connections need three ids a core
 
 

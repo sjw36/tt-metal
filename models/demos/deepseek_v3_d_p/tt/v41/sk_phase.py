@@ -108,14 +108,16 @@ def _lcm(a: int, b: int) -> int:
 
 def pool_cbs(pieces: list, max_indices: int = 64):
     """One L1 region a set of CBs that are never live together, as ONE CBDescriptor with
-    a format descriptor an index (the split's own cb_x/cb_xsq trick). Rules: CBs of one phase share a region only on
-    disjoint cores; a CB whose index another CB already placed on cores in common joins that region (the same class,
-    the size the maximum); otherwise it joins the smallest region whose cores contain its cores, whose size holds it,
-    that has no CB of its phase on its cores and that declares none of its indices, and on whose cores no OTHER CB
-    uses its indices (a region declares an index on all its cores, so an index another CB uses on some of them must
-    not leak there); otherwise it opens a region of its own. A region's size is a multiple of every member's page.
-    Phases are placed largest first, their CBs largest first, those whose index is placed already before the rest.
-    The per-core index count is checked against ``max_indices``."""
+    a format descriptor an index (the split's own cb_x/cb_xsq trick). The runtime stacks every CB whose cores meet
+    another's in one address space (program.cpp: a CB marks every allocator whose range it intersects), so what L1 a
+    segment takes is the SUM of its regions over the chip, and a region may as well span the union of its members'
+    cores: a CB joins the region that grows least (a region's size is a multiple of every member's page, so a CB
+    whose page divides nothing of the region's costs its own size and opens a region instead), with its cores added,
+    provided no other CB uses any of the region's indices on the cores added or the CB's indices on the region's
+    cores (a region declares an index on all its cores), and no CB of the same phase lives in the region on cores the
+    newcomer touches. A CB whose index another CB already placed on cores in common joins that region (one class an
+    index). Phases are placed largest first, their CBs largest first, the named before the free. The per-core index
+    count is checked against ``max_indices``."""
     specs = []
     for k, p in enumerate(pieces):
         for s in p.cb_specs:
@@ -132,11 +134,11 @@ def pool_cbs(pieces: list, max_indices: int = 64):
     worst = max(per_core.items(), key=lambda kv: len(kv[1])) if per_core else (None, set())
     assert len(worst[1]) <= max_indices, (worst[0], len(worst[1]), sorted(worst[1]), f"{max_indices} CB indices a core")
 
-    def others_use(i, cores, region_cores):
-        return any((cs & region_cores) and cs != cores for _, cs in uses[i])
+    def other_use(i, own_cores, on_cores):
+        """another CB (not the one on own_cores) uses index i somewhere on on_cores"""
+        return any((cs & on_cores) and cs != own_cores for _, cs in uses[i])
 
-    # regions: {"size", "cores", "members": {phase: [cores]}, "classes": {index: class}, "idx_cores": {index: cores}, "lcm"}
-    regions = []
+    regions = []  # {"size", "cores", "members": {phase: [cores]}, "classes": {index: class}, "idx_cores": {index: cores}, "lcm"}
     by_phase = {}
     for k, s, cores in specs:
         by_phase.setdefault(k, []).append((s, cores))
@@ -145,12 +147,18 @@ def pool_cbs(pieces: list, max_indices: int = 64):
     def homes(s, cores):
         return [r for r in regions if any(i in r["classes"] and (r["idx_cores"][i] & cores) for i in s["idx"])]
 
+    def rounded(size, lcm):
+        return -(-size // lcm) * lcm
+
     for k in order:
         named = [t for t in by_phase[k] if homes(*t)]
         free_ = [t for t in by_phase[k] if not homes(*t)]
         for s, cores in sorted(named, key=lambda t: -t[0]["total"]) + sorted(free_, key=lambda t: -t[0]["total"]):
             idx = tuple(s["idx"])
             classes = {i: (f, pg) for i, f, pg in zip(s["idx"], s["fmt"], s["page"])}
+            lcm_cb = 1
+            for pg in s["page"]:
+                lcm_cb = _lcm(lcm_cb, pg)
             home = homes(s, cores)
             if home:
                 assert len(home) == 1, (idx, "an index in two regions")
@@ -158,24 +166,34 @@ def pool_cbs(pieces: list, max_indices: int = 64):
                 for i in idx:
                     assert i not in r["classes"] or r["classes"][i] == classes[i], (i, r["classes"].get(i), classes[i])
                 assert all(not (mc & cores) for mc in r["members"].get(k, [])), (idx, k, "two of one phase's CBs on one region's cores")
-                r["cores"] = r["cores"] | cores
             else:
-                fits = [r for r in regions
-                        if cores <= r["cores"] and r["size"] >= s["total"]
-                        and all(not (mc & cores) for mc in r["members"].get(k, []))
-                        and all(i not in r["classes"] and not others_use(i, cores, r["cores"]) for i in idx)]
-                if fits:
-                    r = min(fits, key=lambda r: r["size"])
+                best, best_cost = None, None
+                for r in regions:
+                    if any(mc & cores for mc in r["members"].get(k, [])):
+                        continue
+                    added = cores - r["cores"]
+                    if any(i in r["classes"] for i in idx):
+                        continue
+                    if any(other_use(i, cores, r["cores"] | cores) for i in idx):
+                        continue
+                    if added and any(other_use(j, r["idx_cores"][j], added) for j in r["classes"]):
+                        continue
+                    lcm_new = _lcm(r["lcm"], lcm_cb)
+                    cost = rounded(max(r["size"], s["total"]), lcm_new) - r["size"]
+                    if cost < rounded(s["total"], lcm_cb) and (best is None or cost < best_cost):
+                        best, best_cost = r, cost
+                if best is not None:
+                    r = best
                 else:
-                    r = {"size": 0, "cores": frozenset(cores), "members": {}, "classes": {}, "idx_cores": {}, "lcm": 1}
+                    r = {"size": 0, "cores": frozenset(), "members": {}, "classes": {}, "idx_cores": {}, "lcm": 1}
                     regions.append(r)
+            r["cores"] = r["cores"] | cores
             r["members"].setdefault(k, []).append(cores)
             for i in idx:
                 r["classes"][i] = classes[i]
                 r["idx_cores"][i] = r["idx_cores"].get(i, frozenset()) | cores
-                r["lcm"] = _lcm(r["lcm"], classes[i][1])
-            size = max(r["size"], s["total"])
-            r["size"] = -(-size // r["lcm"]) * r["lcm"]
+            r["lcm"] = _lcm(r["lcm"], lcm_cb)
+            r["size"] = rounded(max(r["size"], s["total"]), r["lcm"])
     out = []
     for r in regions:
         fds = [ttnn.CBFormatDescriptor(buffer_index=i, data_format=r["classes"][i][0], page_size=r["classes"][i][1]) for i in sorted(r["classes"])]
