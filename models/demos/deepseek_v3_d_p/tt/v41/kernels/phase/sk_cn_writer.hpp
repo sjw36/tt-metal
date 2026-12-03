@@ -5,7 +5,7 @@
 // Phase header: kernels/sk_cn_writer.cpp's body with its compile-time arguments at
 // offset CTO and its runtime arguments at index RT0 (the phase framework); the standalone
 // kernel is the wrapper kernels/sk_cn_writer.cpp (CTO = 0, RT0 = 0). Converted mechanically: no other
-// change to the body but the hub reader's connection index word.
+// change to the body but the hub reader's connection index word and two end-of-phase CB pops.
 #pragma once
 // The mHC site's collapse and the sublayer's RMS norm in the split's program (its second
 // part): the collapse cores' writer.
@@ -44,6 +44,10 @@ inline void phase_sk_cn_writer(const uint32_t RT0) {
     constexpr uint32_t QDQ = get_compile_time_arg_val(out_args.next_compile_time_args_offset());
     constexpr uint32_t cb_q = get_compile_time_arg_val(out_args.next_compile_time_args_offset() + 1);
     constexpr auto q_args = TensorAccessorArgs<out_args.next_compile_time_args_offset() + 2>();
+    // Diagnostic: [QDQ_DIAG, NT] after the q accessor: the scale tile precedes each q tile in cb_q and is written
+    // to tile row 1 (page NT + col), which the output leaves unwritten otherwise
+    constexpr uint32_t QDQ_DIAG = get_compile_time_arg_val(q_args.next_compile_time_args_offset());
+    constexpr uint32_t NT_ROW = get_compile_time_arg_val(q_args.next_compile_time_args_offset() + 1);
     constexpr uint32_t F_TILE = 4096, B_TILE = 2048;
 
     // 1. the partial, to the head (cb_np2's slots sit at the same L1 address on every core of the program)
@@ -81,6 +85,12 @@ inline void phase_sk_cn_writer(const uint32_t RT0) {
             const auto s_q = TensorAccessor(q_args, get_arg_val<uint32_t>(RT0 + 10), B_TILE);
             DataflowBuffer qb(cb_q);
             for (uint32_t b = 0; b < NU; ++b) {
+                if constexpr (QDQ_DIAG) {
+                    qb.wait_front(1);
+                    noc_async_write(qb.get_read_ptr(), s_q.get_noc_addr(NT_ROW + col0 + b), B_TILE);
+                    noc_async_write_barrier();
+                    qb.pop_front(1);
+                }
                 qb.wait_front(1);
                 noc_async_write(qb.get_read_ptr(), s_q.get_noc_addr(col0 + b), B_TILE);
                 noc_async_write_barrier();

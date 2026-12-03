@@ -201,11 +201,13 @@ class SkSplit:
         cb_h, cb_nsb, cb_o = 29, 30, 31
         B_TILE = 2048
         cb_scaler, cb_abs, cb_scale, cb_sbc, cb_q = 32, 33, 34, 35, 36  # the QDQ epilogue
+        qdq_fix = int(os.environ.get("V41_SK_QDQ_FIX", "0"))  # the QDQ variants under test, 0 = as before
         if NORM and self.qdq:
             for i in (cb_scaler, cb_abs, cb_scale, cb_sbc, cb_q):
+                pages = 1 if (i == cb_scaler and qdq_fix & 4) else 2  # variant 4: the scaler on one page, rebuilt a phase
                 cbs.append(
                     ttnn.CBDescriptor(
-                        total_size=2 * B_TILE, core_ranges=self.cores, format_descriptors=[page(i, ttnn.bfloat16, B_TILE)]
+                        total_size=pages * B_TILE, core_ranges=self.cores, format_descriptors=[page(i, ttnn.bfloat16, B_TILE)]
                     )
                 )
         if NORM:
@@ -257,9 +259,10 @@ class SkSplit:
             cn_cp_ct = [cb_x, cb_w, cb_h, cb_out, cb_const, cb_mix, cb_p, cb_nsb, cb_lo, cb_t, cb_o, n, self.NU, self.NCN]
             cn_cp_ct += [_f32(1.0 / (self.C * self.tp)), _f32(self.norm[1])]
             cn_cp_ct += [int(self.qdq), cb_scaler, cb_abs, cb_scale, cb_sbc, cb_q]
-            cn_cp_ct += [int(os.environ.get("V41_SK_QDQ_FIX", "0"))]  # the QDQ variants under test, 0 = as before
+            cn_cp_ct += [qdq_fix]  # the QDQ variants under test (bits 1, 2; 8 the diagnostic), 0 = as before
             cn_wr_ct = [cb_mix, cb_p, cb_nsb, cb_o, self.NU] + acc(h_out)
             cn_wr_ct += [int(self.qdq), cb_q] + acc(q_out if q_out is not None else h_out)
+            cn_wr_ct += [int(bool(qdq_fix & 8)), self.C // 32]  # diagnostic: the scale tiles into q_out's tile row 1
             cn_rd_ct += [int(self.qdq), cb_scaler]
             head = cn_noc[0]
         gready = ttnn.get_global_semaphore_address(self.gsem_ready)

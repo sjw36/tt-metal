@@ -237,11 +237,43 @@ def test_sk_phase(mesh_device, device_params):
                             return None
                         import math
                         return min(math.frexp(v)[1] - 1 for v in nz)
+                    po = chips(refs[1 - k][3])[ci].view(32, width)  # the other arm's h (phase 0's input when k == 1)
+                    amax_o = float(po[row, g0 : g0 + 32].abs().max())
+                    bits_o = struct.unpack("<I", struct.pack("<f", amax_o))[0]
+                    sc_o = max(((bits_o >> 23) & 0xFF) - 127 - 8 + (1 if (bits_o & 0x7FFFFF) > 0x600000 else 0), -22)
+                    # the segment's scale implied by q_segment at the word: the grid of the subnormal step is 2^(s - 9)
+                    import math
+                    sc_seg = (math.frexp(abs(float(pb[idx])))[1] - 1 + 9) if float(pb[idx]) != 0.0 else None
                     vals.append({"chip": ci, "idx": idx, "row": row, "col": col, "h": float(ph[idx]), "q_standalone": float(pa[idx]),
+                                 "other_arm_group_amax": amax_o, "other_arm_scale_log2": sc_o, "segment_scale_log2_at_most": sc_seg,
                                  "q_segment": float(pb[idx]), "q_record": float(pr[idx]), "group_amax": amax, "kernel_scale_log2": sc,
                                  "group_words_differ": int((grp_a != grp_b).sum()), "group_min_exp_standalone": grid(grp_a),
                                  "group_min_exp_segment": grid(grp_b), "group_h": [round(float(v), 9) for v in grp_h]})
             note(f, f"phase{k}_words", vals[:8])
+            if int(os.environ.get("V41_SK_QDQ_FIX", "0")) & 8:
+                def scales(t):
+                    return [ttnn.to_torch(d).reshape(64, -1)[32:64, ::32].float() for d in ttnn.get_device_tensors(t)]
+                def host_scales(h):  # the record's rule on the standalone's h, per (row, group)
+                    out = []
+                    for d in chips(h):
+                        hh = d.view(32, -1).abs().view(32, -1, 32).amax(-1)
+                        b = hh.contiguous().view(torch.int32)
+                        e = ((b >> 23) & 0xFF) - 127
+                        out.append(torch.clamp(e - 8 + ((b & 0x7FFFFF) > 0x600000).int(), min=-22).float())
+                    return out
+                sseg, sref, shost = scales(q_seg), scales(q_ref), host_scales(h_ref)
+                sother = host_scales(refs[1 - k][3])
+                note(f, f"phase{k}_scale_tiles_segment_vs_standalone", sum(int((a != b).sum()) for a, b in zip(sseg, sref)))
+                note(f, f"phase{k}_scale_tiles_standalone_vs_record_rule",
+                     sum(int((torch.log2(a) != b).sum()) for a, b in zip(sref, shost)))
+                where = []
+                for ci, (a, b, c, o) in enumerate(zip(sseg, sref, shost, sother)):
+                    for r, g in (a != b).nonzero().tolist()[:6]:
+                        where.append({"chip": ci, "row": r, "group": g, "scale_segment": float(a[r, g]), "scale_standalone": float(b[r, g]),
+                                      "record_rule_log2": float(c[r, g]), "other_arm_rule_log2": float(o[r, g]),
+                                      "neighbours_standalone": [float(b[r, j]) for j in range(max(0, g - 2), min(b.shape[1], g + 3))],
+                                      "same_group_other_rows_standalone": [float(b[j, g]) for j in range(max(0, r - 2), min(32, r + 3))]})
+                note(f, f"phase{k}_scale_tiles_where", where[:12])
             ttnn.deallocate(q_host)
         for t in [t for o in refs + outs for t in o]:
             ttnn.deallocate(t)

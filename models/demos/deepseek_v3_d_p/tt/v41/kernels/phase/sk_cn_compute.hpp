@@ -334,6 +334,13 @@ inline void phase_sk_cn_compute(const uint32_t RT0) {
             pack_one(cb_scale);
             absb.pop_front(1);
             scale.wait_front(1);
+            if constexpr (QDQ_FIX & 8) {  // diagnostic: the scale tile also to cb_q, before the q tile (the writer puts it in tile row 1)
+                reconfig_data_format_srca(cb_scale);
+                copy_init(cb_scale);
+                tile_regs_acquire();
+                copy_tile(cb_scale, 0, 0);
+                pack_one(cb_q);
+            }
             reconfig_data_format_srca(cb_scale);
             unary_bcast_init<BroadcastType::COL>(cb_scale);
             tile_regs_acquire();
