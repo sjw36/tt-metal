@@ -132,23 +132,6 @@ class SkQKV:
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
             )
-        # the hub's receive area as a
-        # per-chip DRAM buffer, tp - 1 pages of a peer's slice (NF tiles) each, replicated so its address is the same on
-        # every chip (the peers' hubs write it through the fabric at this chip's address); one buffer a SkOut, so a layer's
-        # exchange never meets another layer's, and the next step's is a model step away. cb_recv leaves the CB set.
-        self.recv_dram = bool(recv_dram)
-        self.recv_buf = None
-        if self.recv_dram:
-            import torch
-
-            self.recv_buf = ttnn.from_torch(
-                torch.zeros(self.tp - 1, self.NF * X_TILE // 2, dtype=torch.bfloat16),
-                device=mesh_device,
-                dtype=ttnn.bfloat16,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
-            )
         # one fidelity for the whole compute kernel: HiFi2 is DecodeDense's for the bf16 x bfp8 products, but it
         # truncates the norm's fp32 operands; HiFi4 by default (V41_SK_FIDELITY)
         self.fidelity = fidelity or os.environ.get("V41_SK_FIDELITY", "hifi4")
@@ -468,6 +451,23 @@ class SkOut:
                 torch.zeros(1, 1, 1, 32, dtype=torch.int32),
                 device=mesh_device,
                 dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+            )
+        # the hub's receive area as a
+        # per-chip DRAM buffer, tp - 1 pages of a peer's slice (NF tiles) each, replicated so its address is the same on
+        # every chip (the peers' hubs write it through the fabric at this chip's address); one buffer a SkOut, so a layer's
+        # exchange never meets another layer's, and the next step's is a model step away. cb_recv leaves the CB set.
+        self.recv_dram = bool(recv_dram)
+        self.recv_buf = None
+        if self.recv_dram:
+            import torch
+
+            self.recv_buf = ttnn.from_torch(
+                torch.zeros(self.tp - 1, self.NF * X_TILE // 2, dtype=torch.bfloat16),
+                device=mesh_device,
+                dtype=ttnn.bfloat16,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
