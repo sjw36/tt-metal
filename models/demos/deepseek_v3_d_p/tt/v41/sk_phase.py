@@ -264,10 +264,15 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
         for k, role in enumerate(roles):
             if role and hasattr(pieces[k], "cb_specs"):
                 used[k] = {i for s in pieces[k].cb_specs if _cores_of(s["cores"]) & gcores for i in s["idx"]}
-        c0 = cfgs[0]
-        same = ("math_fidelity", "fp32_dest_acc_en", "math_approx_mode", "bfp8_pack_precise", "enable_trisc2_rvv")
-        for c in cfgs:
+        # a phase whose header spells its matmul fidelity out (the shared expert's HiFi2 beside SkOut's HiFi4)
+        # may differ in math_fidelity; the kernel's is the other phases'
+        pinned = [role in getattr(pieces[k], "fidelity_in_kernel", ()) for k, role in enumerate(roles) if role]
+        free_cfgs = [c for c, p in zip(cfgs, pinned) if not p] or cfgs
+        c0 = free_cfgs[0]
+        same = ("fp32_dest_acc_en", "math_approx_mode", "bfp8_pack_precise", "enable_trisc2_rvv")
+        for c, p in zip(cfgs, pinned):
             assert all(getattr(c, f) == getattr(c0, f) for f in same), ("one compute config a group", [(f, getattr(c, f), getattr(c0, f)) for f in same])
+            assert p or c.math_fidelity == c0.math_fidelity, ("one math fidelity a group unless the phase pins its own", c.math_fidelity, c0.math_fidelity)
         # dst_full_sync_en: the whole kernel's DST sync mode; a phase written for the half-sync mode is correct under the
         # full one (fewer DST tiles in use, the same arithmetic), so the group takes it if any phase needs it
         out = ttnn.ComputeConfigDescriptor(math_fidelity=c0.math_fidelity, fp32_dest_acc_en=c0.fp32_dest_acc_en, math_approx_mode=c0.math_approx_mode,

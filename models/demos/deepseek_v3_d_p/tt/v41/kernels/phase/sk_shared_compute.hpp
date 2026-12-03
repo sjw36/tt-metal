@@ -29,6 +29,21 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/dataflow_buffer.h"
 
+// the phase's matmuls at HiFi2 whatever the kernel's MATH_FIDELITY (matmul.h's matmul_init and
+// matmul_tiles with the fidelity spelled out), so it can share a compute kernel with a HiFi4 phase
+ALWI void sk_matmul_init_hifi2(std::uint32_t in0_cb_id, std::uint32_t in1_cb_id, const std::uint32_t transpose = 0, std::uint32_t call_line = __builtin_LINE()) {
+    LLK_SAN_FUNCTION();
+    state_configure(in1_cb_id, in0_cb_id, call_line);
+    MATH((llk_math_matmul_init<ckernel::MathFidelity::HiFi2, MM_THROTTLE>(in0_cb_id, in1_cb_id, transpose)));
+    UNPACK((llk_unpack_AB_matmul_init(in0_cb_id, in1_cb_id, transpose)));
+}
+
+ALWI void sk_matmul_tiles_hifi2(std::uint32_t in0_cb_id, std::uint32_t in1_cb_id, std::uint32_t in0_tile_index, std::uint32_t in1_tile_index, std::uint32_t idst) {
+    LLK_SAN_FUNCTION();
+    UNPACK((llk_unpack_AB_matmul(in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index)));
+    MATH((llk_math_matmul<ckernel::MathFidelity::HiFi2, MM_THROTTLE>(idst)));
+}
+
 template <uint32_t CTO>
 inline void phase_sk_shared_compute(const uint32_t RT0) {
     constexpr uint32_t cb_sx = get_compile_time_arg_val(CTO + 0);
@@ -56,11 +71,11 @@ inline void phase_sk_shared_compute(const uint32_t RT0) {
         sw.wait_front(n_gu * XQ);
         reconfig_data_format(cb_sw, cb_sx);
         pack_reconfig_data_format(cb_sp);
-        matmul_init(cb_sx, cb_sw);
+        sk_matmul_init_hifi2(cb_sx, cb_sw);
         for (uint32_t u = 0; u < n_gu; ++u) {
             tile_regs_acquire();
             for (uint32_t t = 0; t < XQ; ++t) {
-                matmul_tiles(cb_sx, cb_sw, t, u * XQ + t, 0);
+                sk_matmul_tiles_hifi2(cb_sx, cb_sw, t, u * XQ + t, 0);
             }
             tile_regs_commit();
             tile_regs_wait();
@@ -123,11 +138,11 @@ inline void phase_sk_shared_compute(const uint32_t RT0) {
         sdw.wait_front(n_down * NI);
         reconfig_data_format(cb_sdw, cb_sact);
         pack_reconfig_data_format(cb_sout);
-        matmul_init(cb_sact, cb_sdw);
+        sk_matmul_init_hifi2(cb_sact, cb_sdw);
         for (uint32_t u = 0; u < n_down; ++u) {
             tile_regs_acquire();
             for (uint32_t t = 0; t < NI; ++t) {
-                matmul_tiles(cb_sact, cb_sdw, t, u * NI + t, 0);
+                sk_matmul_tiles_hifi2(cb_sact, cb_sdw, t, u * NI + t, 0);
             }
             tile_regs_commit();
             tile_regs_wait();

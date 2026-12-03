@@ -1167,6 +1167,7 @@ class SkTopk:
         from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import cb_specs_of
 
         pieces = TopkPieces(self, roles, rt, connections, cbs, sems, io, outputs, finish, (vrm, vg, wgt, xg, sp), S0)
+        pieces.fidelity_in_kernel = {"shared"}  # sk_shared_compute.hpp's matmuls are HiFi2 whatever the kernel's fidelity
         pieces.cb_specs = cb_specs_of(cbs, fmt_of)
         return pieces
 
