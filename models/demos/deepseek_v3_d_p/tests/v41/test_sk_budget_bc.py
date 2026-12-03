@@ -101,7 +101,8 @@ def test_sk_budget_bc(mesh_device, device_params):
     wo_a = ttnn.from_torch(torch.randn(1, GROUPS, IN_PER_GROUP, RANK) / IN_PER_GROUP**0.5, device=sub, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, mesh_mapper=shard(1))
     wo_b = ttnn.from_torch(torch.randn(1, 1, GROUPS * RANK, HIDDEN) / (GROUPS * RANK) ** 0.5, device=sub, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, mesh_mapper=shard(2))
     out_hub = int(os.environ.get("V41_SK_BUDGET_OUT_HUB", "119"))  # the FFN's x hub core (11, 9) = 119; 58 is the earlier one
-    sko = SkOut(_column_copy(wo_a, sub), _column_copy(wo_b, sub), sub, tp=tp, hub_index=out_hub)
+    recv_dram = os.environ.get("V41_SK_BUDGET_RECV_DRAM", "1") == "1"  # the hub's receive area in DRAM
+    sko = SkOut(_column_copy(wo_a, sub), _column_copy(wo_b, sub), sub, tp=tp, hub_index=out_hub, recv_dram=recv_dram)
     put = lambda t: ttnn.from_torch(t, device=sub, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensor2dMesh(sub, (sp, tp), dims=(0, 1)))  # noqa: E731
     g = torch.Generator().manual_seed(1)
     o = ttnn.from_torch(torch.randn(1, GROUPS, 32, IN_PER_GROUP, generator=g).to(torch.bfloat16), device=sub, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=shard(1), memory_config=ttnn.DRAM_MEMORY_CONFIG)
@@ -199,7 +200,7 @@ def test_sk_budget_bc(mesh_device, device_params):
     ptl = tail._pieces(pf.outputs[0], pf.outputs[0], t["gathered"], pf.outputs[0], t["shared"], post=(t["res"], t["pst"], t["cmb"]), ep=(pf.outputs[0], t["gathered"], E_C),
                        cb_map=TAIL_MAP, sem_base=WINDOWS["tail"], hub_role=True, sparse_sems=True)
     pieces = [po, ps, pt, pf, ptl]
-    result = {"mesh": [sp, tp], "windows": WINDOWS, "sem_bar": SEM_BAR, "out_hub": [sko.hub_logical.x, sko.hub_logical.y], "ffn_x_hub": [ffn.xh_logical.x, ffn.xh_logical.y]}
+    result = {"mesh": [sp, tp], "windows": WINDOWS, "sem_bar": SEM_BAR, "out_hub": [sko.hub_logical.x, sko.hub_logical.y], "recv_dram": recv_dram, "ffn_x_hub": [ffn.xh_logical.x, ffn.xh_logical.y]}
     # --- (1) the indices a core with the probes' maps
     demand = defaultdict(set)
     classes_per_core = defaultdict(lambda: defaultdict(set))
