@@ -46,44 +46,34 @@ def _cores(crs) -> frozenset:
 
 
 def _reindex(specs_by_phase: list) -> tuple:
-    """a class-based re-indexing: phase by phase, CB by CB (largest first), an index already used on these cores by an
-    earlier phase's CB of the same class, else the lowest index unused on these cores; one class an index a core"""
-    used = defaultdict(dict)  # core -> index -> (phase, class)
-    maps = []  # a phase: {old index: new index}
-    for k, specs in enumerate(specs_by_phase):
-        m = {}
+    """a class-based re-indexing, chip-wide: every (format, page) class owns a list of indices; a phase's CBs of a class
+    take that class's indices in order (its first CB the class's first index, and so on, the list growing when a phase
+    has more CBs of the class than any before), so an index means one class on every core of the program, which is the
+    pool's rule ("one class an index"); within a phase two CBs never share an index"""
+    owners = {}  # class -> [indices]
+    maps = []
+    next_free = 0
+    per_core = defaultdict(set)
+    for specs in specs_by_phase:
+        m, taken = {}, defaultdict(int)  # class -> how many of its indices this phase has used
         for s in sorted(specs, key=lambda s: -s["total"]):
             cores = _cores(s["cores"])
             for old, f, pg in zip(s["idx"], s["fmt"], s["page"]):
                 if old in m:
                     continue
                 cls = (str(f), int(pg))
-                pick = None
-                for i in range(64):  # reuse first: an index every one of these cores holds for this class, by another phase
-                    ok, seen = True, False
-                    for c in cores:
-                        e = used[c].get(i)
-                        if e is None:
-                            continue
-                        seen = True
-                        if e[0] == k or e[1] != cls:
-                            ok = False
-                            break
-                    if ok and seen:
-                        pick = i
-                        break
-                if pick is None:
-                    for i in range(64):
-                        if all(i not in used[c] for c in cores):
-                            pick = i
-                            break
-                assert pick is not None, ("no index free for", k, old, cls)
+                lst = owners.setdefault(cls, [])
+                n = taken[cls]
+                if n == len(lst):
+                    assert next_free < 64, ("64 indices", cls)
+                    lst.append(next_free)
+                    next_free += 1
+                m[old] = lst[n]
+                taken[cls] = n + 1
                 for c in cores:
-                    used[c][pick] = (k, cls)
-                m[old] = pick
+                    per_core[c].add(lst[n])
         maps.append(m)
-    per_core = {c: len(v) for c, v in used.items()}
-    return maps, per_core
+    return maps, {c: len(v) for c, v in per_core.items()}, {f"{f} {pg}": len(v) for (f, pg), v in owners.items()}, next_free
 
 
 @pytest.mark.timeout(900)
@@ -216,9 +206,9 @@ def test_sk_budget_bc(mesh_device, device_params):
     logger.info(f"V41_SK_BUDGET_BC indices with the probes' maps: {json.dumps(result['indices_probe_maps'])}; classes on the worst core {json.dumps(result['classes_worst_core'])}")
     # --- (2) the re-indexing by class and the pool on it
     specs_by_phase = [list(p.cb_specs) for p in pieces]
-    maps, per_core = _reindex(specs_by_phase)
-    result["reindex"] = {"max_indices_a_core": max(per_core.values()), "maps": [{str(a): b for a, b in m.items()} for m in maps]}
-    logger.info(f"V41_SK_BUDGET_BC re-indexed by class: max {max(per_core.values())} indices a core; maps {json.dumps(result['reindex']['maps'])}")
+    maps, per_core, owners, nidx = _reindex(specs_by_phase)
+    result["reindex"] = {"indices_chip_wide": nidx, "max_indices_a_core": max(per_core.values()), "indices_a_class": owners, "maps": [{str(a): b for a, b in m.items()} for m in maps]}
+    logger.info(f"V41_SK_BUDGET_BC re-indexed by class, chip-wide: {nidx} indices in all, max {max(per_core.values())} a core; a class {json.dumps(owners)}; maps {json.dumps(result['reindex']['maps'])}")
     fakes = []
     for k, p in enumerate(pieces):
         specs = []
