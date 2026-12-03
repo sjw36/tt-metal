@@ -58,10 +58,12 @@ def _reindex(specs_by_phase: list) -> tuple:
         m, taken = {}, defaultdict(int)  # class -> how many of its indices this phase has used
         for s in sorted(specs, key=lambda s: -s["total"]):
             cores = _cores(s["cores"])
-            for old, f, pg in zip(s["idx"], s["fmt"], s["page"]):
+            for pos, (old, f, pg) in enumerate(zip(s["idx"], s["fmt"], s["page"])):
                 if old in m:
                     continue
-                cls = (str(f), int(pg))
+                # a descriptor of several indices (the split's cb_x / cb_xsq pair) is one region in the pool, so its indices
+                # must home together: its class carries the descriptor's arity and the index's position in it
+                cls = (str(f), int(pg)) if len(s["idx"]) == 1 else (str(f), int(pg), len(s["idx"]), pos)
                 lst = owners.setdefault(cls, [])
                 n = taken[cls]
                 if n == len(lst):
@@ -73,7 +75,7 @@ def _reindex(specs_by_phase: list) -> tuple:
                 for c in cores:
                     per_core[c].add(lst[n])
         maps.append(m)
-    return maps, {c: len(v) for c, v in per_core.items()}, {f"{f} {pg}": len(v) for (f, pg), v in owners.items()}, next_free
+    return maps, {c: len(v) for c, v in per_core.items()}, {" ".join(str(x) for x in k): len(v) for k, v in owners.items()}, next_free
 
 
 @pytest.mark.timeout(900)
