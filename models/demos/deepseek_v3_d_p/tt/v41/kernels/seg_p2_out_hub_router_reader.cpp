@@ -26,10 +26,12 @@ void kernel_main() {
     rt += 1 + 5 * nrect;
     phase_sk_out_reader<get_compile_time_arg_val(6), get_compile_time_arg_val(7), get_compile_time_arg_val(9)>(rt);  // phase 0
     rt += get_arg_val<uint32_t>(1);
+    seg_writer_done<SEM_BAR>(hub_x, hub_y);  // the reader's phase 0 is done too
     seg_hub_release_mcast<SEM_BAR, SEM_GO>(1, nbar, r0, nrect);
     seg_zero_window(get_compile_time_arg_val(15), get_compile_time_arg_val(16));  // phase 2's window, in case it is an earlier phase's
     phase_sk_split_hub_reader<get_compile_time_arg_val(10)>(rt);  // phase 1
     rt += get_arg_val<uint32_t>(2);
+    seg_writer_done<SEM_BAR>(hub_x, hub_y);  // the reader's phase 1 is done too
     seg_hub_release_mcast<SEM_BAR, SEM_GO>(2, nbar, r0, nrect);
     phase_sk_topk_dm<get_compile_time_arg_val(14), get_compile_time_arg_val(15), get_compile_time_arg_val(17)>(rt);  // phase 2
     (void)rt;

@@ -23,6 +23,7 @@ void kernel_main() {
     uint32_t rt = 1 + NPH;
     phase_mhc_proj_reader<get_compile_time_arg_val(6)>(rt);  // phase 0
     rt += get_arg_val<uint32_t>(1);
+    seg_writer_done<SEM_BAR>(hub_x, hub_y);  // the reader's phase 0 is done too
     seg_reader_wait<SEM_GO>(1);
     phase_mhc_proj_reader<get_compile_time_arg_val(10)>(rt);  // phase 1
     (void)rt;

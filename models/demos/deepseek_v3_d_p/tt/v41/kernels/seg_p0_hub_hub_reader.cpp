@@ -25,6 +25,7 @@ void kernel_main() {
     rt += 1 + 5 * nrect;
     phase_sk_split_hub_reader<get_compile_time_arg_val(6)>(rt);  // phase 0
     rt += get_arg_val<uint32_t>(1);
+    seg_writer_done<SEM_BAR>(hub_x, hub_y);  // the reader's phase 0 is done too
     seg_hub_release_mcast<SEM_BAR, SEM_GO>(1, nbar, r0, nrect);
     phase_sk_split_hub_reader<get_compile_time_arg_val(10)>(rt);  // phase 1
     (void)rt;

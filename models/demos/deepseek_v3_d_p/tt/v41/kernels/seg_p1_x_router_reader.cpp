@@ -22,6 +22,7 @@ void kernel_main() {
     uint32_t rt = 1 + NPH;
     // phase 0: not on this group's cores
     rt += get_arg_val<uint32_t>(1);
+    seg_writer_done<SEM_BAR>(hub_x, hub_y);  // the reader's phase 0 is done too
     seg_reader_wait<SEM_GO>(1);
     phase_sk_topk_dm<get_compile_time_arg_val(10), get_compile_time_arg_val(11), get_compile_time_arg_val(13)>(rt);  // phase 1
     (void)rt;

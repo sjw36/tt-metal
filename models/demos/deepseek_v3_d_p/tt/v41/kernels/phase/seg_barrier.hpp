@@ -35,10 +35,15 @@ inline void seg_hub_release(uint32_t k, uint32_t nbar, uint32_t xy0, uint32_t nc
 // runtime arguments [r0, 5 words a rectangle): NoC x0, y0, x1, y1 and the destination count, the hub itself not
 // counted where it lies inside), the pattern of sk_shared_reader's SEM_ACT release: the local semaphore set
 // to k, then its value multicast. 118 unicasts cost ~8 us a barrier, a multicast a few hundred ns.
+// BOTH data-movement RISCs of a core signal done (seg_writer_done, also from the reader after its phase):
+// a hub core's writer may have nothing to write and finish at once while its reader is still in the phase (SkOut's
+// chip hub in its reduce-scatter), and the next phase's hub then opened its fabric connection on the same link and
+// killed the one still in use (tt-triage: the hubs at TP positions 2 and 3 blocked in the send, 0 and 1
+// waiting for their acknowledgements). The hub waits for 2 * nbar a phase and signals for its own reader first.
 template <uint32_t SEM_BAR, uint32_t SEM_GO>
 inline void seg_hub_release_mcast(uint32_t k, uint32_t nbar, uint32_t r0, uint32_t nrect) {
     volatile tt_l1_ptr uint32_t* bar = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_BAR));
-    noc_semaphore_wait_min(bar, k * nbar);
+    noc_semaphore_wait_min(bar, k * 2 * nbar);
     volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_GO));
     *go = k;
     for (uint32_t i = 0; i < nrect; ++i) {
