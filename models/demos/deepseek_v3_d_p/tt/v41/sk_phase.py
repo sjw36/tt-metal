@@ -113,15 +113,27 @@ def pool_rank(pieces: list, max_indices: int = 64):
     Each phase's CBs are sorted by size; slot i holds every phase's i-th largest, as ONE region sized by the largest of
     them (rounded to the lcm of its members' pages) over the union of their cores; in a slot, one index a (format, page,
     arity, position) class, shared by the members of that class across the phases (never live together), so an index
-    means one class everywhere. A core's L1 is the sum of the slots that reach it (the arena bound);
-    the indices chip-wide are the sum over slots of the classes a slot holds, checked against ``max_indices``. Returns
+    means one class on every core it reaches. A core's L1 is the sum of the slots that reach it (the arena bound
+    measured). The indices (the solver in general form): an index
+    serves several (slot, class) pairs when their slots' regions never meet on a core (a CB index is a core's: the same
+    index is another class on cores a region does not reach), the lowest such index first; the count chip-wide is
+    checked against ``max_indices``, the count a core is at most the pairs reaching it. Returns
     (cbs, regions, per_core, maps): ``maps[k]`` = {a phase's own index: the pool's}, which the pieces must be rebuilt
     with (``cb_map``) before the program is composed; the kernels see each CB with the region's capacity."""
     by_phase = {}
     for k, p in enumerate(pieces):
         by_phase[k] = sorted([(s, _cores_of(s["cores"])) for s in p.cb_specs], key=lambda t: -t[0]["total"])
     depth = max(len(v) for v in by_phase.values())
-    regions, maps, per_core, next_idx = [], {k: {} for k in by_phase}, {}, 0
+    regions, maps, per_core = [], {k: {} for k in by_phase}, {}
+    idx_users = {}  # index -> the cores of the regions it serves
+
+    def free_index(cores):
+        for i in range(max_indices):
+            if not (idx_users.get(i, frozenset()) & cores):
+                idx_users[i] = idx_users.get(i, frozenset()) | cores
+                return i
+        raise AssertionError((len(idx_users), f"{max_indices} CB indices chip-wide (a (slot, class) pair an index on the cores its slot reaches)"))
+
     for i in range(depth):
         members = [(k, v[i][0], v[i][1]) for k, v in by_phase.items() if i < len(v)]
         lcm = 1
@@ -136,8 +148,7 @@ def pool_rank(pieces: list, max_indices: int = 64):
             for pos, (old, f, pg) in enumerate(zip(s["idx"], s["fmt"], s["page"])):
                 key = (f, pg, len(s["idx"]), pos)
                 if key not in classes:
-                    classes[key] = next_idx
-                    next_idx += 1
+                    classes[key] = free_index(cores)
                 maps[k][old] = classes[key]
                 new_idx.append(classes[key])
                 idx_cores[classes[key]] = idx_cores.get(classes[key], frozenset()) | cs
@@ -147,7 +158,7 @@ def pool_rank(pieces: list, max_indices: int = 64):
         regions.append(r)
         for c in cores:
             per_core.setdefault(c, set()).update(r["classes"])
-    assert next_idx <= max_indices, (next_idx, f"{max_indices} CB indices chip-wide (one a slot and class)")
+    assert len(idx_users) <= max_indices, (len(idx_users), f"{max_indices} CB indices chip-wide")
     out = []
     for r in regions:
         fds = [ttnn.CBFormatDescriptor(buffer_index=i, data_format=r["classes"][i][0], page_size=r["classes"][i][1]) for i in sorted(r["classes"])]
