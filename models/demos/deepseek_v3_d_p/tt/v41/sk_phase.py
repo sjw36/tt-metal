@@ -108,6 +108,53 @@ def _lcm(a: int, b: int) -> int:
     return a * b // gcd(a, b)
 
 
+def pool_rank(pieces: list, max_indices: int = 64):
+    """The rank arena: a placement by RANK.
+    Each phase's CBs are sorted by size; slot i holds every phase's i-th largest, as ONE region sized by the largest of
+    them (rounded to the lcm of its members' pages) over the union of their cores; in a slot, one index a (format, page,
+    arity, position) class, shared by the members of that class across the phases (never live together), so an index
+    means one class everywhere. A core's L1 is the sum of the slots that reach it (the arena bound);
+    the indices chip-wide are the sum over slots of the classes a slot holds, checked against ``max_indices``. Returns
+    (cbs, regions, per_core, maps): ``maps[k]`` = {a phase's own index: the pool's}, which the pieces must be rebuilt
+    with (``cb_map``) before the program is composed; the kernels see each CB with the region's capacity."""
+    by_phase = {}
+    for k, p in enumerate(pieces):
+        by_phase[k] = sorted([(s, _cores_of(s["cores"])) for s in p.cb_specs], key=lambda t: -t[0]["total"])
+    depth = max(len(v) for v in by_phase.values())
+    regions, maps, per_core, next_idx = [], {k: {} for k in by_phase}, {}, 0
+    for i in range(depth):
+        members = [(k, v[i][0], v[i][1]) for k, v in by_phase.items() if i < len(v)]
+        lcm = 1
+        for _, s, _ in members:
+            for pg in s["page"]:
+                lcm = _lcm(lcm, pg)
+        size = -(-max(s["total"] for _, s, _ in members) // lcm) * lcm
+        cores = frozenset().union(*(cs for _, _, cs in members))
+        classes, idx_cores, mem = {}, {}, {}
+        for k, s, cs in members:
+            new_idx = []
+            for pos, (old, f, pg) in enumerate(zip(s["idx"], s["fmt"], s["page"])):
+                key = (f, pg, len(s["idx"]), pos)
+                if key not in classes:
+                    classes[key] = next_idx
+                    next_idx += 1
+                maps[k][old] = classes[key]
+                new_idx.append(classes[key])
+                idx_cores[classes[key]] = idx_cores.get(classes[key], frozenset()) | cs
+            mem.setdefault(k, []).append((cs, new_idx))
+        r = {"size": size, "cores": cores, "members": mem, "classes": {idx: (f, pg) for (f, pg, _, _), idx in classes.items()},
+             "idx_cores": idx_cores, "lcm": lcm}
+        regions.append(r)
+        for c in cores:
+            per_core.setdefault(c, set()).update(r["classes"])
+    assert next_idx <= max_indices, (next_idx, f"{max_indices} CB indices chip-wide (one a slot and class)")
+    out = []
+    for r in regions:
+        fds = [ttnn.CBFormatDescriptor(buffer_index=i, data_format=r["classes"][i][0], page_size=r["classes"][i][1]) for i in sorted(r["classes"])]
+        out.append(ttnn.CBDescriptor(total_size=r["size"], core_ranges=_rect_set(sorted(r["cores"])), format_descriptors=fds))
+    return out, regions, per_core, maps
+
+
 def pool_cbs(pieces: list, max_indices: int = 64):
     """One L1 region a set of CBs that are never live together, as ONE CBDescriptor with
     a format descriptor an index (the split's own cb_x/cb_xsq trick). The runtime stacks every CB whose cores meet

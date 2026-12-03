@@ -100,7 +100,8 @@ def test_sk_budget_bc(mesh_device, device_params):
     shard = lambda dim: ttnn.ShardTensor2dMesh(sub, (sp, tp), dims=(None, dim))  # noqa: E731
     wo_a = ttnn.from_torch(torch.randn(1, GROUPS, IN_PER_GROUP, RANK) / IN_PER_GROUP**0.5, device=sub, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, mesh_mapper=shard(1))
     wo_b = ttnn.from_torch(torch.randn(1, 1, GROUPS * RANK, HIDDEN) / (GROUPS * RANK) ** 0.5, device=sub, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, mesh_mapper=shard(2))
-    sko = SkOut(_column_copy(wo_a, sub), _column_copy(wo_b, sub), sub, tp=tp, hub_index=OUT_HUB)
+    out_hub = int(os.environ.get("V41_SK_BUDGET_OUT_HUB", "119"))  # the FFN's x hub core (11, 9) = 119; 58 is the earlier one
+    sko = SkOut(_column_copy(wo_a, sub), _column_copy(wo_b, sub), sub, tp=tp, hub_index=out_hub)
     put = lambda t: ttnn.from_torch(t, device=sub, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensor2dMesh(sub, (sp, tp), dims=(0, 1)))  # noqa: E731
     g = torch.Generator().manual_seed(1)
     o = ttnn.from_torch(torch.randn(1, GROUPS, 32, IN_PER_GROUP, generator=g).to(torch.bfloat16), device=sub, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=shard(1), memory_config=ttnn.DRAM_MEMORY_CONFIG)
@@ -198,7 +199,7 @@ def test_sk_budget_bc(mesh_device, device_params):
     ptl = tail._pieces(pf.outputs[0], pf.outputs[0], t["gathered"], pf.outputs[0], t["shared"], post=(t["res"], t["pst"], t["cmb"]), ep=(pf.outputs[0], t["gathered"], E_C),
                        cb_map=TAIL_MAP, sem_base=WINDOWS["tail"], hub_role=True, sparse_sems=True)
     pieces = [po, ps, pt, pf, ptl]
-    result = {"mesh": [sp, tp], "windows": WINDOWS, "sem_bar": SEM_BAR}
+    result = {"mesh": [sp, tp], "windows": WINDOWS, "sem_bar": SEM_BAR, "out_hub": [sko.hub_logical.x, sko.hub_logical.y], "ffn_x_hub": [ffn.xh_logical.x, ffn.xh_logical.y]}
     # --- (1) the indices a core with the probes' maps
     demand = defaultdict(set)
     classes_per_core = defaultdict(lambda: defaultdict(set))
@@ -264,6 +265,22 @@ def test_sk_budget_bc(mesh_device, device_params):
     result["arena_bound"] = {"worst_core": list(w[0]), **w[1], "max_indices_a_core": max(v["indices"] for v in arena.values()),
                             "cores_over_l1": sum(1 for v in arena.values() if v["bytes"] > 1572864 - 110 * 1024)}
     logger.info(f"V41_SK_BUDGET_BC arena bound (a placement by rank): {json.dumps(result['arena_bound'])}")
+    # --- (2c) the composer's rank arena (sk_phase.pool_rank, the pool the bc segment would be built with)
+    L1_FREE = 1572864 - 112 * 1024  # the CB area starts about 100 to 112 KB up
+    try:
+        rcbs, rregions, rpc, rmaps = sk_phase.pool_rank(pieces)
+        bac = {c: sum(r["size"] for r in rregions if c in r["cores"]) for c in rpc}
+        w = max(bac.items(), key=lambda kv: kv[1])
+        nidx = max(max(m.values()) for m in rmaps.values()) + 1
+        result["pool_rank"] = {"regions": len(rregions), "bytes_total": sum(r["size"] for r in rregions), "worst_core": list(w[0]), "worst_bytes": w[1],
+                               "margin_on_worst": L1_FREE - w[1], "cores_over_free": sum(1 for v in bac.values() if v > L1_FREE),
+                               "bytes_hub_cores": {str(c): bac.get(c) for c in [(sko.hub_logical.x, sko.hub_logical.y), (ffn.xh_logical.x, ffn.xh_logical.y), (0, 0), (tail.sp_logical.x, tail.sp_logical.y)]},
+                               "indices_chip_wide": nidx, "max_indices_a_core": max(len(v) for v in rpc.values()),
+                               "slots": [{"size": r["size"], "cores": len(r["cores"]), "idx": sorted(r["classes"]), "phases": sorted(r["members"])} for r in rregions]}
+        logger.info(f"V41_SK_BUDGET_BC rank arena (sk_phase.pool_rank): {json.dumps({k: v for k, v in result['pool_rank'].items() if k != 'slots'})}; slots {json.dumps(result['pool_rank']['slots'][:10])}")
+    except AssertionError as e:  # noqa: BLE001
+        result["pool_rank"] = {"error": str(e)[:400]}
+        logger.info(f"V41_SK_BUDGET_BC rank arena refused: {str(e)[:400]}")
     # --- (3) the semaphore ids a core under the windows, plus three a connection core
     ids_per_core = defaultdict(set)
     conn_cores = defaultdict(set)
@@ -277,9 +294,11 @@ def test_sk_budget_bc(mesh_device, device_params):
                     conn_cores[(core.x, core.y)].add((k, risc, link))
     for c in ids_per_core:
         ids_per_core[c].update({SEM_BAR, SEM_BAR + 1})
-    need = {c: len(v) + 3 * len({(risc, link) for _, risc, link in conn_cores.get(c, ())}) for c, v in ids_per_core.items()}
+    # one connection a (core, link), opened once a program
+    need = {c: len(v) + 3 * len({link for _, _, link in conn_cores.get(c, ())}) for c, v in ids_per_core.items()}
     w = max(need.items(), key=lambda kv: kv[1])
     result["semaphores"] = {"max_ids_a_core_with_connections": w[1], "worst_core": list(w[0]), "cores_over_16": sum(1 for v in need.values() if v > 16),
+                            "over_16": {str(c): n for c, n in need.items() if n > 16}, "declared_on_worst": len(ids_per_core[w[0]]),
                             "connection_cores": {str(c): sorted(v) for c, v in conn_cores.items()},
                             "ids_on_worst": sorted(ids_per_core[w[0]])}
     logger.info(f"V41_SK_BUDGET_BC semaphores: {json.dumps(result['semaphores'])}")
