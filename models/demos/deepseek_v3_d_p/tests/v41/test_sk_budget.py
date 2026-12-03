@@ -44,7 +44,7 @@ def _regions(cbs, core) -> list:
     for d in cbs:
         if core in _cores_of(d.core_ranges):
             f = d.format_descriptors
-            out.append((tuple(x.buffer_index for x in f), int(d.total_size), str(f[0].data_format), int(f[0].page_size)))
+            out.append((tuple(x.buffer_index for x in f), int(d.total_size), "", int(f[0].page_size)))  # the format is not convertible from the binding
     return out
 
 
