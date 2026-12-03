@@ -189,7 +189,23 @@ def test_sk_p1(mesh_device, device_params):
             ttnn.deallocate(u)
         return t[0]
 
+    def split_seg1():  # the split alone through the composer (one phase, the kernels seg_p0a_*)
+        ps = skn._pieces(x0, p0, sem_base=SPLIT_SEMS)
+        run_phases([ps], "p0a", sub, sp, tp, skn._node, hub=ttnn.CoreCoord(0, 0), sem_bar=3)
+        return keep_first(list(ps.outputs))
+
+    def topk_seg1():  # the router alone through the composer (one phase, seg_p1a_*), on the standalone split's h and q
+        o = skn(x0, p0)
+        skt.pending_xq = o[4]
+        pt = skt._pieces(o[3], pad, sem_base=0)
+        run_phases([pt], "p1a", sub, sp, tp, skn._node, hub=skt._out_logical(), sem_bar=6)
+        for u in list(o) + list(pt.outputs[1:3]) + list(pt.outputs[3]) + [u for u in pt.extra if u is not None]:
+            ttnn.deallocate(u)
+        return pt.outputs[0]
+
     result["us_split"] = _trace_us(sub, split_only, calls, replays)
+    result["us_split_seg1"] = _trace_us(sub, split_seg1, calls, replays)
+    result["us_split_then_topk_seg1"] = _trace_us(sub, topk_seg1, calls, replays)
     result["us_standalone_pair"] = _trace_us(sub, lambda: keep_first(standalone(x0, p0)), calls, replays)
     result["us_segment"] = _trace_us(sub, lambda: keep_first(segment(x0, p0)), calls, replays)
     result["us_split_then_topk_keep_weights"] = _trace_us(sub, topk_only, calls, replays)
