@@ -35,6 +35,8 @@ import struct
 import ttnn
 from loguru import logger
 
+from models.demos.deepseek_v3_d_p.tt.v41 import sk_seg  # V41_SK_SEG=b
+
 SK_ATTN = frozenset(p for p in os.environ.get("V41_SK_ATTN", "").split(",") if p)
 # itopk: read by batch_decode._index (tt/v41/ska_index.py)
 # iscore: read by batch_decode._index (ska_index.score_rr)
@@ -592,9 +594,16 @@ class SkOut:
             pieces.aliases = [(cb_send, cb_w), (cb_recv, cb_x)]
         return pieces
 
-    def __call__(self, o, post=None):
+    def __call__(self, o, post=None, standalone=False):
         """The standalone program from the pieces (its kernels the one-phase wrappers): ``y``, or ``(y,
-        streams)`` with ``post``."""
+        streams)`` with ``post``. Under ``V41_SK_SEG=b`` the decode tile's call with ``post`` is deferred: the
+        pieces are kept for the layer's router call, which runs them as the first phase of segment B (``sk_seg``), and
+        ``y`` and ``streams`` come back allocated, not written; ``standalone`` forces the program (the check's reference)."""
+        if not standalone and self.__dict__.get("_defer", False):
+            assert post is not None, "V41_SK_SEG=b: SkOut without its hc_post epilogue cannot head segment B"
+            pieces = self._pieces(o, post, cb_map=sk_seg.OUT_CB_MAP, sem_base=sk_seg.OUT_SEMS)
+            sk_seg.pend_out(self, pieces, o, post)
+            return pieces.outputs
         pieces = self._pieces(o, post)
         mpd = ttnn.MeshProgramDescriptor()
         for r in range(self.rows):
@@ -731,6 +740,14 @@ def sk_out_for(attn) -> SkOut:
         wa, wb = attn.wo_a, attn.wo_b
         if os.environ.get("V41_SK_OUT_COL", "1") == "1":
             wa, wb = _column_copy(wa, attn.mesh_device), _column_copy(wb, attn.mesh_device)
-        sk = attn._sk_out = SkOut(wa, wb, attn.mesh_device, tp=attn.tp)
-        logger.info(f"SkOut installed (layer {getattr(attn, 'layer', None)})")  # a line a layer to confirm it took
+        extra = ""
+        if sk_seg.WITH_OUT:  # segment B whole: the hub on the idle core, the call deferred to the router's
+            for var in ("V41_SK_POST_CHECK", "V41_SK_CHECK"):
+                assert not int(os.environ.get(var, "0") or 0), f"V41_SK_SEG=b: {var} would read SkOut's outputs before the segment writes them"
+            sk = attn._sk_out = SkOut(wa, wb, attn.mesh_device, tp=attn.tp, hub_index=sk_seg.OUT_HUB)
+            sk._defer = True
+            extra = f", hub {sk_seg.OUT_HUB}, deferred to the router's call (V41_SK_SEG=b)"
+        else:
+            sk = attn._sk_out = SkOut(wa, wb, attn.mesh_device, tp=attn.tp)
+        logger.info(f"SkOut installed (layer {getattr(attn, 'layer', None)}){extra}")  # a line a layer to confirm it took
     return sk

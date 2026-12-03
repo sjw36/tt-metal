@@ -343,10 +343,11 @@ class SkSplit:
         FFN site under ``V41_SK_SEG=b`` the pieces are kept for the router's call, which runs them as the first
         phase of segment B (``sk_seg``), and the outputs come back allocated, not written; ``standalone`` forces the
         program (the segment check's reference)."""
-        pieces = self._pieces(x, pre_prev)
         if not standalone and self.__dict__.get("_defer", False):
+            pieces = self._pieces(x, pre_prev, sem_base=sk_seg.SPLIT_SEMS)  # the segment's window for the split
             sk_seg.pend_split(pieces, x, pre_prev)
             return pieces.outputs
+        pieces = self._pieces(x, pre_prev)
         mpd = ttnn.MeshProgramDescriptor()
         for r in range(self.rows):
             for col in range(self.tp):
@@ -440,7 +441,7 @@ def sk_split_for(site, norm=None) -> SkSplit:
                 for var in ("V41_SK_TRACECHECK", "V41_SK_MHC_CHECK", "V41_SK_QDQ_CHECK"):
                     assert not int(os.environ.get(var, "0") or 0), f"V41_SK_SEG=b: {var} would read the split's outputs before the router writes them"
                 sk._defer = True
-                extra += ", deferred to the router's call (V41_SK_SEG=b)"
+                extra += f", deferred to the router's call (V41_SK_SEG={'b' if sk_seg.WITH_OUT else 'b1'})"
             logger.info(f"SkSplit with the collapse and the norm: site {id(site)}, {sk.NCN} collapse cores{extra}")
     return sk
 
