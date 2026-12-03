@@ -33,11 +33,13 @@ OUT_HUB = 58  # (10, 4): idle in the P1 layout
 # the indices a core: the split's 0..36 as they are; SkOut's 22 at 37..57 but its header CB on the split's
 # cb_hdr 25 (uint32, 256-byte pages, as the router's ghdr); the router's bf16 CBs on SkOut's bf16 ones, its two plain
 # fp32 on the split's 17 and 18, its two fp32-unpack-mode ones and four uint CBs fresh at 58..63; the shared rows (no
-# split there) at 0..10. 64 of 64 on a K-split core.
+# split there) on SkOut's indices where the class matches, else fresh. 64 of 64 on a K-split core.
 OUT_MAP = {0: 37, 1: 38, 2: 39, 3: 40, 4: 41, 5: 42, 6: 43, 7: 44, 8: 45, 9: 46, 10: 47, 11: 48, 12: 49, 13: 50,
            16: 51, 17: 52, 18: 53, 19: 54, 20: 55, 21: 25, 22: 56, 23: 57}
 TOPK_MAP = {0: 37, 1: 39, 7: 40, 8: 41, 11: 42, 12: 43, 13: 44, 14: 45, 15: 25, 2: 17, 3: 18, 9: 58, 10: 59, 4: 60, 5: 61, 6: 62, 27: 63}
-TOPK_MAP.update({i: i - 16 for i in range(16, 27)})
+# the shared rows (no split, no router there): bf16 and bfp8 on SkOut's indices of the same class, the fp32 recv (an
+# unpack mode) and the down weights and header on fresh indices of their own
+TOPK_MAP.update({16: 37, 17: 38, 18: 58, 19: 59, 20: 39, 21: 40, 22: 60, 23: 50, 24: 41, 25: 42, 26: 43})
 SEM_OUT, SEM_SPLIT, SEM_TOPK, SEM_BAR = 0, 5, 8, 14
 
 

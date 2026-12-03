@@ -106,19 +106,20 @@ def _lcm(a: int, b: int) -> int:
     return a * b // gcd(a, b)
 
 
-def pool_cbs(pieces: list, max_indices: int = 64) -> list:
+def pool_cbs(pieces: list, max_indices: int = 64):
     """One L1 region a set of CBs that are never live together, as ONE CBDescriptor with
-    a format descriptor an index (the split's own cb_x/cb_xsq trick): a phase's CBs may not share a region with each
-    other; a CB joins a region whose cores contain its cores and whose size holds it (the region's size is rounded
-    up to a multiple of every member's page), the smallest such; an index used by two phases must be the same
-    (format, page) and lands in one region; otherwise the CB opens a region of its own. Phases are placed largest
-    first, their CBs largest first. The per-core index count is checked against ``max_indices``."""
+    a format descriptor an index (the split's own cb_x/cb_xsq trick). Rules: CBs of one phase share a region only on
+    disjoint cores; a CB whose index another CB already placed on cores in common joins that region (the same class,
+    the size the maximum); otherwise it joins the smallest region whose cores contain its cores, whose size holds it,
+    that has no CB of its phase on its cores and that declares none of its indices, and on whose cores no OTHER CB
+    uses its indices (a region declares an index on all its cores, so an index another CB uses on some of them must
+    not leak there); otherwise it opens a region of its own. A region's size is a multiple of every member's page.
+    Phases are placed largest first, their CBs largest first, those whose index is placed already before the rest.
+    The per-core index count is checked against ``max_indices``."""
     specs = []
     for k, p in enumerate(pieces):
         for s in p.cb_specs:
             specs.append((k, s, _cores_of(s["cores"])))
-    # an index's class, consistent across the phases ON THE CORES THEY SHARE: the same index on disjoint cores (the
-    # router's and the shared rows' in P1, the split's and the shared rows' in P2) is another CB in another L1
     uses = {}  # index -> [(class, cores)]
     per_core = {}
     for k, s, cores in specs:
@@ -128,53 +129,56 @@ def pool_cbs(pieces: list, max_indices: int = 64) -> list:
             uses.setdefault(i, []).append(((f, pg), cores))
             for c in cores:
                 per_core.setdefault(c, set()).add(i)
-
-    def klass_of(i, cores):
-        for kl, cs in uses[i]:
-            if cs & cores:
-                return kl
-        raise KeyError(i)
     worst = max(per_core.items(), key=lambda kv: len(kv[1])) if per_core else (None, set())
     assert len(worst[1]) <= max_indices, (worst[0], len(worst[1]), sorted(worst[1]), f"{max_indices} CB indices a core")
-    # regions: {"size", "cores", "members": {phase: (idx tuple)}, "idx": set}
+
+    def others_use(i, cores, region_cores):
+        return any((cs & region_cores) and cs != cores for _, cs in uses[i])
+
+    # regions: {"size", "cores", "members": {phase: [cores]}, "classes": {index: class}, "idx_cores": {index: cores}, "lcm"}
     regions = []
     by_phase = {}
     for k, s, cores in specs:
         by_phase.setdefault(k, []).append((s, cores))
     order = sorted(by_phase, key=lambda k: -sum(s["total"] for s, _ in by_phase[k]))
-    for k in order:
-        # the CBs whose index another phase placed already go first (they have no choice of region), then the rest
-        # largest first, so a free CB never takes a region a named one of the same phase needs
-        def has_home(t):
-            return any(any(i in r["idx"] for i in t[0]["idx"]) and (r["cores"] & t[1]) for r in regions)
 
-        named = [t for t in by_phase[k] if has_home(t)]
-        free_ = [t for t in by_phase[k] if not has_home(t)]
+    def homes(s, cores):
+        return [r for r in regions if any(i in r["classes"] and (r["idx_cores"][i] & cores) for i in s["idx"])]
+
+    for k in order:
+        named = [t for t in by_phase[k] if homes(*t)]
+        free_ = [t for t in by_phase[k] if not homes(*t)]
         for s, cores in sorted(named, key=lambda t: -t[0]["total"]) + sorted(free_, key=lambda t: -t[0]["total"]):
             idx = tuple(s["idx"])
-            pages = [klass_of(i, cores)[1] for i in idx]
-            home = [r for r in regions if any(i in r["idx"] for i in idx) and (r["cores"] & cores)]
-            if home:  # the index is placed already (another phase, on cores in common): the same region
+            classes = {i: (f, pg) for i, f, pg in zip(s["idx"], s["fmt"], s["page"])}
+            home = homes(s, cores)
+            if home:
                 assert len(home) == 1, (idx, "an index in two regions")
                 r = home[0]
-                assert k not in r["members"], (idx, k, "two of one phase's CBs on one region")
+                for i in idx:
+                    assert i not in r["classes"] or r["classes"][i] == classes[i], (i, r["classes"].get(i), classes[i])
+                assert all(not (mc & cores) for mc in r["members"].get(k, [])), (idx, k, "two of one phase's CBs on one region's cores")
                 r["cores"] = r["cores"] | cores
             else:
-                fits = [r for r in regions if k not in r["members"] and cores <= r["cores"] and r["size"] >= s["total"]]
+                fits = [r for r in regions
+                        if cores <= r["cores"] and r["size"] >= s["total"]
+                        and all(not (mc & cores) for mc in r["members"].get(k, []))
+                        and all(i not in r["classes"] and not others_use(i, cores, r["cores"]) for i in idx)]
                 if fits:
                     r = min(fits, key=lambda r: r["size"])
                 else:
-                    r = {"size": 0, "cores": frozenset(cores), "members": {}, "idx": set(), "lcm": 1}
+                    r = {"size": 0, "cores": frozenset(cores), "members": {}, "classes": {}, "idx_cores": {}, "lcm": 1}
                     regions.append(r)
-            r["members"][k] = idx
-            r["idx"].update(idx)
-            for pg in pages:
-                r["lcm"] = _lcm(r["lcm"], pg)
+            r["members"].setdefault(k, []).append(cores)
+            for i in idx:
+                r["classes"][i] = classes[i]
+                r["idx_cores"][i] = r["idx_cores"].get(i, frozenset()) | cores
+                r["lcm"] = _lcm(r["lcm"], classes[i][1])
             size = max(r["size"], s["total"])
             r["size"] = -(-size // r["lcm"]) * r["lcm"]
     out = []
     for r in regions:
-        fds = [ttnn.CBFormatDescriptor(buffer_index=i, data_format=klass_of(i, r["cores"])[0], page_size=klass_of(i, r["cores"])[1]) for i in sorted(r["idx"])]
+        fds = [ttnn.CBFormatDescriptor(buffer_index=i, data_format=r["classes"][i][0], page_size=r["classes"][i][1]) for i in sorted(r["classes"])]
         out.append(ttnn.CBDescriptor(total_size=r["size"], core_ranges=_rect_set(sorted(r["cores"])), format_descriptors=fds))
     return out, regions, per_core
 
@@ -229,7 +233,7 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
         run_phases.last_pool = {"regions": len(regions), "bytes_total": sum(r["size"] for r in regions),
                                 "max_indices_a_core": max(len(v) for v in per_core.values()),
                                 "bytes_a_core": {},
-                                "region_list": [{"size": r["size"], "cores": len(r["cores"]), "members": {str(k): list(v) for k, v in r["members"].items()}} for r in regions]}
+                                "region_list": [{"size": r["size"], "cores": len(r["cores"]), "idx": sorted(r["classes"]), "phases": sorted(r["members"])} for r in regions]}
         for c in sorted(per_core):
             run_phases.last_pool["bytes_a_core"][str(c)] = sum(r["size"] for r in regions if c in r["cores"])
     else:
@@ -252,8 +256,14 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
     assert sem_go < 16, sem_go
     program_cores = _rect_set(all_cores)
     # --- the compute config a group: one fidelity, the fp32 unpack modes by index
-    def merged_compute(roles):
+    def merged_compute(roles, cores):
         cfgs = [pieces[k].roles[role]["compute"][2] for k, role in enumerate(roles) if role]
+        # the indices each phase declares on these cores (the pool's view), for the mode check below
+        used = {}
+        gcores = frozenset(cores)
+        for k, role in enumerate(roles):
+            if role and hasattr(pieces[k], "cb_specs"):
+                used[k] = {i for s in pieces[k].cb_specs if _cores_of(s["cores"]) & gcores for i in s["idx"]}
         c0 = cfgs[0]
         same = ("math_fidelity", "fp32_dest_acc_en", "math_approx_mode", "bfp8_pack_precise", "enable_trisc2_rvv")
         for c in cfgs:
@@ -266,10 +276,17 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
         out.enable_trisc2_rvv = c0.enable_trisc2_rvv
         modes = [ttnn.UnpackToDestMode.Default] * 64
         any_mode = False
-        for c in cfgs:
+        phase_of = [k for k, role in enumerate(roles) if role]
+        for k, c in zip(phase_of, cfgs):
             for i, m in enumerate(list(c.unpack_to_dest_mode)):
                 if m != ttnn.UnpackToDestMode.Default:
                     assert modes[i] in (ttnn.UnpackToDestMode.Default, m), (i, modes[i], m)
+                    # an unpack mode is the kernel's for every phase: no other phase may read this index plainly
+                    for k2, idx2 in used.items():
+                        if k2 != k and i in idx2:
+                            c2 = pieces[k2].roles[roles[k2]]["compute"][2]
+                            m2 = list(c2.unpack_to_dest_mode)
+                            assert m2 and m2[i] == m, (i, k, k2, "an index with an unpack mode in one phase is a plain CB of another on these cores")
                     modes[i] = m
                     any_mode = True
         if any_mode:
@@ -311,7 +328,7 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
                         for k, b in enumerate(blocks):
                             args += b + ([total] if k in idx_phases else [])
                         ra[core[0]][core[1]] = args
-                    config = merged_compute(roles) if risc == "compute" else (
+                    config = merged_compute(roles, cores) if risc == "compute" else (
                         ttnn.ReaderConfigDescriptor() if risc == "reader" else ttnn.WriterConfigDescriptor())
                     for core in cores:
                         kindex[(core, risc)] = len(kernels)
