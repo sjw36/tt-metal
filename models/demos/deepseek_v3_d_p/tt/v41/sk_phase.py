@@ -196,6 +196,8 @@ def pool_cbs(pieces: list, max_indices: int = 64):
                         continue
                     lcm_new = _lcm(r["lcm"], lcm_cb)
                     cost = rounded(max(r["size"], s["total"]), lcm_new) - r["size"]
+                    if cost and os.environ.get("V41_SK_POOL_NOGROW", "0") == "1":  # a probe's knob: no region grows
+                        continue
                     if cost < rounded(s["total"], lcm_cb) and (best is None or cost < best_cost):
                         best, best_cost = r, cost
                 if best is not None:
