@@ -46,6 +46,9 @@ OUT_MAP = {0: 37, 1: 38, 2: 39, 3: 40, 4: 41, 5: 42, 6: 43, 7: 44, 8: 45, 9: 46,
 # no second bfp8 index) fresh at 61, which only a region clear of the router's cores can take (recv 55 is kept so).
 TOPK_MAP = {14: 54, 7: 39, 8: 37, 13: 40, 12: 53, 0: 41, 1: 42, 11: 43, 2: 17, 3: 18, 15: 25, 9: 58, 10: 59, 4: 60, 5: 61, 6: 62, 27: 63}
 TOPK_MAP.update({21: 37, 17: 38, 16: 39, 20: 40, 19: 49, 23: 50, 24: 52, 25: 44, 26: 45, 22: 25, 18: 61})
+if os.environ.get("V41_SK_P2_SHARED_FRESH", "0") == "1":  # a bisection: the shared rows on indices SkOut never
+    # touches on their cores (the split is not on them), so a fill SkOut leaves on a named index cannot reach them
+    TOPK_MAP.update({21: 0, 17: 1, 16: 2, 20: 3, 19: 4, 23: 5, 24: 6, 25: 7, 26: 8, 22: 9, 18: 10})
 SEM_OUT, SEM_SPLIT, SEM_TOPK, SEM_BAR = 0, 6, 0, 9  # the router window [0, 6) is SkOut [0, 5) widened (two phases apart: zeroed); the split at [6, 9); the connections need three ids a core
 
 
