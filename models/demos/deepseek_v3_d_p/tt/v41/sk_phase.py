@@ -346,8 +346,12 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
                         kindex[(core, risc)] = len(kernels)
                     kernels.append(ttnn.KernelDescriptor(kernel_source=f"{_KERNELS}/seg_{name}_{lab}_{risc}.cpp", core_ranges=core_set,
                                                          compile_time_args=ct_all, runtime_args=ra, config=config))
-            sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=cores, initial_value=0) for s, cores in sem_pairs]
-            sems += [ttnn.SemaphoreDescriptor(id=s, core_ranges=program_cores, initial_value=0) for s in (sem_bar, sem_go)]
+            # one descriptor an id over the union of the cores that use it (two phases sharing a window declare
+            # the same id on cores in common, and the program rejects an id declared twice on a core)
+            by_id = {}
+            for s, cores in sem_pairs + [(sem_bar, program_cores), (sem_go, program_cores)]:
+                by_id[s] = by_id.get(s, frozenset()) | _cores_of(cores)
+            sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=_rect_set(sorted(cs)), initial_value=0) for s, cs in sorted(by_id.items())]
             prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
             # --- the fabric connections: index-word ones once a (core, risc) (the same connection a phase), the
             # others after their phase's block, which must be the core's last
