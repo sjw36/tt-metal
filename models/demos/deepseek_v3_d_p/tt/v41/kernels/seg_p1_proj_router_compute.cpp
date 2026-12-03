@@ -18,6 +18,8 @@ void kernel_main() {
     uint32_t rt = 1 + NPH;
     phase_mhc_proj_compute<get_compile_time_arg_val(6)>(rt);  // phase 0
     rt += get_arg_val<uint32_t>(1);
+    PACK((ckernel::tensix_sync()));  // phase 0's packs retired
+    PACK((TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK)));  // phase 1's packer configuration waits for the packer
     phase_sk_topk_compute<get_compile_time_arg_val(10), get_compile_time_arg_val(13)>(rt);  // phase 1
     (void)rt;
 }
