@@ -22,6 +22,8 @@ several such phases share one connection.
 :func:`run_phases` takes the pieces of each phase's program (``SkSplit._pieces``, ``SkTopk._pieces``) and runs one
 program; :func:`run_segment` is the two-split form (two ``SkSplit`` calls) on it."""
 
+import os
+
 import ttnn
 
 from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import _KERNELS, SkSplit
@@ -364,7 +366,7 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
                         # the role mask: the OR over the group's cores of the piece's role bits (a kernel drops the
                         # paths of roles none of its cores take, the kernel config ring)
                         mask = 0xFFFFFFFF
-                        if roles[k] and hasattr(pieces[k], "role_mask"):
+                        if roles[k] and hasattr(pieces[k], "role_mask") and os.environ.get("V41_SK_SEG_NOMASK", "0") != "1":  # a probe's knob
                             mask = 0
                             for core in cores:
                                 mask |= pieces[k].role_mask(roles[k], rts[k][roles[k]], core)

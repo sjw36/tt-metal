@@ -68,6 +68,16 @@ def test_sk_p2(mesh_device, device_params):
     wa, wb = _column_copy(wo_a, sub), _column_copy(wo_b, sub)
     sko0 = SkOut(wa, wb, sub, tp=tp)
     sko = SkOut(wa, wb, sub, tp=tp, hub_index=OUT_HUB)
+    if os.environ.get("V41_SK_P2_FULLSYNC", "0") == "1":  # a probe's knob: SkOut's compute under the full DST sync
+        orig_post = sko._post_compute
+
+        def post_full(cb_res, cb_coef):
+            c = orig_post(cb_res, cb_coef)
+            c.dst_full_sync_en = True
+            return c
+
+        sko._post_compute = post_full
+        sko.compute.dst_full_sync_en = True
 
     def put(t):
         return ttnn.from_torch(t, device=sub, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG,
