@@ -47,6 +47,7 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
+#include "seg_conn.hpp"  // the segment's once-opened connections
 
 constexpr uint32_t NO_IDX = 0xFFFFFFFFu;
 #if defined(SKM_XS)
@@ -74,7 +75,7 @@ constexpr bool SKM_XS_ON = false;
 #endif
 
 template <uint32_t CTO, uint32_t SEMO>
-inline void phase_sk_ep_reader(const uint32_t RT0) {
+inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     const uint32_t x_addr = get_arg_val<uint32_t>(RT0 + 0);
     const uint32_t counts_addr = get_arg_val<uint32_t>(RT0 + 1);
     const uint32_t idx_addr = get_arg_val<uint32_t>(RT0 + 2);
@@ -305,12 +306,19 @@ inline void phase_sk_ep_reader(const uint32_t RT0) {
             const uint32_t pmesh = get_arg_val<uint32_t>(RT0 + WADDR + 3 * EPC + 8);
             const bool pfwd = get_arg_val<uint32_t>(RT0 + WADDR + 3 * EPC + 9) != 0;
             size_t arg_idx = get_arg_val<uint32_t>(RT0 + WADDR + 3 * EPC + 10);  // the index word (the words may sit at the list's end)
-            FabricConnectionManager fabric = FabricConnectionManager::build_from_args<
-                FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
+            FabricConnectionManager fabric_own;  // the segment's once-opened connection to the SP partner (link 0), or this one
+            const bool own_c = !(sc != nullptr && sc->sp_open[0]);
+            if (own_c) {
+                fabric_own = FabricConnectionManager::build_from_args<
+                    FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
+            }
+            FabricConnectionManager& fabric = own_c ? fabric_own : sc->sp[0];
             const uint32_t hdr_l1 = cbP.get_write_ptr();  // no down columns here: the weight tile's CB is free
             volatile PACKET_HEADER_TYPE* hs = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(hdr_l1);
             volatile PACKET_HEADER_TYPE* hd = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(hdr_l1 + 256);
-            fabric.open_finish();
+            if (own_c) {
+                fabric.open_finish();
+            }
             auto& conn = pfwd ? fabric.get_forward_connection() : fabric.get_backward_connection();
             fabric_set_unicast_route(hs, pchip, pmesh);
             fabric_set_unicast_route(hd, pchip, pmesh);
@@ -343,7 +351,9 @@ inline void phase_sk_ep_reader(const uint32_t RT0) {
             skm_xts[3] = get_timestamp_32b();
 #endif
             noc_semaphore_inc(get_noc_addr(grx_addr), (uint32_t)(0u - nchunk));
-            fabric.close();
+            if (own_c) {
+                fabric.close();
+            }
 #if defined(SKM_XS)
             {  // xs: release the x senders; they read the receive area below and the gathered x themselves
                 volatile tt_l1_ptr uint32_t* s6 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEMO + 6));

@@ -46,12 +46,13 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
+#include "seg_conn.hpp"  // the segment's once-opened connections
 
 constexpr uint32_t SEM_GO = 0, SEM_PARTS = 1, SEM_OWN = 2, SEM_COEF = 3;
 constexpr uint32_t SEM_SPS = 4, SEM_SPR = 5, SEM_SPP = 6;  // EP: the SP hub's send area, receive area, deposits
 
 template <uint32_t CTO, uint32_t SEMO>
-inline void phase_sk_tail_reader(const uint32_t RT0) {
+inline void phase_sk_tail_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     const uint32_t combine_addr = get_arg_val<uint32_t>(RT0 + 0);
     const uint32_t scores_addr = get_arg_val<uint32_t>(RT0 + 1);
     const uint32_t indices_addr = get_arg_val<uint32_t>(RT0 + 2);
@@ -127,6 +128,8 @@ inline void phase_sk_tail_reader(const uint32_t RT0) {
 
     if (is_hub) {
         FabricConnectionManager fabric;
+        FabricConnectionManager* fp = &fabric;  // the segment's once-opened connection (link 0), or this one
+        bool own_c = true;
         volatile PACKET_HEADER_TYPE* hdr[2] = {nullptr, nullptr};  // [fwd ? 0 : 1]
         volatile PACKET_HEADER_TYPE* hdr_sem = nullptr;
         volatile tt_l1_ptr uint32_t* gsem_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gsem_ready_addr);
@@ -134,7 +137,7 @@ inline void phase_sk_tail_reader(const uint32_t RT0) {
         auto send = [&](uint32_t q, uint32_t src, uint64_t dst_noc, uint32_t size, bool sem) {
             const uint32_t chip = get_arg_val<uint32_t>(RT0 + PEERS + 3 * q), mesh = get_arg_val<uint32_t>(RT0 + PEERS + 3 * q + 1);
             const bool fwd = get_arg_val<uint32_t>(RT0 + PEERS + 3 * q + 2) != 0;
-            auto& conn = fwd ? fabric.get_forward_connection() : fabric.get_backward_connection();
+            auto& conn = fwd ? fp->get_forward_connection() : fp->get_backward_connection();
             volatile PACKET_HEADER_TYPE* h = sem ? hdr_sem : hdr[fwd ? 0 : 1];
             fabric_set_unicast_route(h, chip, mesh);
             if (sem) {
@@ -159,9 +162,14 @@ inline void phase_sk_tail_reader(const uint32_t RT0) {
         *go = 1;
         noc_semaphore_set_multicast(get_semaphore(SEMO + SEM_GO), get_noc_multicast_addr(gx0, gy0, gx1, gy1, get_semaphore(SEMO + SEM_GO)), GRID_N - 1);
 
-        size_t arg_idx = RT0 + PEERS + 3 * TP;
-        fabric = FabricConnectionManager::build_from_args<
-            FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
+        if (sc != nullptr && sc->open[0]) {
+            fp = &sc->m[0];
+            own_c = false;
+        } else {
+            size_t arg_idx = RT0 + PEERS + 3 * TP;
+            fabric = FabricConnectionManager::build_from_args<
+                FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
+        }
         DataflowBuffer hb(cb_hdr);
         hb.reserve_back(3);
         const uint32_t h0 = hb.get_write_ptr();
@@ -171,7 +179,9 @@ inline void phase_sk_tail_reader(const uint32_t RT0) {
         hdr[0] = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0);
         hdr[1] = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + HSZ);
         hdr_sem = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + 2 * HSZ);
-        fabric.open_finish();
+        if (own_c) {
+            fabric.open_finish();
+        }
         const uint64_t peer_ready = safe_get_noc_addr(hub_nx, hub_ny, gsem_ready_addr, 0);
         for (uint32_t q = 0; q < TP; ++q) {
             if (q != my_pos) {
@@ -196,7 +206,9 @@ inline void phase_sk_tail_reader(const uint32_t RT0) {
         *go = 2;
         noc_semaphore_set_multicast(get_semaphore(SEMO + SEM_GO), get_noc_multicast_addr(gx0, gy0, gx1, gy1, get_semaphore(SEMO + SEM_GO)), GRID_N - 1);
         noc_semaphore_inc(get_noc_addr(my_nx, my_ny, gsem_rx_addr), (uint32_t)(0u - (TP - 1)));
-        fabric.close();
+        if (own_c) {
+            fabric.close();
+        }
         noc_async_write_barrier();
         noc_async_atomic_barrier();
         return;
@@ -236,13 +248,20 @@ inline void phase_sk_tail_reader(const uint32_t RT0) {
             const uint32_t L = live_rows((scratch.get_write_ptr() + 63) & ~63u);
             const uint32_t total = NT * 2 * L * 32;
             size_t arg_idx = RT0 + SPA + 5;
-            FabricConnectionManager fabric = FabricConnectionManager::build_from_args<
-                FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
+            FabricConnectionManager fabric_own;  // the segment's once-opened connection to the SP partner (link 0), or this one
+            const bool own_c = !(sc != nullptr && sc->sp_open[0]);
+            if (own_c) {
+                fabric_own = FabricConnectionManager::build_from_args<
+                    FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
+            }
+            FabricConnectionManager& fabric = own_c ? fabric_own : sc->sp[0];
             hb.reserve_back(2);
             volatile PACKET_HEADER_TYPE* hd = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(hb.get_write_ptr());
             volatile PACKET_HEADER_TYPE* hs =
                 reinterpret_cast<volatile PACKET_HEADER_TYPE*>(hb.get_write_ptr() + ((sizeof(PACKET_HEADER_TYPE) + 63) & ~63u));
-            fabric.open_finish();
+            if (own_c) {
+                fabric.open_finish();
+            }
             auto& conn = pfwd ? fabric.get_forward_connection() : fabric.get_backward_connection();
             fabric_set_unicast_route(hs, pchip, pmesh);
             fabric_set_unicast_route(hd, pchip, pmesh);
@@ -273,7 +292,9 @@ inline void phase_sk_tail_reader(const uint32_t RT0) {
             volatile tt_l1_ptr uint32_t* s_spr = sem_ptr(SEM_SPR);
             *s_spr = spr_l1;
             noc_semaphore_set_multicast(get_semaphore(SEMO + SEM_SPR), get_noc_multicast_addr(gx0, gy0, gx1, gy1, get_semaphore(SEMO + SEM_SPR)), GRID_N - 1);
-            fabric.close();
+            if (own_c) {
+                fabric.close();
+            }
             noc_async_write_barrier();
             noc_async_atomic_barrier();
             return;

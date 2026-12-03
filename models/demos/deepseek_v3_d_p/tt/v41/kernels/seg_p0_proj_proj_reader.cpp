@@ -8,7 +8,7 @@
 //
 // spec: p0 proj_proj reader: mhc_proj_reader,mhc_proj_reader
 // compile_time_args = [NPH, SEM_BAR, SEM_GO, NBAR, HUB_X, HUB_Y, FLAG_CB] + [CTO_k, SEMO_k, NSEM_k, MASK_k] a phase + the phases' blocks
-// runtime args      = [NPH] + [len_k] a phase + the phases' blocks
+// runtime args      = [NPH] + [len_k] a phase, NCONN, (2 * kind + link, index) x NCONN + the phases' blocks
 #include "phase/mhc_proj_reader.hpp"
 #include "phase/mhc_proj_reader.hpp"
 #include "phase/seg_barrier.hpp"
@@ -22,6 +22,9 @@ void kernel_main() {
     (void)nbar; (void)hub_x; (void)hub_y;
     constexpr uint32_t FLAG_CB = get_compile_time_arg_val(6);  // the phase flag's index
     uint32_t rt = 1 + NPH;
+    const uint32_t nconn = get_arg_val<uint32_t>(rt), c0 = rt + 1;  // the once-opened connections
+    rt += 1 + 2 * nconn;
+    (void)c0;
     phase_mhc_proj_reader<get_compile_time_arg_val(7)>(rt);  // phase 0
     rt += get_arg_val<uint32_t>(1);
     seg_writer_done<SEM_BAR>(hub_x, hub_y);  // the reader's phase 0 is done too

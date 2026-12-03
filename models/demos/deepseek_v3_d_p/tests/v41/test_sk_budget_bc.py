@@ -292,11 +292,16 @@ def test_sk_budget_bc(mesh_device, device_params):
         for r in range(sp):
             for col in range(tp):
                 for role, risc, core, link, dirs, index_word in sk_phase._connections(p, r, col):
-                    conn_cores[(core.x, core.y)].add((k, risc, link))
+                    # a connection is to the TP neighbours (kind 0) or the SP partner (kind 1); each direction
+                    # it has costs three ids (fabric.cpp setup_fabric_connection, one call a direction), once a program
+                    sp = str(sko._node(1 - r, col)[0]) if sp == 2 else None
+                    for d, (has, nb) in enumerate(dirs):
+                        if has:
+                            conn_cores[(core.x, core.y)].add((int(str(nb) == sp), link, d))
     for c in ids_per_core:
         ids_per_core[c].update({SEM_BAR, SEM_BAR + 1})
     # one connection a (core, link), opened once a program
-    need = {c: len(v) + 3 * len({link for _, _, link in conn_cores.get(c, ())}) for c, v in ids_per_core.items()}
+    need = {c: len(v) + 3 * len(conn_cores.get(c, ())) for c, v in ids_per_core.items()}  # 3 a (kind, link, direction)
     w = max(need.items(), key=lambda kv: kv[1])
     result["semaphores"] = {"max_ids_a_core_with_connections": w[1], "worst_core": list(w[0]), "cores_over_16": sum(1 for v in need.values() if v > 16),
                             "over_16": {str(c): n for c, n in need.items() if n > 16}, "declared_on_worst": len(ids_per_core[w[0]]),

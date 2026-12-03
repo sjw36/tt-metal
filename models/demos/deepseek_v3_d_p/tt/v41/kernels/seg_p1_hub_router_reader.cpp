@@ -8,7 +8,7 @@
 //
 // spec: p1 hub_router reader: sk_split_hub_reader,sk_topk_dm
 // compile_time_args = [NPH, SEM_BAR, SEM_GO, NBAR, HUB_X, HUB_Y, FLAG_CB] + [CTO_k, SEMO_k, NSEM_k, MASK_k] a phase + the phases' blocks
-// runtime args      = [NPH] + [len_k] a phase, NRECT, (x0, y0, x1, y1, ndests) x NRECT + the phases' blocks
+// runtime args      = [NPH] + [len_k] a phase, NRECT, (x0, y0, x1, y1, ndests) x NRECT, NCONN, (2 * kind + link, index) x NCONN + the phases' blocks
 #include "phase/sk_split_hub_reader.hpp"
 #include "phase/sk_topk_dm.hpp"
 #include "phase/seg_barrier.hpp"
@@ -24,13 +24,39 @@ void kernel_main() {
     uint32_t rt = 1 + NPH;
     const uint32_t nrect = get_arg_val<uint32_t>(rt), r0 = rt + 1;
     rt += 1 + 5 * nrect;
-    phase_sk_split_hub_reader<get_compile_time_arg_val(7)>(rt);  // phase 0
+    const uint32_t nconn = get_arg_val<uint32_t>(rt), c0 = rt + 1;  // the once-opened connections
+    rt += 1 + 2 * nconn;
+    SegConns sc;
+    for (uint32_t i = 0; i < nconn; ++i) {
+        const uint32_t kl = get_arg_val<uint32_t>(c0 + 2 * i);  // 2 * kind + link
+        size_t ai = get_arg_val<uint32_t>(c0 + 2 * i + 1);
+        FabricConnectionManager& m = kl < 2 ? sc.m[kl] : sc.sp[kl - 2];
+        m = FabricConnectionManager::build_from_args<FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(ai);
+        (kl < 2 ? sc.open[kl] : sc.sp_open[kl - 2]) = true;
+    }
+    for (uint32_t l = 0; l < 2; ++l) {
+        if (sc.open[l]) {
+            sc.m[l].open_finish();
+        }
+        if (sc.sp_open[l]) {
+            sc.sp[l].open_finish();
+        }
+    }
+    phase_sk_split_hub_reader<get_compile_time_arg_val(7)>(rt, &sc);  // phase 0
     rt += get_arg_val<uint32_t>(1);
     seg_writer_done<SEM_BAR>(hub_x, hub_y);  // the reader's phase 0 is done too
     seg_hub_release_mcast<SEM_BAR, SEM_GO>(1, nbar, r0, nrect);
     seg_zero_cb_counters(FLAG_CB);  // every CB's pages counters at zero for phase 1 (nothing of phase 0 is in flight)
     seg_reset_cb_pointers();
     seg_flag_set(FLAG_CB, 1);  // the writer and the compute threads may reset their own and go on
-    phase_sk_topk_dm<get_compile_time_arg_val(11), get_compile_time_arg_val(12), get_compile_time_arg_val(14)>(rt);  // phase 1
+    phase_sk_topk_dm<get_compile_time_arg_val(11), get_compile_time_arg_val(12), get_compile_time_arg_val(14)>(rt, &sc);  // phase 1
+    for (uint32_t l = 0; l < 2; ++l) {  // the connections closed after the last phase
+        if (sc.open[l]) {
+            sc.m[l].close();
+        }
+        if (sc.sp_open[l]) {
+            sc.sp[l].close();
+        }
+    }
     (void)rt;
 }

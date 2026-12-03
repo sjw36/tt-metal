@@ -404,8 +404,17 @@ class SplitPieces:
         return [r for r in ("proj", "hub", "cn") if r in self.roles]
 
     def sem_descs(self):
-        """the program semaphores as (id, cores)"""
-        return [(s, self.split.cores) for s in self.sems]
+        """The program semaphores as (id, cores); sparse declarations: each id only where a kernel waits
+        on it or a remote write lands: S0 + 0 (sem_p) the hub (the projections' writers' increments) and the collapse
+        head (the collapse writers'); S0 + 1 (sem_n at the hub, the head's increment; sem_c at every collapse core, the
+        hub's increments) the hub and the collapse cores; S0 + 2 (sem_k) the collapse cores (their own increments)"""
+        from models.demos.deepseek_v3_d_p.tt.v41.sk_phase import _rect_set
+
+        sk = self.split
+        hub = [(0, 0)]
+        cn = [(c.x, c.y) for c in sk.cn_coords] if sk.NCN else []
+        sets = [hub + cn[:1], hub + cn, cn]
+        return [(s, _rect_set(sorted(set(sets[i])))) for i, s in enumerate(self.sems)]
 
     def connections(self, r, col):
         """The hub reader's fabric connections to the TP peers (link 0), read through the index word at the end of

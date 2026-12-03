@@ -29,9 +29,10 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
+#include "seg_conn.hpp"  // the segment's once-opened connections
 
 template <uint32_t CTO>
-inline void phase_sk_split_hub_reader(const uint32_t RT0) {
+inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     const uint32_t consts_addr = get_arg_val<uint32_t>(RT0 + 0);
     const uint32_t sem_p_id = get_arg_val<uint32_t>(RT0 + 1);
     const uint32_t my_pos = get_arg_val<uint32_t>(RT0 + 2);
@@ -83,6 +84,8 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0) {
     }
 
     FabricConnectionManager fabric;
+    FabricConnectionManager* fp = &fabric;  // the segment's once-opened connection, or this one
+    bool own_c = true;
     volatile PACKET_HEADER_TYPE* hdr[2] = {nullptr, nullptr};
     volatile PACKET_HEADER_TYPE* hdr_sem = nullptr;
     volatile tt_l1_ptr uint32_t* gsem_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gsem_ready_addr);
@@ -90,7 +93,7 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0) {
     auto send = [&](uint32_t p, uint32_t src, uint64_t dst_noc, uint32_t size, bool sem) {
         const uint32_t chip = get_arg_val<uint32_t>(RT0 + PEERS + 3 * p), mesh = get_arg_val<uint32_t>(RT0 + PEERS + 3 * p + 1);
         const bool fwd = get_arg_val<uint32_t>(RT0 + PEERS + 3 * p + 2) != 0;
-        auto& conn = fwd ? fabric.get_forward_connection() : fabric.get_backward_connection();
+        auto& conn = fwd ? fp->get_forward_connection() : fp->get_backward_connection();
         volatile PACKET_HEADER_TYPE* h = sem ? hdr_sem : hdr[fwd ? 0 : 1];
         fabric_set_unicast_route(h, chip, mesh);
         if (sem) {
@@ -111,9 +114,14 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0) {
         }
     };
     if constexpr (TP > 1) {
-        size_t arg_idx = get_arg_val<uint32_t>(RT0 + ARGS_END);  // the index word
-        fabric = FabricConnectionManager::build_from_args<
-            FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
+        if (sc != nullptr && sc->open[0]) {
+            fp = &sc->m[0];
+            own_c = false;
+        } else {
+            size_t arg_idx = get_arg_val<uint32_t>(RT0 + ARGS_END);  // the index word
+            fabric = FabricConnectionManager::build_from_args<
+                FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
+        }
         DataflowBuffer hb(cb_hdr);
         hb.reserve_back(3);
         const uint32_t h0 = hb.get_write_ptr();
@@ -122,7 +130,9 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0) {
         hdr[0] = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0);
         hdr[1] = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + HSZ);
         hdr_sem = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + 2 * HSZ);
-        fabric.open_finish();
+        if (own_c) {
+            fabric.open_finish();
+        }
         // ready: this hub's cb_t may now be written by the peers
         const uint64_t peer_ready = safe_get_noc_addr(my_nx, my_ny, gsem_ready_addr, 0);
         for (uint32_t p = 0; p < TP - 1; ++p) {
@@ -278,7 +288,9 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0) {
     }
 
     if constexpr (TP > 1) {
-        fabric.close();
+        if (own_c) {
+            fabric.close();
+        }
     }
     stamp(4);
     if (timer_addr != 0) {

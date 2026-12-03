@@ -38,6 +38,7 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
+#include "seg_conn.hpp"  // the segment's once-opened connections
 
 constexpr uint32_t SEM_COL = 0, SEM_ROW = 1;
 
@@ -65,7 +66,7 @@ static inline uint32_t as_bits(float f) {
 }
 
 template <uint32_t CTO, uint32_t SEMO, uint32_t MASK>
-inline void phase_sk_topk_dm(const uint32_t RT0) {
+inline void phase_sk_topk_dm(const uint32_t RT0, SegConns* sc = nullptr) {
 #define SK_ROLE(r) ((MASK >> (r)) & 1u)  // the roles this kernel's cores take
     const uint32_t role = get_arg_val<uint32_t>(RT0 + 0);
     const uint32_t idx = get_arg_val<uint32_t>(RT0 + 1);
@@ -225,8 +226,13 @@ inline void phase_sk_topk_dm(const uint32_t RT0) {
             volatile tt_l1_ptr uint32_t* gready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gready_addr);
             volatile tt_l1_ptr uint32_t* grx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(grx_addr);
             size_t arg_idx = RT0 + PEERS + 14;
-            FabricConnectionManager fabric = FabricConnectionManager::build_from_args<
-                FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
+            FabricConnectionManager fabric_own;  // the segment's once-opened connection (link 0), or this one
+            const bool own_c = !(sc != nullptr && sc->open[0]);
+            if (own_c) {
+                fabric_own = FabricConnectionManager::build_from_args<
+                    FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
+            }
+            FabricConnectionManager& fabric = own_c ? fabric_own : sc->m[0];
             DataflowBuffer hb(cb_ghdr);
             const uint32_t h0 = hb.get_write_ptr();
             constexpr uint32_t HSZ = (sizeof(PACKET_HEADER_TYPE) + 63) & ~63u;
@@ -234,7 +240,9 @@ inline void phase_sk_topk_dm(const uint32_t RT0) {
             volatile PACKET_HEADER_TYPE* hdr[2] = {
                 reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0), reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + HSZ)};
             volatile PACKET_HEADER_TYPE* hdr_sem = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + 2 * HSZ);
-            fabric.open_finish();
+            if (own_c) {
+                fabric.open_finish();
+            }
             auto has_dir = [&](uint32_t d) { return get_arg_val<uint32_t>(RT0 + PEERS + 7 * d) != 0; };
             auto send = [&](uint32_t d, uint32_t src, uint64_t dst_noc, uint32_t size, bool sem) {
                 const uint32_t a = PEERS + 7 * d;
@@ -290,7 +298,9 @@ inline void phase_sk_topk_dm(const uint32_t RT0) {
                 noc_semaphore_inc(get_noc_addr(cx, cy, get_semaphore(SEMO + SEM_GX)), 1);
             }
             noc_semaphore_inc(get_noc_addr(hx, hy, grx_addr), (uint32_t)(0u - (TP - 1)));
-            fabric.close();
+            if (own_c) {
+                fabric.close();
+            }
             noc_async_write_barrier();
             noc_async_atomic_barrier();
             return;
@@ -403,6 +413,8 @@ inline void phase_sk_topk_dm(const uint32_t RT0) {
     const uint32_t wtiles = wt_l1 + my_rank * TPC * U16_TILE;
     // the fabric to the SP peer, opened early (route only)
     FabricConnectionManager fabric;
+    FabricConnectionManager* fp = &fabric;  // the segment's once-opened connection (link 0), or this one
+    bool own_c = true;
     volatile PACKET_HEADER_TYPE* hdr = nullptr;
     volatile PACKET_HEADER_TYPE* hdr_sem = nullptr;
     uint32_t peer_chip = 0, peer_mesh = 0, peer_fwd = 0, gready = 0, grx = 0, me_x = 0, me_y = 0;
@@ -414,17 +426,24 @@ inline void phase_sk_topk_dm(const uint32_t RT0) {
         grx = get_arg_val<uint32_t>(RT0 + RA + 11);
         me_x = get_arg_val<uint32_t>(RT0 + RA + 12);
         me_y = get_arg_val<uint32_t>(RT0 + RA + 13);
-        size_t arg_idx = RT0 + RA + 14 + (RMOUT ? 2 : 0) + (WGX ? 1 : 0);
-        fabric = FabricConnectionManager::build_from_args<
-            FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
+        if (sc != nullptr && sc->sp_open[0]) {  // the SP partner's
+            fp = &sc->sp[0];
+            own_c = false;
+        } else {
+            size_t arg_idx = RT0 + RA + 14 + (RMOUT ? 2 : 0) + (WGX ? 1 : 0);
+            fabric = FabricConnectionManager::build_from_args<
+                FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
+        }
         const uint32_t h0 = tl.get_write_ptr() + 2 * U16_TILE + 64;  // two header slots past the scratch
         constexpr uint32_t HSZ = (sizeof(PACKET_HEADER_TYPE) + 63) & ~63u;
         hdr = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0);
         hdr_sem = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + HSZ);
-        fabric.open_finish();
+        if (own_c) {
+            fabric.open_finish();
+        }
     }
     auto send = [&](uint32_t src, uint64_t dst_noc, uint32_t size, bool sem) {
-        auto& conn = peer_fwd ? fabric.get_forward_connection() : fabric.get_backward_connection();
+        auto& conn = peer_fwd ? fp->get_forward_connection() : fp->get_backward_connection();
         volatile PACKET_HEADER_TYPE* h = sem ? hdr_sem : hdr;
         fabric_set_unicast_route(h, peer_chip, peer_mesh);
         if (sem) {
@@ -525,7 +544,9 @@ inline void phase_sk_topk_dm(const uint32_t RT0) {
         noc_semaphore_wait_min(gx, 1);
         stamp();  // 5 the peer's tiles in
         noc_semaphore_inc(get_noc_addr(me_x, me_y, grx), (uint32_t)(0u - 1u));
-        fabric.close();
+        if (own_c) {
+            fabric.close();
+        }
         constexpr uint32_t NONE = 0xFFFFFFFFu;
         asm volatile("" ::: "memory");  // no plain load below moves above the waits
         // plain (not volatile) pointers: every NoC transfer into these areas is complete (barriers above), and the

@@ -36,13 +36,14 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
+#include "seg_conn.hpp"  // the segment's once-opened connections
 
 // the shared phase's six semaphores relative to its window SEMO (the standalone program gives
 // them the window 0, the router's own six are on other cores; they were the ids 6 to 11)
 constexpr uint32_t SEM_SX = 0, SEM_SXH = 1, SEM_SOWN = 2, SEM_ACT = 3, SEM_ACTC = 4, SEM_ONE = 5;
 
 template <uint32_t CTO, uint32_t SEMO>
-inline void phase_sk_shared_reader(const uint32_t RT0) {
+inline void phase_sk_shared_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     constexpr uint32_t cb_sx = get_compile_time_arg_val(CTO + 0);
     constexpr uint32_t cb_sw = get_compile_time_arg_val(CTO + 1);
     constexpr uint32_t cb_sdw = get_compile_time_arg_val(CTO + 2);
@@ -195,8 +196,13 @@ inline void phase_sk_shared_reader(const uint32_t RT0) {
         volatile tt_l1_ptr uint32_t* gready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gready_addr);
         volatile tt_l1_ptr uint32_t* grx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(grx_addr);
         size_t arg_idx = RT0 + PEERS + 14;
-        FabricConnectionManager fabric = FabricConnectionManager::build_from_args<
-            FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
+        FabricConnectionManager fabric_own;  // the segment's once-opened connection (link 1), or this one
+        const bool own_c = !(sc != nullptr && sc->open[1]);
+        if (own_c) {
+            fabric_own = FabricConnectionManager::build_from_args<
+                FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
+        }
+        FabricConnectionManager& fabric = own_c ? fabric_own : sc->m[1];
         DataflowBuffer hb(cb_shdr);
         const uint32_t h0 = hb.get_write_ptr();
         constexpr uint32_t HSZ = (sizeof(PACKET_HEADER_TYPE) + 63) & ~63u;
@@ -204,7 +210,9 @@ inline void phase_sk_shared_reader(const uint32_t RT0) {
         volatile PACKET_HEADER_TYPE* hdr[2] = {
             reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0), reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + HSZ)};
         volatile PACKET_HEADER_TYPE* hdr_sem = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + 2 * HSZ);
-        fabric.open_finish();
+        if (own_c) {
+            fabric.open_finish();
+        }
         auto has_dir = [&](uint32_t d) { return get_arg_val<uint32_t>(RT0 + PEERS + 7 * d) != 0; };
         auto send = [&](uint32_t d, uint32_t src, uint64_t dst_noc, uint32_t size, bool is_sem) {
             const uint32_t a = PEERS + 7 * d;
@@ -255,7 +263,9 @@ inline void phase_sk_shared_reader(const uint32_t RT0) {
         }
         noc_semaphore_wait_min(grx, TP - 1);
         noc_semaphore_inc(get_noc_addr(hx, hy, grx_addr), (uint32_t)(0u - (TP - 1)));
-        fabric.close();
+        if (own_c) {
+            fabric.close();
+        }
         *sem(SEM_ONE) = 1;
         for (uint32_t q = 0; q < TP; ++q) {
             if (q == my_pos) {

@@ -11,7 +11,7 @@ kernels that use any), its runtime arguments at index RT0; the standalone kernel
 (0[, 0], 0). A segment kernel, ``kernels/seg_<segment>_<group>_<risc>.cpp`` (``gen_seg.py``), calls one group's phase
 headers in order with the barrier of ``kernels/phase/seg_barrier.hpp`` between them; a group is the cores that run the
 same header (or none) in every phase. Every segment kernel takes the compile-time prefix ``[NPH, SEM_BAR, SEM_GO, NBAR,
-HUB_X, HUB_Y, FLAG_CB] + [CTO_k, SEMO_k, NSEM_k, MASK_k] a phase`` and the runtime prefix ``[NPH] + [len_k] a phase`` (the hub group's reader:
+HUB_X, HUB_Y, FLAG_CB] + [CTO_k, SEMO_k, NSEM_k, MASK_k] a phase`` and the runtime prefix ``[NPH] + [len_k] a phase`` (the reader's then ``[NCONN, (2 * kind + link, index) x NCONN]``) (the hub group's reader:
 then ``[NC, x, y, ...]``, the cores it releases), then the phases' blocks (a skipped phase: len 0, no block).
 
 Fabric connections: a phase whose kernel reads its connection arguments right after its own last argument must be the
@@ -408,6 +408,32 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
         for col in range(tp):
             me, _, _ = node(r, col)
             rts = [p.rt(r, col) for p in pieces]
+            # connection-once: the chip's fabric connections, one a (core, link), the directions the union
+            # of every phase's on that link (a phase that needs a direction another does not adds it; two phases that
+            # name different neighbours for one direction of one link cannot share it, and the composer refuses)
+            # Two kinds a link, kept apart (kernels/phase/seg_conn.hpp): kind 0 to the TP neighbours, kind 1 to the SP
+            # partner (the route peer, the FFN's x hub, the tail's SP hub), since a core may hold both on one link
+            conn_once, conn_slots = {}, {}
+            sp_node = str(node(1 - r, col)[0]) if rows == 2 else None
+
+            def conn_add(cxy, link, dirs):
+                kinds = {int(str(nb) == sp_node) for has, nb in dirs if has}
+                assert len(kinds) <= 1, (cxy, link, dirs, "one connection, a TP neighbour and the SP partner")
+                kind = kinds.pop() if kinds else 0
+                cur = conn_once.setdefault(cxy, {}).setdefault((kind, link), [(False, None), (False, None)])
+                for d, (has, nb) in enumerate(dirs):
+                    if has:
+                        if cur[d][0]:
+                            assert str(cur[d][1]) == str(nb), (cxy, kind, link, d, "two phases, two neighbours on one direction of one connection")
+                        else:
+                            cur[d] = (True, nb)
+
+            for k, p in enumerate(pieces):
+                for role, risc, core, link, dirs, _index_word in _connections(p, r, col):
+                    assert risc == "reader", (role, risc, "a fabric connection on another RISC than the reader")
+                    conn_add((core.x, core.y), link, dirs)
+            for core, link in extra_connections:  # knob: TP-neighbour connections no phase uses, opened once too
+                conn_add((core.x, core.y), link, [(col + 1 < tp, node(r, col + 1)[0] if col + 1 < tp else None), (col > 0, node(r, col - 1)[0] if col > 0 else None)])
             kernels, kindex = [], {}
             for roles, cores in groups.items():
                 lab = label(roles)
@@ -434,16 +460,21 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
                     ra = ttnn.RuntimeArgs()
                     for core in cores:
                         blocks = [list(rts[k][role][risc][core]) if role else [] for k, role in enumerate(roles)]
-                        # the index words of connections read through one (the split's hub reader): at a block's end
-                        idx_phases = [k for k, role in enumerate(roles) if role and any(
-                            c[0] == role and c[1] == risc and (c[2].x, c[2].y) == core and c[5] for c in _connections(pieces[k], r, col))]
-                        prefix = [nph] + [len(b) + (1 if k in idx_phases else 0) for k, b in enumerate(blocks)]
+                        prefix = [nph] + [len(b) for b in blocks]
                         if is_hub_group and risc == "reader" and core == hub_xy and nph > 1:
                             prefix += [len(rects)] + rect_words
-                        total = len(prefix) + sum(len(b) for b in blocks) + len(idx_phases)
+                        if risc == "reader":
+                            # connection-once: the core's fabric connections, one a link, opened by the segment
+                            # kernel at the program's start from these index words (filled in below, once the program
+                            # exists) and kept open across the phases; no phase reads connection words of its own
+                            keys = sorted(conn_once.get(core, {}))  # (kind, link)
+                            conn_slots[core] = [(key, len(prefix) + 1 + 2 * i + 1) for i, key in enumerate(keys)]
+                            prefix += [len(keys)]
+                            for kind, link in keys:
+                                prefix += [2 * kind + link, 0]
                         args = list(prefix)
-                        for k, b in enumerate(blocks):
-                            args += b + ([total] if k in idx_phases else [])
+                        for b in blocks:
+                            args += b
                         ra[core[0]][core[1]] = args
                     config = merged_compute(roles, cores) if risc == "compute" else (
                         ttnn.ReaderConfigDescriptor() if risc == "reader" else ttnn.WriterConfigDescriptor())
@@ -458,31 +489,16 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
                 by_id[s] = by_id.get(s, frozenset()) | _cores_of(cores)
             sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=_rect_set(sorted(cs)), initial_value=0) for s, cs in sorted(by_id.items())]
             prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
-            # --- the fabric connections: index-word ones once a (core, risc) (the same connection a phase), the
-            # others after their phase's block, which must be the core's last
-            done = set()
-            for k, p in enumerate(pieces):
-                for role, risc, core, link, dirs, index_word in _connections(p, r, col):
-                    cxy = (core.x, core.y)
-                    if index_word:
-                        if (cxy, risc, link) in done:
-                            continue
-                        done.add((cxy, risc, link))
-                    else:
-                        assert all(not rr for rr in core_roles[cxy][k + 1:]), (cxy, k, "a phase reading its connection words after its block must be the core's last")
-                    ref = prog.kernels[kindex[(cxy, risc)]].runtime_args[core.x][core.y]
-                    for has, nb in dirs:
+            # --- the fabric connections, once a (core, link): the words at the list's end, the index word
+            # in the reader's prefix pointing at them; the directions the union over the phases' uses of that link
+            for core, conns in conn_once.items():
+                ref = prog.kernels[kindex[(core, "reader")]].runtime_args[core[0]][core[1]]
+                for (kind, link), slot in conn_slots[core]:
+                    ref[slot] = len(ref)
+                    for has, nb in conns[(kind, link)]:
                         ref.append(int(has))
                         if has:
-                            ref.extend(ttnn.setup_fabric_connection(me, nb, link, prog, core))
-            # a probe's knob: connections registered on a core's reader to the TP neighbours that no kernel opens
-            # (their words sit after the list, unread), to see whether a connection's existence alone disturbs another's
-            for core, link in extra_connections:
-                ref = prog.kernels[kindex[((core.x, core.y), "reader")]].runtime_args[core.x][core.y]
-                for nb_col, has in ((col + 1, col + 1 < tp), (col - 1, col > 0)):
-                    if has:
-                        nb, _, _ = node(r, nb_col)
-                        ref.extend(ttnn.setup_fabric_connection(me, nb, link, prog, core))
+                            ref.extend(ttnn.setup_fabric_connection(me, nb, link, prog, ttnn.CoreCoord(core[0], core[1])))
             coord = ttnn.MeshCoordinate(r, col)
             mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
     io = []

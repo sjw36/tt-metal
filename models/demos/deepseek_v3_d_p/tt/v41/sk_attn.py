@@ -598,7 +598,16 @@ class SkOut:
                          "reader": ("sk_out_reader", ct_reader, ttnn.ReaderConfigDescriptor()),
                          "writer": ("sk_out_writer", ct_writer, ttnn.WriterConfigDescriptor()),
                          "compute": ("sk_out_compute", ct_compute, self.compute if post is None else self._post_compute(cb_res, cb_coef))}}
-        sems = [(sem_base + s, self.cores) for s in range(5)]
+        # sparse declarations: each id only where a kernel waits on
+        # it or a remote write lands. GO (0) and GGO (2): every core (the hub's and the group hubs' multicasts, every reader
+        # waits); XREADY (1): the group hubs (the x senders' increments); QR (3): the hub (the owners' writers'); PARTS (4):
+        # the hub (the finals' writers') and every core with units (a final owner's own writer increments its own): a core
+        # is a final on some chip's column, so the union over chips. The standalone program has the same sets.
+        from models.demos.deepseek_v3_d_p.tt.v41.sk_phase import _rect_set
+
+        ghubs = _rect_set(sorted((i % self.gx, i // self.gx) for i in range(0, self.n_cores, self.per_group)))
+        units_cores = _rect_set(sorted({(i % self.gx, i // self.gx) for i in range(self.n_cores) if self.bunits[i]} | {(self.hub_logical.x, self.hub_logical.y)}))
+        sems = [(sem_base + 0, self.cores), (sem_base + 1, ghubs), (sem_base + 2, self.cores), (sem_base + 3, self.hub), (sem_base + 4, units_cores)]
         io = [o, wa, wb] + ([res, pst, cmb] if post is not None else []) + ([self.recv_buf] if self.recv_dram else []) + [y] + ([streams] if streams is not None else [])
         outputs = (y, streams) if post is not None else (y,)
         from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import cb_specs_of

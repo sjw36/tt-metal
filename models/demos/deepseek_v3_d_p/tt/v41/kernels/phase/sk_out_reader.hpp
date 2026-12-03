@@ -30,6 +30,7 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
+#include "seg_conn.hpp"  // the segment's once-opened connections
 
 constexpr uint32_t SEM_GO = 0, SEM_XREADY = 1, SEM_GGO = 2, SEM_QR = 3, SEM_PARTS = 4;
 constexpr uint32_t SK_NO_COL = 0xFFFF;
@@ -41,7 +42,7 @@ constexpr uint32_t SK_NO_COL = 0xFFFF;
 #define SK_UNITS (MASK & 16u)
 #define SK_GHUB (MASK & 32u)
 template <uint32_t CTO, uint32_t SEMO, uint32_t MASK>
-inline void phase_sk_out_reader(const uint32_t RT0) {
+inline void phase_sk_out_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     const uint32_t o_addr = get_arg_val<uint32_t>(RT0 + 0);
     const uint32_t wa_addr = get_arg_val<uint32_t>(RT0 + 1);
     const uint32_t wb_addr = get_arg_val<uint32_t>(RT0 + 2);
@@ -266,6 +267,8 @@ inline void phase_sk_out_reader(const uint32_t RT0) {
 
     // the hub: fabric opened, "ready" sent
     FabricConnectionManager fabric, fabric2;
+    FabricConnectionManager* fp[2] = {&fabric, &fabric2};  // the segment's once-opened connections, or these
+    bool own_c = true;
     volatile PACKET_HEADER_TYPE* hdr[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};  // [link][fwd ? 0 : 1]
     volatile PACKET_HEADER_TYPE* hdr_sem[2] = {nullptr, nullptr};
     volatile tt_l1_ptr uint32_t* gsem_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gsem_ready_addr);
@@ -275,7 +278,7 @@ inline void phase_sk_out_reader(const uint32_t RT0) {
                     volatile PACKET_HEADER_TYPE* hslot = nullptr) {
         const uint32_t chip = get_arg_val<uint32_t>(RT0 + PEERS + 3 * q), mesh = get_arg_val<uint32_t>(RT0 + PEERS + 3 * q + 1);
         const bool fwd = get_arg_val<uint32_t>(RT0 + PEERS + 3 * q + 2) != 0;
-        auto& mgr = link ? fabric2 : fabric;
+        auto& mgr = *fp[link];
         auto& conn = fwd ? mgr.get_forward_connection() : mgr.get_backward_connection();
         volatile PACKET_HEADER_TYPE* h = sem ? hdr_sem[link] : hdr[link][fwd ? 0 : 1];
         fabric_set_unicast_route(h, chip, mesh);
@@ -306,12 +309,20 @@ inline void phase_sk_out_reader(const uint32_t RT0) {
             DataflowBuffer rb(cb_recv);
             recv_l1 = rb.get_write_ptr();
         }
-        size_t arg_idx = get_arg_val<uint32_t>(RT0 + NB_ARG + 1 + n_b);  // the index word (the words may sit at the list's end)
-        fabric = FabricConnectionManager::build_from_args<
-            FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
-        if constexpr (LINKS == 2) {
-            fabric2 = FabricConnectionManager::build_from_args<
+        if (sc != nullptr && sc->open[0]) {  // the segment opened this core's connections at the program's start
+            fp[0] = &sc->m[0];
+            if constexpr (LINKS == 2) {
+                fp[1] = &sc->m[1];
+            }
+            own_c = false;
+        } else {
+            size_t arg_idx = get_arg_val<uint32_t>(RT0 + NB_ARG + 1 + n_b);  // the index word (the words may sit at the list's end)
+            fabric = FabricConnectionManager::build_from_args<
                 FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
+            if constexpr (LINKS == 2) {
+                fabric2 = FabricConnectionManager::build_from_args<
+                    FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
+            }
         }
         DataflowBuffer hb(cb_hdr);
         hb.reserve_back(6 + (TP - 1) * PKTS);
@@ -325,9 +336,11 @@ inline void phase_sk_out_reader(const uint32_t RT0) {
             hdr[l][1] = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + (3 * l + 1) * HSZ);
             hdr_sem[l] = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h0 + (3 * l + 2) * HSZ);
         }
-        fabric.open_finish();
-        if constexpr (LINKS == 2) {
-            fabric2.open_finish();
+        if (own_c) {
+            fabric.open_finish();
+            if constexpr (LINKS == 2) {
+                fabric2.open_finish();
+            }
         }
         const uint64_t peer_ready = safe_get_noc_addr(hub_nx, hub_ny, gsem_ready_addr, 0);
         for (uint32_t q = 0; q < TP; ++q) {
@@ -476,9 +489,11 @@ inline void phase_sk_out_reader(const uint32_t RT0) {
 
     if (SK_HUB && is_hub) {
         noc_semaphore_inc(get_noc_addr(my_nx, my_ny, gsem_rx_addr), (uint32_t)(0u - LINKS * (TP - 1)));
-        fabric.close();
-        if constexpr (LINKS == 2) {
-            fabric2.close();
+        if (own_c) {
+            fabric.close();
+            if constexpr (LINKS == 2) {
+                fabric2.close();
+            }
         }
     }
     noc_async_read_set_trid(0);
