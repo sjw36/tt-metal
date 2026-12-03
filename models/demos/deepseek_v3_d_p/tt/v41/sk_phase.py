@@ -11,7 +11,7 @@ kernels that use any), its runtime arguments at index RT0; the standalone kernel
 (0[, 0], 0). A segment kernel, ``kernels/seg_<segment>_<group>_<risc>.cpp`` (``gen_seg.py``), calls one group's phase
 headers in order with the barrier of ``kernels/phase/seg_barrier.hpp`` between them; a group is the cores that run the
 same header (or none) in every phase. Every segment kernel takes the compile-time prefix ``[NPH, SEM_BAR, SEM_GO, NBAR,
-HUB_X, HUB_Y, FLAG_CB] + [CTO_k, SEMO_k, NSEM_k, MASK_k] a phase`` and the runtime prefix ``[NPH] + [len_k] a phase`` (the reader's then ``[NCONN, (2 * kind + link, index) x NCONN]``) (the hub group's reader:
+HUB_X, HUB_Y, FLAG_CB] + [CTO_k, SEMO_k, NSEM_k, MASK_k] a phase`` and the runtime prefix ``[NPH] + [len_k] a phase`` (the reader's then ``[NCONN, (2 * kind + link, index, phases) x NCONN]``) (the hub group's reader:
 then ``[NC, x, y, ...]``, the cores it releases), then the phases' blocks (a skipped phase: len 0, no block).
 
 Fabric connections: a phase whose kernel reads its connection arguments right after its own last argument must be the
@@ -413,10 +413,14 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
             # name different neighbours for one direction of one link cannot share it, and the composer refuses)
             # Two kinds a link, kept apart (kernels/phase/seg_conn.hpp): kind 0 to the TP neighbours, kind 1 to the SP
             # partner (the route peer, the FFN's x hub, the tail's SP hub), since a core may hold both on one link
-            conn_once, conn_slots = {}, {}
+            # A fabric router's worker channel serves one worker at a time (kernels/phase/seg_conn.hpp
+            # has the reading), so a connection is kept open across the segment only when no other core of the chip uses
+            # any of its routers (kind, link, direction); otherwise the kernel opens it before each phase that uses it
+            # and closes it after (the baseline per-phase form). The ids are paid once a core either way.
+            conn_once, conn_slots, conn_phases, router_users = {}, {}, {}, {}
             sp_node = str(node(1 - r, col)[0]) if rows == 2 else None
 
-            def conn_add(cxy, link, dirs):
+            def conn_add(cxy, link, dirs, k):
                 kinds = {int(str(nb) == sp_node) for has, nb in dirs if has}
                 assert len(kinds) <= 1, (cxy, link, dirs, "one connection, a TP neighbour and the SP partner")
                 kind = kinds.pop() if kinds else 0
@@ -427,13 +431,26 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
                             assert str(cur[d][1]) == str(nb), (cxy, kind, link, d, "two phases, two neighbours on one direction of one connection")
                         else:
                             cur[d] = (True, nb)
+                        if k is not None:
+                            users = router_users.setdefault((kind, link, d), {})
+                            assert users.get(k, cxy) == cxy, ((kind, link, d), k, users[k], cxy, "two cores on one router in one phase")
+                            users[k] = cxy
+                if k is not None:
+                    conn_phases.setdefault((cxy, kind, link), set()).add(k)
 
             for k, p in enumerate(pieces):
                 for role, risc, core, link, dirs, _index_word in _connections(p, r, col):
                     assert risc == "reader", (role, risc, "a fabric connection on another RISC than the reader")
-                    conn_add((core.x, core.y), link, dirs)
-            for core, link in extra_connections:  # knob: TP-neighbour connections no phase uses, opened once too
-                conn_add((core.x, core.y), link, [(col + 1 < tp, node(r, col + 1)[0] if col + 1 < tp else None), (col > 0, node(r, col - 1)[0] if col > 0 else None)])
+                    conn_add((core.x, core.y), link, dirs, k)
+            for core, link in extra_connections:  # knob: TP-neighbour connections registered, never opened
+                conn_add((core.x, core.y), link, [(col + 1 < tp, node(r, col + 1)[0] if col + 1 < tp else None), (col > 0, node(r, col - 1)[0] if col > 0 else None)], None)
+
+            def phases_word(cxy, kind, link):
+                ks = conn_phases.get((cxy, kind, link), set())
+                if not ks:
+                    return 0
+                alone = all(set(router_users[(kind, link, d)].values()) == {cxy} for d, (has, _) in enumerate(conn_once[cxy][(kind, link)]) if has)
+                return 0x80000000 if alone else sum(1 << k for k in ks)
             kernels, kindex = [], {}
             for roles, cores in groups.items():
                 lab = label(roles)
@@ -468,10 +485,10 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
                             # kernel at the program's start from these index words (filled in below, once the program
                             # exists) and kept open across the phases; no phase reads connection words of its own
                             keys = sorted(conn_once.get(core, {}))  # (kind, link)
-                            conn_slots[core] = [(key, len(prefix) + 1 + 2 * i + 1) for i, key in enumerate(keys)]
+                            conn_slots[core] = [(key, len(prefix) + 1 + 3 * i + 1) for i, key in enumerate(keys)]
                             prefix += [len(keys)]
                             for kind, link in keys:
-                                prefix += [2 * kind + link, 0]
+                                prefix += [2 * kind + link, 0, phases_word(core, kind, link)]
                         args = list(prefix)
                         for b in blocks:
                             args += b
@@ -489,8 +506,8 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
                 by_id[s] = by_id.get(s, frozenset()) | _cores_of(cores)
             sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=_rect_set(sorted(cs)), initial_value=0) for s, cs in sorted(by_id.items())]
             prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
-            # --- the fabric connections, once a (core, link): the words at the list's end, the index word
-            # in the reader's prefix pointing at them; the directions the union over the phases' uses of that link
+            # --- the fabric connections, once a (core, kind, link): the words at the list's end, the index
+            # word in the reader's prefix pointing at them; the directions the union over the phases' uses
             for core, conns in conn_once.items():
                 ref = prog.kernels[kindex[(core, "reader")]].runtime_args[core[0]][core[1]]
                 for (kind, link), slot in conn_slots[core]:

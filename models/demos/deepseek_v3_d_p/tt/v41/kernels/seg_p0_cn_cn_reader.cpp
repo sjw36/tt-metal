@@ -8,7 +8,7 @@
 //
 // spec: p0 cn_cn reader: sk_cn_reader,sk_cn_reader
 // compile_time_args = [NPH, SEM_BAR, SEM_GO, NBAR, HUB_X, HUB_Y, FLAG_CB] + [CTO_k, SEMO_k, NSEM_k, MASK_k] a phase + the phases' blocks
-// runtime args      = [NPH] + [len_k] a phase, NCONN, (2 * kind + link, index) x NCONN + the phases' blocks
+// runtime args      = [NPH] + [len_k] a phase, NCONN, (2 * kind + link, index, phases) x NCONN + the phases' blocks
 #include "phase/sk_cn_reader.hpp"
 #include "phase/sk_cn_reader.hpp"
 #include "phase/seg_barrier.hpp"
@@ -22,8 +22,8 @@ void kernel_main() {
     (void)nbar; (void)hub_x; (void)hub_y;
     constexpr uint32_t FLAG_CB = get_compile_time_arg_val(6);  // the phase flag's index
     uint32_t rt = 1 + NPH;
-    const uint32_t nconn = get_arg_val<uint32_t>(rt), c0 = rt + 1;  // the once-opened connections
-    rt += 1 + 2 * nconn;
+    const uint32_t nconn = get_arg_val<uint32_t>(rt), c0 = rt + 1;  // the core's fabric connections
+    rt += 1 + 3 * nconn;
     (void)c0;
     phase_sk_cn_reader<get_compile_time_arg_val(7)>(rt);  // phase 0
     rt += get_arg_val<uint32_t>(1);

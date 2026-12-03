@@ -284,23 +284,28 @@ def test_sk_budget_bc(mesh_device, device_params):
         logger.info(f"V41_SK_BUDGET_BC rank arena refused: {str(e)[:400]}")
     # --- (3) the semaphore ids a core under the windows, plus three a connection core
     ids_per_core = defaultdict(set)
-    conn_cores = defaultdict(set)
+    conn_chip = defaultdict(lambda: defaultdict(set))  # (r, col) -> core -> {(kind, link, direction)}
     for k, p in enumerate(pieces):
         for s, cores in sk_phase._sem_descs(p):
             for c in _cores(cores):
                 ids_per_core[c].add(s)
         for r in range(sp):
             for col in range(tp):
+                # a connection is to the TP neighbours (kind 0) or the SP partner (kind 1); each direction it has
+                # costs three ids (fabric.cpp setup_fabric_connection, one call a direction), once a program (connection-once)
+                spn = str(sko._node(1 - r, col)[0]) if sp == 2 else None
                 for role, risc, core, link, dirs, index_word in sk_phase._connections(p, r, col):
-                    # a connection is to the TP neighbours (kind 0) or the SP partner (kind 1); each direction
-                    # it has costs three ids (fabric.cpp setup_fabric_connection, one call a direction), once a program
-                    spn = str(sko._node(1 - r, col)[0]) if sp == 2 else None
                     for d, (has, nb) in enumerate(dirs):
                         if has:
-                            conn_cores[(core.x, core.y)].add((int(str(nb) == spn), link, d))
+                            conn_chip[(r, col)][(core.x, core.y)].add((int(str(nb) == spn), link, d))
     for c in ids_per_core:
         ids_per_core[c].update({SEM_BAR, SEM_BAR + 1})
-    # one connection a (core, link), opened once a program
+    # the worst chip's directions a core (a middle column has both TP directions; the SP partner is one direction a chip)
+    conn_cores = defaultdict(set)
+    for chip, per_core_c in conn_chip.items():
+        for c, dirs in per_core_c.items():
+            if len(dirs) > len(conn_cores[c]):
+                conn_cores[c] = set(dirs)
     need = {c: len(v) + 3 * len(conn_cores.get(c, ())) for c, v in ids_per_core.items()}  # 3 a (kind, link, direction)
     w = max(need.items(), key=lambda kv: kv[1])
     result["semaphores"] = {"max_ids_a_core_with_connections": w[1], "worst_core": list(w[0]), "cores_over_16": sum(1 for v in need.values() if v > 16),

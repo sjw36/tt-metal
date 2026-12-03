@@ -8,7 +8,7 @@
 //
 // spec: p1 x_shared reader: -,sk_shared_reader
 // compile_time_args = [NPH, SEM_BAR, SEM_GO, NBAR, HUB_X, HUB_Y, FLAG_CB] + [CTO_k, SEMO_k, NSEM_k, MASK_k] a phase + the phases' blocks
-// runtime args      = [NPH] + [len_k] a phase, NCONN, (2 * kind + link, index) x NCONN + the phases' blocks
+// runtime args      = [NPH] + [len_k] a phase, NCONN, (2 * kind + link, index, phases) x NCONN + the phases' blocks
 #include "phase/sk_shared_reader.hpp"
 #include "phase/seg_barrier.hpp"
 
@@ -21,39 +21,22 @@ void kernel_main() {
     (void)nbar; (void)hub_x; (void)hub_y;
     constexpr uint32_t FLAG_CB = get_compile_time_arg_val(6);  // the phase flag's index
     uint32_t rt = 1 + NPH;
-    const uint32_t nconn = get_arg_val<uint32_t>(rt), c0 = rt + 1;  // the once-opened connections
-    rt += 1 + 2 * nconn;
+    const uint32_t nconn = get_arg_val<uint32_t>(rt), c0 = rt + 1;  // the core's fabric connections
+    rt += 1 + 3 * nconn;
     SegConns sc;
-    for (uint32_t i = 0; i < nconn; ++i) {
-        const uint32_t kl = get_arg_val<uint32_t>(c0 + 2 * i);  // 2 * kind + link
-        size_t ai = get_arg_val<uint32_t>(c0 + 2 * i + 1);
-        FabricConnectionManager& m = kl < 2 ? sc.m[kl] : sc.sp[kl - 2];
-        m = FabricConnectionManager::build_from_args<FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(ai);
-        (kl < 2 ? sc.open[kl] : sc.sp_open[kl - 2]) = true;
-    }
-    for (uint32_t l = 0; l < 2; ++l) {
-        if (sc.open[l]) {
-            sc.m[l].open_finish();
-        }
-        if (sc.sp_open[l]) {
-            sc.sp[l].open_finish();
-        }
-    }
+    sc.c0 = c0;
+    sc.n = nconn;
+    sc.open_for(0, NPH);  // the connections phase 0 uses (or every persistent one, at phase 0)
     // phase 0: not on this group's cores
+    sc.close_for(0, NPH);  // closed before the done, so the router is free for its next user
     rt += get_arg_val<uint32_t>(1);
     seg_writer_done<SEM_BAR>(hub_x, hub_y);  // the reader's phase 0 is done too
     seg_reader_wait<SEM_GO>(1);
     seg_zero_cb_counters(FLAG_CB);  // every CB's pages counters at zero for phase 1 (nothing of phase 0 is in flight)
     seg_reset_cb_pointers();
     seg_flag_set(FLAG_CB, 1);  // the writer and the compute threads may reset their own and go on
+    sc.open_for(1, NPH);  // the connections phase 1 uses (or every persistent one, at phase 0)
     phase_sk_shared_reader<get_compile_time_arg_val(11), get_compile_time_arg_val(12)>(rt, &sc);  // phase 1
-    for (uint32_t l = 0; l < 2; ++l) {  // the connections closed after the last phase
-        if (sc.open[l]) {
-            sc.m[l].close();
-        }
-        if (sc.sp_open[l]) {
-            sc.sp[l].close();
-        }
-    }
+    sc.close_for(1, NPH);  // closed before the done, so the router is free for its next user
     (void)rt;
 }
