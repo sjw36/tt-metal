@@ -294,10 +294,10 @@ def test_sk_budget_bc(mesh_device, device_params):
                 for role, risc, core, link, dirs, index_word in sk_phase._connections(p, r, col):
                     # a connection is to the TP neighbours (kind 0) or the SP partner (kind 1); each direction
                     # it has costs three ids (fabric.cpp setup_fabric_connection, one call a direction), once a program
-                    sp = str(sko._node(1 - r, col)[0]) if sp == 2 else None
+                    spn = str(sko._node(1 - r, col)[0]) if sp == 2 else None
                     for d, (has, nb) in enumerate(dirs):
                         if has:
-                            conn_cores[(core.x, core.y)].add((int(str(nb) == sp), link, d))
+                            conn_cores[(core.x, core.y)].add((int(str(nb) == spn), link, d))
     for c in ids_per_core:
         ids_per_core[c].update({SEM_BAR, SEM_BAR + 1})
     # one connection a (core, link), opened once a program
