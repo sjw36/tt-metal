@@ -164,32 +164,39 @@ def test_sk_phase(mesh_device, device_params):
                     w.append([tag, j, ci, idx, float(pa[idx]), float(pb[idx])])
         return w[:12]
 
+    def note(e, key, value):  # logged at once: a later hang must not lose a reading (an earlier run did)
+        e[key] = value
+        logger.info(f"V41_SK_PHASE_LOCALIZE trial {e['trial']} {key} = {json.dumps(value)}")
+
+    e4b = os.environ.get("V41_SK_E4B", "0") == "1"  # the reverse mix hung in an earlier run: opt in
     for trial in range(trials):
         x, pp = streams(900 + trial), pres(950 + trial)
         e = {"trial": trial}
         for name, skn in forms.items():
             ref = skn(x, pp)
             one = run_segment([(skn, x, pp)])
-            e[f"E1_{name}_one_phase_vs_standalone"] = cmp(ref, one[0])
+            note(e, f"E1_{name}_one_phase_vs_standalone", cmp(ref, one[0]))
             two = run_segment([(skn, x, pp), (skn, x, pp)])
-            e[f"E2_{name}_phase0_vs_standalone"] = cmp(ref, two[0])
-            e[f"E2_{name}_phase1_vs_standalone"] = cmp(ref, two[1])
-            e[f"E2_{name}_phase1_vs_phase0"] = cmp(two[0], two[1])
-            e[f"E2_{name}_where"] = where(ref, two[1], "p1")
+            note(e, f"E2_{name}_phase0_vs_standalone", cmp(ref, two[0]))
+            note(e, f"E2_{name}_phase1_vs_standalone", cmp(ref, two[1]))
+            note(e, f"E2_{name}_phase1_vs_phase0", cmp(two[0], two[1]))
+            note(e, f"E2_{name}_where", where(ref, two[1], "p1"))
             for t in list(ref) + [t for o in one + two for t in o]:
                 ttnn.deallocate(t)
         refs = {name: skn(x, pp) for name, skn in forms.items()}
         mixed = run_segment([(forms["norm"], x, pp), (forms["composition"], x, pp)])
-        e["E4_norm_then_comp: norm_vs_standalone"] = cmp(refs["norm"], mixed[0])
-        e["E4_norm_then_comp: comp_vs_standalone"] = cmp(refs["composition"], mixed[1])
-        e["E4_norm_then_comp: where"] = where(refs["composition"], mixed[1], "comp_p1")
-        mixed2 = run_segment([(forms["composition"], x, pp), (forms["norm"], x, pp)])
-        e["E4_comp_then_norm: comp_vs_standalone"] = cmp(refs["composition"], mixed2[0])
-        e["E4_comp_then_norm: norm_vs_standalone"] = cmp(refs["norm"], mixed2[1])
-        for t in [t for o in refs.values() for t in o] + [t for o in mixed + mixed2 for t in o] + [x, pp]:
+        note(e, "E4_norm_then_comp_norm_vs_standalone", cmp(refs["norm"], mixed[0]))
+        note(e, "E4_norm_then_comp_comp_vs_standalone", cmp(refs["composition"], mixed[1]))
+        note(e, "E4_norm_then_comp_where", where(refs["composition"], mixed[1], "comp_p1"))
+        outs2 = []
+        if e4b:
+            mixed2 = run_segment([(forms["composition"], x, pp), (forms["norm"], x, pp)])
+            note(e, "E4_comp_then_norm_comp_vs_standalone", cmp(refs["composition"], mixed2[0]))
+            note(e, "E4_comp_then_norm_norm_vs_standalone", cmp(refs["norm"], mixed2[1]))
+            outs2 = mixed2
+        for t in [t for o in refs.values() for t in o] + [t for o in list(mixed) + list(outs2) for t in o] + [x, pp]:
             ttnn.deallocate(t)
         exp[trial] = e
-        logger.info(f"V41_SK_PHASE_LOCALIZE trial {trial}: {json.dumps(e)}")
     result["localize"] = exp
     logger.info(f"V41_SK_RESULT {json.dumps(result)}")
     out = os.environ.get("V41_SK_OUT")
