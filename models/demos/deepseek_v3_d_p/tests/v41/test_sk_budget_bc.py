@@ -1,0 +1,271 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""The L1, index and semaphore budget of segments B and C together (the
+arena; a whole-layer budget probe): the five pieces built as test_sk_p2 and test_sk_c
+build them (SkOut with post, SkSplit, SkTopk, SkEpFfn, SkMoeTail), then, with no program run: (1) the CB indices every
+core would need with the probes' maps (B's 62 on the hub core plus C's 30: over 64, the question); (2) a re-indexing by
+class, each phase's CBs given indices other phases' CBs of the same (format, page) hold on the same cores (one class an
+index a core, as the pool requires), and the composer's pool on the re-indexed specs: the regions, the L1 a core, the
+indices a core; (3) the program semaphore ids a core under a five-window plan with the connection cores' three. Opens the
+devices (the pieces allocate their outputs); runs no kernel."""
+import json
+import os
+from collections import defaultdict
+from types import SimpleNamespace
+
+import pytest
+import torch
+from loguru import logger
+
+import ttnn
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41_flash_config import DeepSeekV41FlashConfig as C
+from models.demos.deepseek_v3_d_p.tests.v41.galaxy_meshes import galaxy_meshes
+from models.demos.deepseek_v3_d_p.tests.v41.test_sk_c import EPC, GROWS, INTER, K, NTRIPLE, ROWS_D, TAIL_MAP
+from models.demos.deepseek_v3_d_p.tests.v41.test_sk_c import E as E_C
+from models.demos.deepseek_v3_d_p.tests.v41.test_sk_c import H as H_C
+from models.demos.deepseek_v3_d_p.tests.v41.test_sk_p2 import GROUPS, HIDDEN, IN_PER_GROUP, OUT_HUB, OUT_MAP, RANK, TOPK_MAP
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
+from models.demos.deepseek_v3_d_p.tt.v41 import sk_phase
+from models.demos.deepseek_v3_d_p.tt.v41.expert_replica import ReplicaPlan
+from models.demos.deepseek_v3_d_p.tt.v41.mhc import _V41Site, mhc_config
+from models.demos.deepseek_v3_d_p.tt.v41.sk_attn import SkOut, _column_copy
+from models.demos.deepseek_v3_d_p.tt.v41.sk_ep import SkEpFfn
+from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import SkSplit
+from models.demos.deepseek_v3_d_p.tt.v41.sk_moe import SK_MOE, SkMoeTail, SkTopk
+
+# the five windows of a layer's B then C, 16 ids a core: SkOut [0, 5), the split [5, 8), the router [8, 14), the FFN [0, 7)
+# (two phases after SkOut: zeroed), the tail [7, 14) (two after the router: zeroed), the barrier 14 and 15; the loop's
+# wrap-around (the tail then the next layer's SkOut, [7, 14) then [0, 5)) is disjoint
+WINDOWS = {"out": 0, "split": 5, "router": 8, "ffn": 0, "tail": 7}
+SEM_BAR = 14
+NAMES = ["out", "split", "router", "ffn", "tail"]
+
+
+def _cores(crs) -> frozenset:
+    return frozenset(sk_phase._cores_of(crs))
+
+
+def _reindex(specs_by_phase: list) -> tuple:
+    """a class-based re-indexing: phase by phase, CB by CB (largest first), an index already used on these cores by an
+    earlier phase's CB of the same class, else the lowest index unused on these cores; one class an index a core"""
+    used = defaultdict(dict)  # core -> index -> (phase, class)
+    maps = []  # a phase: {old index: new index}
+    for k, specs in enumerate(specs_by_phase):
+        m = {}
+        for s in sorted(specs, key=lambda s: -s["total"]):
+            cores = _cores(s["cores"])
+            for old, f, pg in zip(s["idx"], s["fmt"], s["page"]):
+                if old in m:
+                    continue
+                cls = (str(f), int(pg))
+                pick = None
+                for i in range(64):  # reuse first: an index every one of these cores holds for this class, by another phase
+                    ok, seen = True, False
+                    for c in cores:
+                        e = used[c].get(i)
+                        if e is None:
+                            continue
+                        seen = True
+                        if e[0] == k or e[1] != cls:
+                            ok = False
+                            break
+                    if ok and seen:
+                        pick = i
+                        break
+                if pick is None:
+                    for i in range(64):
+                        if all(i not in used[c] for c in cores):
+                            pick = i
+                            break
+                assert pick is not None, ("no index free for", k, old, cls)
+                for c in cores:
+                    used[c][pick] = (k, cls)
+                m[old] = pick
+        maps.append(m)
+    per_core = {c: len(v) for c, v in used.items()}
+    return maps, per_core
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("mesh_device, device_params", galaxy_meshes(trace_region_size=64 * 1024 * 1024), indirect=True)
+def test_sk_budget_bc(mesh_device, device_params):
+    os.environ.setdefault("V41_EP_FFN_NOC", "split")
+    sub = mesh_device.create_submesh(ttnn.MeshShape(2, 4), ttnn.MeshCoordinate(0, 0))
+    sp, tp = tuple(sub.shape)
+    assert {"tail", "ep", "epx", "xs", "pre", "gate", "shared"} <= SK_MOE, sorted(SK_MOE)
+    rep = ttnn.ReplicateTensorToMesh(sub)
+    dev = lambda t, dt, layout, mapper: ttnn.from_torch(t, device=sub, dtype=dt, layout=layout, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=mapper)  # noqa: E731
+    # --- B's pieces, test_sk_p2's builders
+    torch.manual_seed(309)
+    W = 4 * HIDDEN // tp
+    shard = lambda dim: ttnn.ShardTensor2dMesh(sub, (sp, tp), dims=(None, dim))  # noqa: E731
+    wo_a = ttnn.from_torch(torch.randn(1, GROUPS, IN_PER_GROUP, RANK) / IN_PER_GROUP**0.5, device=sub, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, mesh_mapper=shard(1))
+    wo_b = ttnn.from_torch(torch.randn(1, 1, GROUPS * RANK, HIDDEN) / (GROUPS * RANK) ** 0.5, device=sub, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, mesh_mapper=shard(2))
+    sko = SkOut(_column_copy(wo_a, sub), _column_copy(wo_b, sub), sub, tp=tp, hub_index=OUT_HUB)
+    put = lambda t: ttnn.from_torch(t, device=sub, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensor2dMesh(sub, (sp, tp), dims=(0, 1)))  # noqa: E731
+    g = torch.Generator().manual_seed(1)
+    o = ttnn.from_torch(torch.randn(1, GROUPS, 32, IN_PER_GROUP, generator=g).to(torch.bfloat16), device=sub, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=shard(1), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    post = (put(torch.randn(sp, tp, 32, W, generator=g)), put(torch.rand(sp, tp, 32, 4, generator=g) * 2), put(torch.rand(sp, tp, 32, 16, generator=g)))
+    cfg = mhc_config(C)
+    torch.manual_seed(5)
+    mix = (2 + cfg.n) * cfg.n
+    fn = torch.randn(mix, cfg.n * cfg.dim) * (cfg.n * cfg.dim) ** -0.5
+    base, scale = torch.randn(mix) * 0.1, torch.tensor([1.0, 1.0, 1.0])
+    site = _V41Site(sub, cfg, fn, base, scale, tp_axis=1, topology=per_axis_topology()[1])
+    width = cfg.n * cfg.dim // tp
+    C_ = width // cfg.n
+    gamma = (1.0 + 0.1 * torch.randn(C_ * tp)).bfloat16().float()
+    skn = SkSplit(site, sfpu=True, norm=(gamma, 1e-6), qdq=True, out_rows=64)
+    pre = ttnn.from_torch((torch.rand(sp * 32, cfg.n, generator=g) + 0.05).view(1, 1, sp * 32, cfg.n), device=sub, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+                          memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensor2dMesh(sub, (sp, tp), dims=(2, None)))
+    rows, E, real, Kr, inter = 64, 384, 16, 6, 2304
+    hidden = C_ * tp
+    g7 = torch.Generator().manual_seed(7)
+    bias = dev((torch.randn(E, generator=g7) * 0.05).repeat(rows, 1), ttnn.bfloat16, ttnn.TILE_LAYOUT, rep)
+    w_gate = dev((torch.randn(hidden, E, generator=g7) * 0.02).to(torch.bfloat16), ttnn.bfloat16, ttnn.TILE_LAYOUT, ttnn.ShardTensor2dMesh(sub, (sp, tp), dims=(None, 0)))
+    wg = dev(torch.randn(hidden, inter, generator=g7) * 0.02, ttnn.bfloat8_b, ttnn.TILE_LAYOUT, ttnn.ShardTensor2dMesh(sub, (sp, tp), dims=(None, 1)))
+    wu = dev(torch.randn(hidden, inter, generator=g7) * 0.02, ttnn.bfloat8_b, ttnn.TILE_LAYOUT, ttnn.ShardTensor2dMesh(sub, (sp, tp), dims=(None, 1)))
+    wd = dev(torch.randn(inter, hidden, generator=g7) * 0.02, ttnn.bfloat8_b, ttnn.TILE_LAYOUT, ttnn.ShardTensor2dMesh(sub, (sp, tp), dims=(None, 0)))
+    cols = tuple(_column_copy(w, sub) for w in (wg, wu, wd))
+    gcfg = SimpleNamespace(n_expert_groups=1, n_limited_groups=1, score_func="sqrtsoftplus", n_routed_experts=E, n_activated_experts=Kr, route_scale=1.5)
+    gate = SimpleNamespace(config=gcfg, mesh_device=sub, bias=bias, weight=w_gate)
+    pad = dev(torch.tensor([[real, 0]] * sp, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, ttnn.ShardTensor2dMesh(sub, (sp, tp), dims=(0, None)))
+    plan = ReplicaPlan(3, "partner12")
+    gm = torch.Generator().manual_seed(11)
+    mask_rows = torch.where(torch.rand(tp, plan.EV, generator=gm) < 0.25, torch.arange(plan.EV).repeat(tp, 1), -1)
+    mask = dev(mask_rows.to(torch.int32), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT, ttnn.ShardTensor2dMesh(sub, (sp, tp), dims=(None, 0)))
+    table = dev(plan.table(), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT, rep)
+    route = SimpleNamespace(fused=True, _mask=mask, _table=table, _plan=plan)
+    os.environ["V41_SK_GATE_KS"] = "2"
+    skt = SkTopk(gate, route=route, fold=True, shared=cols)
+    po = sko._pieces(o, post, cb_map=OUT_MAP, sem_base=WINDOWS["out"])
+    ps = skn._pieces(po.outputs[1], pre, sem_base=WINDOWS["split"])
+    skt.pending_xq = ps.outputs[4]
+    pt = skt._pieces(ps.outputs[3], pad, cb_map=TOPK_MAP, sem_base=WINDOWS["router"])
+    # --- C's pieces, test_sk_c's builders
+    shard_c = ttnn.ShardTensor2dMesh(sub, (sp, tp), dims=(0, 1))
+    gw = torch.Generator().manual_seed(344)
+    triples = []
+    for _ in range(NTRIPLE):
+        g_ = dev(torch.randn(1, 1, H_C, INTER, generator=gw) * 0.02, ttnn.bfloat4_b, ttnn.TILE_LAYOUT, rep)
+        u_ = dev(torch.randn(1, 1, H_C, INTER, generator=gw) * 0.02, ttnn.bfloat4_b, ttnn.TILE_LAYOUT, rep)
+        d_ = dev(torch.randn(1, 1, INTER, H_C, generator=gw) * 0.02, ttnn.bfloat4_b, ttnn.TILE_LAYOUT, rep)
+        triples.append((g_, u_, d_))
+    tab = torch.zeros(sp, tp, 1, EPC, dtype=torch.int32)
+    for r in range(sp):
+        for c in range(tp):
+            tab[r, c, 0] = torch.arange(EPC) + (r * tp + c) * EPC
+    etable = dev(tab, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, shard_c)
+    routed = SimpleNamespace(gate_projs=[triples[l % NTRIPLE][0] for l in range(EPC)], up_projs=[triples[l % NTRIPLE][1] for l in range(EPC)],
+                             down_projs=[triples[l % NTRIPLE][2] for l in range(EPC)], global_expert_idx_table=etable, experts_per_chip=EPC)
+    ffn = SkEpFfn(routed, sub, H_C, EPC, E_C, ROWS_D, stationary=(sp, GROWS))
+    tail = SkMoeTail(sub, tp, H_C)
+    x_rm = dev(torch.zeros(ROWS_D, H_C), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, rep)
+    region = dev(torch.zeros(sp, tp, 1, E_C, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, shard_c)
+    L = 16
+    gc = torch.Generator().manual_seed(21)
+    ids = torch.full((sp, tp, GROWS, K), E_C, dtype=torch.int32)
+    wts = torch.zeros(sp, tp, GROWS, K)
+    for r in range(sp):
+        for c in range(tp):
+            for t_ in range(L):
+                e = torch.randperm(E_C, generator=gc)[:K]
+                ids[r, c, t_] = e
+                ids[r, c, 32 + t_] = e
+                wv = torch.rand(K, generator=gc) * 0.9 + 0.1
+                wts[r, c, t_] = wv
+                wts[r, c, 32 + t_] = wv
+    gat = torch.zeros(sp, tp, sp * GROWS, K, dtype=torch.int32)
+    wg_ = torch.zeros(sp, tp, sp * GROWS, K)
+    cnt = torch.zeros(sp, tp, 1, E_C, dtype=torch.int32)
+    for c in range(tp):
+        col_ids = torch.cat([ids[h, c] for h in range(sp)], 0)
+        col_w = torch.cat([wts[h, c] for h in range(sp)], 0)
+        counts = torch.bincount(col_ids[col_ids < E_C].flatten(), minlength=E_C + 1)[:E_C]
+        for r in range(sp):
+            gat[r, c] = col_ids
+            wg_[r, c] = col_w
+            cnt[r, c, 0] = counts
+    xg_t = torch.zeros(sp, tp, 2 * 32, H_C)
+    xg_t[:, :, :L] = torch.randn(sp, tp, L, H_C, generator=gc)
+    WC = 4 * H_C // tp
+    t = {"gathered": dev(gat, ttnn.uint16, ttnn.TILE_LAYOUT, shard_c), "wg": dev(wg_, ttnn.bfloat16, ttnn.TILE_LAYOUT, shard_c),
+         "counts": dev(cnt, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, shard_c), "xg": dev(xg_t, ttnn.bfloat16, ttnn.TILE_LAYOUT, shard_c),
+         "shared": dev(torch.randn(sp, tp, 32, H_C, generator=gc), ttnn.bfloat16, ttnn.TILE_LAYOUT, shard_c),
+         "res": dev(torch.randn(sp, tp, 32, WC, generator=gc), ttnn.float32, ttnn.TILE_LAYOUT, shard_c),
+         "pst": dev(torch.rand(sp, tp, 32, 4, generator=gc) * 2, ttnn.float32, ttnn.TILE_LAYOUT, shard_c),
+         "cmb": dev(torch.rand(sp, tp, 32, 16, generator=gc), ttnn.float32, ttnn.TILE_LAYOUT, shard_c)}
+    pf = ffn._pieces(x_rm, t["counts"], region, t["gathered"], t["wg"], t["xg"], sem_base=WINDOWS["ffn"], hub_role=True, sparse_sems=True)
+    ptl = tail._pieces(pf.outputs[0], pf.outputs[0], t["gathered"], pf.outputs[0], t["shared"], post=(t["res"], t["pst"], t["cmb"]), ep=(pf.outputs[0], t["gathered"], E_C),
+                       cb_map=TAIL_MAP, sem_base=WINDOWS["tail"], hub_role=True, sparse_sems=True)
+    pieces = [po, ps, pt, pf, ptl]
+    result = {"mesh": [sp, tp], "windows": WINDOWS, "sem_bar": SEM_BAR}
+    # --- (1) the indices a core with the probes' maps
+    demand = defaultdict(set)
+    classes_per_core = defaultdict(lambda: defaultdict(set))
+    for k, p in enumerate(pieces):
+        for s in p.cb_specs:
+            for c in _cores(s["cores"]):
+                for i, f, pg in zip(s["idx"], s["fmt"], s["page"]):
+                    demand[c].add(i)
+                    classes_per_core[c][(str(f), int(pg))].add((k, i))
+    worst = max(demand.items(), key=lambda kv: len(kv[1]))
+    result["indices_probe_maps"] = {"max_a_core": len(worst[1]), "worst_core": list(worst[0]), "cores_over_64": sum(1 for v in demand.values() if len(v) > 64),
+                                    "a_phase": [sorted({i for s in p.cb_specs for i in s["idx"]}) for p in pieces]}
+    result["classes_worst_core"] = {f"{f} {pg}": len(v) for (f, pg), v in sorted(classes_per_core[worst[0]].items(), key=lambda kv: -len(kv[1]))}
+    logger.info(f"V41_SK_BUDGET_BC indices with the probes' maps: {json.dumps(result['indices_probe_maps'])}; classes on the worst core {json.dumps(result['classes_worst_core'])}")
+    # --- (2) the re-indexing by class and the pool on it
+    specs_by_phase = [list(p.cb_specs) for p in pieces]
+    maps, per_core = _reindex(specs_by_phase)
+    result["reindex"] = {"max_indices_a_core": max(per_core.values()), "maps": [{str(a): b for a, b in m.items()} for m in maps]}
+    logger.info(f"V41_SK_BUDGET_BC re-indexed by class: max {max(per_core.values())} indices a core; maps {json.dumps(result['reindex']['maps'])}")
+    fakes = []
+    for k, p in enumerate(pieces):
+        specs = []
+        for s in p.cb_specs:
+            specs.append(dict(s, idx=[maps[k][i] for i in s["idx"]]))
+        fakes.append(SimpleNamespace(cb_specs=specs, aliases=getattr(p, "aliases", [])))
+    try:
+        cbs, regions, pc = sk_phase.pool_cbs(fakes)
+        bytes_a_core = {}
+        for c in pc:
+            bytes_a_core[str(c)] = sum(r["size"] for r in regions if c in r["cores"])
+        w = max(bytes_a_core.items(), key=lambda kv: kv[1])
+        result["pool_bc"] = {"regions": len(regions), "bytes_total": sum(r["size"] for r in regions), "worst_core": w[0], "worst_bytes": w[1],
+                             "max_indices_a_core": max(len(v) for v in pc.values()),
+                             "region_list": [{"size": r["size"], "cores": len(r["cores"]), "idx": sorted(r["classes"]), "phases": sorted(r["members"])} for r in regions]}
+        logger.info(f"V41_SK_BUDGET_BC pool: {len(regions)} regions, {result['pool_bc']['bytes_total']} B in all, worst core {w[0]} {w[1]} B, "
+                    f"max {result['pool_bc']['max_indices_a_core']} indices a core; regions {result['pool_bc']['region_list']}")
+    except AssertionError as e:  # noqa: BLE001
+        result["pool_bc"] = {"error": str(e)[:400]}
+        logger.info(f"V41_SK_BUDGET_BC pool refused: {str(e)[:400]}")
+    # the pool of B alone and of C alone on the same framework, for the comparison
+    for name, sel in (("b", [0, 1, 2]), ("c", [3, 4])):
+        cbs_, regs_, pc_ = sk_phase.pool_cbs([pieces[k] for k in sel])
+        bac = {str(c): sum(r["size"] for r in regs_ if c in r["cores"]) for c in pc_}
+        w = max(bac.items(), key=lambda kv: kv[1])
+        result[f"pool_{name}"] = {"regions": len(regs_), "bytes_total": sum(r["size"] for r in regs_), "worst_core": w[0], "worst_bytes": w[1], "max_indices_a_core": max(len(v) for v in pc_.values())}
+    # --- (3) the semaphore ids a core under the windows, plus three a connection core
+    ids_per_core = defaultdict(set)
+    conn_cores = defaultdict(set)
+    for k, p in enumerate(pieces):
+        for s, cores in sk_phase._sem_descs(p):
+            for c in _cores(cores):
+                ids_per_core[c].add(s)
+        for r in range(sp):
+            for col in range(tp):
+                for role, risc, core, link, dirs, index_word in sk_phase._connections(p, r, col):
+                    conn_cores[(core.x, core.y)].add((k, risc, link))
+    for c in ids_per_core:
+        ids_per_core[c].update({SEM_BAR, SEM_BAR + 1})
+    need = {c: len(v) + 3 * len({(risc, link) for _, risc, link in conn_cores.get(c, ())}) for c, v in ids_per_core.items()}
+    w = max(need.items(), key=lambda kv: kv[1])
+    result["semaphores"] = {"max_ids_a_core_with_connections": w[1], "worst_core": list(w[0]), "cores_over_16": sum(1 for v in need.values() if v > 16),
+                            "connection_cores": {str(c): sorted(v) for c, v in conn_cores.items()},
+                            "ids_on_worst": sorted(ids_per_core[w[0]])}
+    logger.info(f"V41_SK_BUDGET_BC semaphores: {json.dumps(result['semaphores'])}")
+    logger.info(f"V41_SK_RESULT {json.dumps(result)}")
+    out = os.environ.get("V41_SK_OUT")
+    if out:
+        with open(out, "w") as f:
+            json.dump(result, f, indent=1)
