@@ -216,9 +216,31 @@ def test_sk_phase(mesh_device, device_params):
             note(f, f"phase{k}_q_segment_vs_record_qdq", differ(q_seg, q_host))
             vals = []
             for ci, (pa, pb, ph, pr) in enumerate(zip(chips(q_ref), chips(q_seg), chips(h_ref), chips(q_host))):
+                width = int(pa.numel() // 32)
                 for idx in (pa != pb).nonzero().flatten().tolist()[:4]:
-                    vals.append({"chip": ci, "idx": idx, "row": idx // int(pa.numel() // 32), "col": idx % int(pa.numel() // 32),
-                                 "h": float(ph[idx]), "q_standalone": float(pa[idx]), "q_segment": float(pb[idx]), "q_record": float(pr[idx])})
+                    row, col = idx // width, idx % width
+                    g0 = (col // 32) * 32  # the QDQ group: the 32 columns of this tile row
+                    grp_h = ph.view(32, width)[row, g0 : g0 + 32]
+                    grp_a, grp_b = pa.view(32, width)[row, g0 : g0 + 32], pb.view(32, width)[row, g0 : g0 + 32]
+                    amax = float(grp_h.abs().max())
+                    # the kernel's scale rule (qdq_pow2_scale<8, 0x600000, (-22 + 127) << 23>): 2^(e - 8), one more if the
+                    # mantissa is over 1.75, floored at 2^-22
+                    import struct
+                    bits = struct.unpack("<I", struct.pack("<f", amax))[0]
+                    e = ((bits >> 23) & 0xFF) - 127
+                    sc = e - 8 + (1 if (bits & 0x7FFFFF) > 0x600000 else 0)
+                    sc = max(sc, -22)
+                    # the grid each arm used: the smallest power of two dividing every nonzero q of the group
+                    def grid(t):
+                        nz = [abs(float(v)) for v in t if float(v) != 0.0]
+                        if not nz:
+                            return None
+                        import math
+                        return min(math.frexp(v)[1] - 1 for v in nz)
+                    vals.append({"chip": ci, "idx": idx, "row": row, "col": col, "h": float(ph[idx]), "q_standalone": float(pa[idx]),
+                                 "q_segment": float(pb[idx]), "q_record": float(pr[idx]), "group_amax": amax, "kernel_scale_log2": sc,
+                                 "group_words_differ": int((grp_a != grp_b).sum()), "group_min_exp_standalone": grid(grp_a),
+                                 "group_min_exp_segment": grid(grp_b), "group_h": [round(float(v), 9) for v in grp_h]})
             note(f, f"phase{k}_words", vals[:8])
             ttnn.deallocate(q_host)
         for t in [t for o in refs + outs for t in o]:
