@@ -117,18 +117,23 @@ def pool_cbs(pieces: list, max_indices: int = 64) -> list:
     for k, p in enumerate(pieces):
         for s in p.cb_specs:
             specs.append((k, s, _cores_of(s["cores"])))
-    # an index's class, consistent across phases
-    klass, idx_cores = {}, {}
+    # an index's class, consistent across the phases ON THE CORES THEY SHARE: the same index on disjoint cores (the
+    # router's and the shared rows' in P1, the split's and the shared rows' in P2) is another CB in another L1
+    uses = {}  # index -> [(class, cores)]
+    per_core = {}
     for k, s, cores in specs:
         for i, f, pg in zip(s["idx"], s["fmt"], s["page"]):
-            if i in klass:
-                assert klass[i] == (f, pg), (i, klass[i], (f, pg), "one class an index across the phases")
-            klass[i] = (f, pg)
-            idx_cores.setdefault(i, set()).update(cores)
-    per_core = {}
-    for i, cs in idx_cores.items():
-        for c in cs:
-            per_core.setdefault(c, set()).add(i)
+            for kl, cs in uses.get(i, []):
+                assert kl == (f, pg) or not (cs & cores), (i, kl, (f, pg), "one class an index on the cores it shares")
+            uses.setdefault(i, []).append(((f, pg), cores))
+            for c in cores:
+                per_core.setdefault(c, set()).add(i)
+
+    def klass_of(i, cores):
+        for kl, cs in uses[i]:
+            if cs & cores:
+                return kl
+        raise KeyError(i)
     worst = max(per_core.items(), key=lambda kv: len(kv[1])) if per_core else (None, set())
     assert len(worst[1]) <= max_indices, (worst[0], len(worst[1]), sorted(worst[1]), f"{max_indices} CB indices a core")
     # regions: {"size", "cores", "members": {phase: (idx tuple)}, "idx": set}
@@ -140,9 +145,9 @@ def pool_cbs(pieces: list, max_indices: int = 64) -> list:
     for k in order:
         for s, cores in sorted(by_phase[k], key=lambda t: -t[0]["total"]):
             idx = tuple(s["idx"])
-            pages = [klass[i][1] for i in idx]
-            home = [r for r in regions if any(i in r["idx"] for i in idx)]
-            if home:  # the index is placed already (another phase): the same region
+            pages = [klass_of(i, cores)[1] for i in idx]
+            home = [r for r in regions if any(i in r["idx"] for i in idx) and (r["cores"] & cores)]
+            if home:  # the index is placed already (another phase, on cores in common): the same region
                 assert len(home) == 1, (idx, "an index in two regions")
                 r = home[0]
                 assert k not in r["members"], (idx, k, "two of one phase's CBs on one region")
@@ -162,7 +167,7 @@ def pool_cbs(pieces: list, max_indices: int = 64) -> list:
             r["size"] = -(-size // r["lcm"]) * r["lcm"]
     out = []
     for r in regions:
-        fds = [ttnn.CBFormatDescriptor(buffer_index=i, data_format=klass[i][0], page_size=klass[i][1]) for i in sorted(r["idx"])]
+        fds = [ttnn.CBFormatDescriptor(buffer_index=i, data_format=klass_of(i, r["cores"])[0], page_size=klass_of(i, r["cores"])[1]) for i in sorted(r["idx"])]
         out.append(ttnn.CBDescriptor(total_size=r["size"], core_ranges=_rect_set(sorted(r["cores"])), format_descriptors=fds))
     return out, regions, per_core
 
