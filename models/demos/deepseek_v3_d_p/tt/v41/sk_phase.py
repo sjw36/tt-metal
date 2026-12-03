@@ -145,7 +145,11 @@ def pool_cbs(pieces: list, max_indices: int = 64):
     order = sorted(by_phase, key=lambda k: -sum(s["total"] for s, _ in by_phase[k]))
 
     def homes(s, cores):
-        return [r for r in regions if any(i in r["classes"] and (r["idx_cores"][i] & cores) for i in s["idx"])]
+        # an index placed already is this CB's home where the cores meet (one CB there) and also where they do not
+        # but the class is the same (the index means the same CB on every core of the region, so the region may
+        # grow to the newcomer's cores at no cost; one probe: the router's gx named onto the hub's send stayed out)
+        classes = dict(zip(s["idx"], zip(s["fmt"], s["page"])))
+        return [r for r in regions if any(i in r["classes"] and ((r["idx_cores"][i] & cores) or r["classes"][i] == classes[i]) for i in s["idx"])]
 
     def rounded(size, lcm):
         return -(-size // lcm) * lcm

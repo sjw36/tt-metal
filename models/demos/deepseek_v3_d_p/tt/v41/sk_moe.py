@@ -1012,13 +1012,15 @@ class SkTopk:
             f = ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=page)
             return ttnn.CBDescriptor(total_size=pages * page, core_ranges=self.cores, format_descriptors=[f])
 
+        # stage, tiles and route are scratch areas the dm kernel addresses by get_write_ptr alone (no push, pop
+        # or wait), so their page is 64 B, which lets a pool share their region with any CB; the bytes are the same
         cbs = [
             cb(cb_l, ttnn.bfloat16, X_TILE),
             cb(cb_bias, ttnn.bfloat16, X_TILE),
             cb(cb_u, ttnn.float32, F_TILE),
             cb(cb_b, ttnn.float32, F_TILE),
-            cb(cb_stage, ttnn.uint32, 32 * 64),
-            cb(cb_tiles, ttnn.uint32, 2 * X_TILE + 64 + 512),
+            cb(cb_stage, ttnn.uint32, 64, 32),
+            cb(cb_tiles, ttnn.uint32, 64, (2 * X_TILE + 64 + 512) // 64),
         ]
         if self.rmout:
             cbs.append(cb(cb_vrm, ttnn.uint16, 64 * rows))
@@ -1040,7 +1042,8 @@ class SkTopk:
         route_bytes += (mask_bytes + 63) // 64 * 64 + p.E * 4 + (p.E + 63) // 64 * 64 + 3 * self.EV * 4
         if self.wgx:  # the weight tiles' area (aligned) after the route's
             route_bytes += 64 + 2 * (rows // _TILE) * X_TILE
-        cbs.append(cb(cb_route, ttnn.uint32, route_bytes))
+        assert route_bytes % 64 == 0, route_bytes
+        cbs.append(cb(cb_route, ttnn.uint32, 64, route_bytes // 64))
         roles = {"router": {"cores": self.cores,
                             "reader": ("sk_topk_dm", ct_dm, ttnn.ReaderConfigDescriptor()),
                             "writer": ("sk_topk_sig", ct_sig, ttnn.WriterConfigDescriptor()),

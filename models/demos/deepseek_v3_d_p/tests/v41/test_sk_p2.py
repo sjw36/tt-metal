@@ -36,15 +36,16 @@ OUT_HUB = 58  # (10, 4): idle in the P1 layout
 # split there) on SkOut's indices where the class matches, else fresh. 64 of 64 on a K-split core.
 OUT_MAP = {0: 37, 1: 38, 2: 39, 3: 40, 4: 41, 5: 42, 6: 43, 7: 44, 8: 45, 9: 46, 10: 47, 11: 48, 12: 49, 13: 50,
            16: 51, 17: 52, 18: 53, 19: 54, 20: 55, 21: 25, 22: 56, 23: 57}
-# the router's CBs named onto SkOut indices of the same class AND of a size that holds them (a named join grows the
-# region otherwise): gx, gw (40 KB) on send / recv (240), grecvh (96) on xb (128), gsend (24) on x (256),
-# gsum (8) on sum (8), cb_l, bias, gc (2) on scaler, abs, scale (2); u, b (fp32 4 KB) on the split's 17, 18; ghdr on
-# 25; gp, grecv (fp32, an unpack mode), stage, tiles, route, vrm fresh at 58..63 (the odd pages open their own regions)
-TOPK_MAP = {7: 54, 8: 55, 14: 39, 13: 37, 12: 40, 0: 41, 1: 42, 11: 43, 2: 17, 3: 18, 15: 25, 9: 58, 10: 59, 4: 60, 5: 61, 6: 62, 27: 63}
-# the shared rows (no split, no router there): sx (80 KB) on x, sw (130, bfp8) on w, sact (36) on xb, sp (8) on csrc,
-# xrecv (320, the x hub) fresh (its own region, which others may join), sdw (bfp8), srecv (fp32, a mode), shdr, sacto,
-# sout, sgu fresh at 58..63 on these cores (the router's 58..63 are on other cores)
-TOPK_MAP.update({16: 37, 17: 38, 20: 39, 23: 50, 21: 58, 18: 59, 19: 60, 22: 61, 24: 62, 25: 63, 26: 44})
+# the router's and the shared rows' CBs named onto SkOut indices of the same class and of a size that holds them (a
+# named join grows a region otherwise; the same class on other cores joins too), one router and one
+# shared-row CB a region at most: grecvh (96 KB) on send 54, gx (40) on xb 39, gw (40) on x 37, gsend (24) on sum 40,
+# gsum (8) on y 53, cb_l / bias / gc on scaler, abs, scale; u, b (fp32) on the split's 17, 18; ghdr on hdr 25; gp,
+# grecv (fp32, an unpack mode), stage, tiles, route (64-byte pages), vrm fresh at 58..63. The shared rows: xrecv
+# (320, the x hub) on x 37, sw (130, bfp8) on w 38, sx (80) on xb 39, sact (36) on sum 40, srecv (64, a mode) on coef
+# 49 (SkOut's mode is the same), sp on csrc 50, sacto on bo 52, sout, sgu on sbc, nn, shdr on hdr 25; sdw (59, bfp8,
+# no second bfp8 index) fresh at 61, which only a region clear of the router's cores can take (recv 55 is kept so).
+TOPK_MAP = {14: 54, 7: 39, 8: 37, 13: 40, 12: 53, 0: 41, 1: 42, 11: 43, 2: 17, 3: 18, 15: 25, 9: 58, 10: 59, 4: 60, 5: 61, 6: 62, 27: 63}
+TOPK_MAP.update({21: 37, 17: 38, 16: 39, 20: 40, 19: 49, 23: 50, 24: 52, 25: 44, 26: 45, 22: 25, 18: 61})
 SEM_OUT, SEM_SPLIT, SEM_TOPK, SEM_BAR = 0, 6, 0, 9  # the router window [0, 6) is SkOut [0, 5) widened (two phases apart: zeroed); the split at [6, 9); the connections need three ids a core
 
 
