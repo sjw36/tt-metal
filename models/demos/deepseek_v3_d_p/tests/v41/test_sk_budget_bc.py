@@ -244,6 +244,26 @@ def test_sk_budget_bc(mesh_device, device_params):
         bac = {str(c): sum(r["size"] for r in regs_ if c in r["cores"]) for c in pc_}
         w = max(bac.items(), key=lambda kv: kv[1])
         result[f"pool_{name}"] = {"regions": len(regs_), "bytes_total": sum(r["size"] for r in regs_), "worst_core": w[0], "worst_bytes": w[1], "max_indices_a_core": max(len(v) for v in pc_.values())}
+    # --- (2b) the arena bound: on each core, the phases' CBs ranked by size; slot i holds every phase's i-th largest, sized
+    # by the largest of them; the core's L1 is the sum over slots (what a placement by rank reaches, the pool's greedy
+    # least-cost join being what it is); the indices: one an (slot, class) pair present in the slot, plus the pairs
+    arena = {}
+    for c in demand:
+        per_phase = []
+        for k, p in enumerate(pieces):
+            sizes = sorted([(int(sp_["total"]), (str(sp_["fmt"][0]), int(sp_["page"][0])), len(sp_["idx"])) for sp_ in p.cb_specs if c in _cores(sp_["cores"])], reverse=True)
+            per_phase.append(sizes)
+        depth = max(len(v) for v in per_phase)
+        slots, idx = [], 0
+        for i in range(depth):
+            members = [v[i] for v in per_phase if i < len(v)]
+            slots.append(max(m[0] for m in members))
+            idx += len({(m[1], m[2]) for m in members}) + sum(m[2] - 1 for m in {(m[1], m[2]): m for m in members}.values())
+        arena[c] = {"bytes": sum(slots), "slots": depth, "indices": idx, "largest_slots": slots[:6]}
+    w = max(arena.items(), key=lambda kv: kv[1]["bytes"])
+    result["arena_bound"] = {"worst_core": list(w[0]), **w[1], "max_indices_a_core": max(v["indices"] for v in arena.values()),
+                            "cores_over_l1": sum(1 for v in arena.values() if v["bytes"] > 1572864 - 110 * 1024)}
+    logger.info(f"V41_SK_BUDGET_BC arena bound (a placement by rank): {json.dumps(result['arena_bound'])}")
     # --- (3) the semaphore ids a core under the windows, plus three a connection core
     ids_per_core = defaultdict(set)
     conn_cores = defaultdict(set)
