@@ -630,7 +630,7 @@ class SkOut:
         fmt_of = self._fmt_of = {}
 
         def cb(index, fmt, pages, page, cores=None):
-            fmt_of[index] = (fmt, page)
+            fmt_of[(index, str(cores or self.cores))] = (fmt, page)
             f = ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=page)
             return ttnn.CBDescriptor(total_size=pages * page, core_ranges=cores or self.cores, format_descriptors=[f])
 

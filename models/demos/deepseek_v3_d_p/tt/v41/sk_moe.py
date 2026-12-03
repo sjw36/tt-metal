@@ -884,7 +884,7 @@ class SkTopk:
         fmt_of = {}
 
         def cb(index, fmt, page, pages, cores):
-            fmt_of[index] = (fmt, page)
+            fmt_of[(index, str(cores))] = (fmt, page)
             f = ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=page)
             return ttnn.CBDescriptor(total_size=pages * page, core_ranges=cores, format_descriptors=[f])
 
@@ -1005,10 +1005,10 @@ class SkTopk:
         addrs = [logits.buffer_address(), bias.buffer_address(), weights.buffer_address(), indices.buffer_address()]
         addrs += [padding_config.buffer_address() if padding_config is not None else 0, out.x, out.y]
 
-        fmt_of = {}  # index -> (format, page) for the pool
+        fmt_of = {}  # (index, cores) -> (format, page) for the pool
 
         def cb(index, fmt, page, pages=1):
-            fmt_of[index] = (fmt, page)
+            fmt_of[(index, str(self.cores))] = (fmt, page)
             f = ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=page)
             return ttnn.CBDescriptor(total_size=pages * page, core_ranges=self.cores, format_descriptors=[f])
 

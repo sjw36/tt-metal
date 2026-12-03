@@ -143,7 +143,14 @@ def pool_cbs(pieces: list, max_indices: int = 64) -> list:
         by_phase.setdefault(k, []).append((s, cores))
     order = sorted(by_phase, key=lambda k: -sum(s["total"] for s, _ in by_phase[k]))
     for k in order:
-        for s, cores in sorted(by_phase[k], key=lambda t: -t[0]["total"]):
+        # the CBs whose index another phase placed already go first (they have no choice of region), then the rest
+        # largest first, so a free CB never takes a region a named one of the same phase needs
+        def has_home(t):
+            return any(any(i in r["idx"] for i in t[0]["idx"]) and (r["cores"] & t[1]) for r in regions)
+
+        named = [t for t in by_phase[k] if has_home(t)]
+        free_ = [t for t in by_phase[k] if not has_home(t)]
+        for s, cores in sorted(named, key=lambda t: -t[0]["total"]) + sorted(free_, key=lambda t: -t[0]["total"]):
             idx = tuple(s["idx"])
             pages = [klass_of(i, cores)[1] for i in idx]
             home = [r for r in regions if any(i in r["idx"] for i in idx) and (r["cores"] & cores)]
@@ -221,7 +228,8 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
         cbs, regions, per_core = pool_cbs(pieces)
         run_phases.last_pool = {"regions": len(regions), "bytes_total": sum(r["size"] for r in regions),
                                 "max_indices_a_core": max(len(v) for v in per_core.values()),
-                                "bytes_a_core": {}}
+                                "bytes_a_core": {},
+                                "region_list": [{"size": r["size"], "cores": len(r["cores"]), "members": {str(k): list(v) for k, v in r["members"].items()}} for r in regions]}
         for c in sorted(per_core):
             run_phases.last_pool["bytes_a_core"][str(c)] = sum(r["size"] for r in regions if c in r["cores"])
     else:
