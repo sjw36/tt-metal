@@ -366,7 +366,7 @@ class SkOut:
 
     def __init__(
         self, wo_a, wo_b, mesh_device, tp: int = 4, wob_late=None, fidelity=None, timers=False, wa_late=None,
-        links=None, nb_send=None,
+        links=None, nb_send=None, hub_index: int = 0,
     ):
         from models.demos.deepseek_v3_d_p.tt.v41.decode_dense import is_column_sharded
 
@@ -392,7 +392,12 @@ class SkOut:
         self.per_group = self.gx * (self.gy // self.G)
         assert self.per_group > self.NA, (self.per_group, self.NA)
         self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(self.gx - 1, self.gy - 1))])
-        self.hub = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
+        # the chip hub (wo_b's row, the reduce-scatter's send and receive areas, the fabric connections) is core
+        # ``hub_index`` (row-wise), 0 as the program stood; a segment puts it on a core no other phase uses (its L1)
+        self.hub_index = int(hub_index)
+        assert 0 <= self.hub_index < self.n_cores, (self.hub_index, self.n_cores)
+        self.hub_logical = ttnn.CoreCoord(self.hub_index % self.gx, self.hub_index // self.gx)
+        self.hub = ttnn.CoreRangeSet([ttnn.CoreRange(self.hub_logical, self.hub_logical)])
         noc = lambda x, y: mesh_device.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
         self.noc = [noc(i % self.gx, i // self.gx) for i in range(self.n_cores)]
         self.X_SENDERS = min(self.gx, self.KA)
@@ -408,14 +413,18 @@ class SkOut:
             # wo_b's columns on the cores with no wo_a column first, two each, then one each on the owners;
             # a core's two columns are more than NF apart, so at most one is a final column of this chip
             owner = lambda i: 1 <= i % self.per_group <= self.NA
-            free = [i for i in range(1, self.n_cores) if not owner(i)]
-            order = free + free + [i for i in range(1, self.n_cores) if owner(i)] * 2
+            others = [i for i in range(self.n_cores) if i != self.hub_index]  # the hub computes no wo_b column
+            free = [i for i in others if not owner(i)]
+            order = free + free + [i for i in others if owner(i)] * 2
             assert len(free) > self.NF and len(order) >= self.NB, (len(free), self.NF, len(order))
             self.bunits = [[] for _ in range(self.n_cores)]
             for j in range(self.NB):
                 self.bunits[order[j]].append(j)
         else:
-            self.bunits = [[]] + [[j for j in range(self.NB) if j % (self.n_cores - 1) == i - 1] for i in range(1, self.n_cores)]
+            others = [i for i in range(self.n_cores) if i != self.hub_index]
+            self.bunits = [[] for _ in range(self.n_cores)]
+            for rank, i in enumerate(others):
+                self.bunits[i] = [j for j in range(self.NB) if j % (self.n_cores - 1) == rank]
         self.ub_max = max(len(u) for u in self.bunits)
         self.RING = self.NBA + self.ub_max * self.NBB
         max_payload = int(ttnn.get_tt_fabric_max_payload_size_bytes())
@@ -498,7 +507,7 @@ class SkOut:
         ct_compute = [cb_x, cb_w, cb_xb, cb_sum, cb_scaler, cb_abs, cb_scale, cb_sbc, cb_nn, cb_t32, cb_a8, cb_bo, cb_y]
         ct_compute += [self.KA, self.KB, self.BLK, self.tp]
         ct_compute += [int(post is not None), cb_res, cb_coef, cb_h, cb_new]
-        h = self.noc[0]
+        h = self.noc[self.hub_index]
 
         cbs = self._cbs(post is not None)
         post_rd = [res.buffer_address(), pst.buffer_address(), cmb.buffer_address()] if post is not None else []
@@ -532,7 +541,7 @@ class SkOut:
                     fin = [j % self.NF for j in units if j // self.NF == pos]  # the final column this core owns
                     mn = self.noc[i]
                     rd[cx][cy] = (
-                        [o.buffer_address(), wa.buffer_address(), wb.buffer_address(), int(i == 0), int(local == 0)]
+                        [o.buffer_address(), wa.buffer_address(), wb.buffer_address(), int(i == self.hub_index), int(local == 0)]
                         + [h.x, h.y, ghub.x, ghub.y, r0.x, r0.y, r1.x, r1.y]
                         + list(self.noc_rect())
                         + [g, a_col, int(x_sender), x_first, x_count, pos, gready, grx, mn.x, mn.y]
@@ -569,13 +578,14 @@ class SkOut:
                 ]
                 sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=self.cores, initial_value=0) for s in range(5)]
                 prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
-                ref = prog.kernels[0].runtime_args[0][0]
+                hl = self.hub_logical
+                ref = prog.kernels[0].runtime_args[hl.x][hl.y]
                 for link in range(self.links):  # a connection manager a link
                     for nb_col, has in ((col + 1, pos + 1 < self.tp), (col - 1, pos > 0)):
                         ref.append(int(has))
                         if has:
                             nb, _, _ = self._node(r, nb_col)
-                            ref.extend(ttnn.setup_fabric_connection(me, nb, link, prog, ttnn.CoreCoord(0, 0)))
+                            ref.extend(ttnn.setup_fabric_connection(me, nb, link, prog, hl))
                 coord = ttnn.MeshCoordinate(r, col)
                 mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
         if post is not None:
