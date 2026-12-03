@@ -154,6 +154,29 @@ def test_sk_p2(mesh_device, device_params):
         return list(po.outputs) + list(ps.outputs) + list(pt.outputs[:3]) + list(pt.outputs[3]) + [u for u in pt.extra if u is not None]
 
     compare = lambda a, b: [words(p, q, f_of(n)) for n, p, q in zip(NAMES, a, b)]
+    only = os.environ.get("V41_SK_P2_ONLY")  # the hang's bisection: "out" (SkOut alone through the composer, hub 58), "outsplit"
+    if only:
+        o, post = out_inputs(0)
+        pre = pres(100)
+        y0, st0 = sko0(o, post=post)
+        if only == "out":
+            po = sko._pieces(o, post, cb_map=OUT_MAP, sem_base=SEM_OUT)
+            run_phases([po], "p2a", sub, sp, tp, skn._node, hub=sko.hub_logical, sem_bar=5)
+            got = list(po.outputs)
+            names = ["y", "streams"]
+            ref = [y0, st0]
+        else:
+            s_ = skn(st0, pre)
+            po = sko._pieces(o, post, cb_map=OUT_MAP, sem_base=SEM_OUT)
+            ps = skn._pieces(po.outputs[1], pre, sem_base=SEM_SPLIT)
+            run_phases([po, ps], "p2b", sub, sp, tp, skn._node, hub=ttnn.CoreCoord(0, 0), sem_bar=9)
+            got = list(po.outputs) + list(ps.outputs)
+            names = NAMES[:7]
+            ref = [y0, st0] + list(s_)
+        w = {n: words(a, b, f_of(n)) for n, a, b in zip(names, ref, got)}
+        logger.info(f"V41_SK_P2_ONLY {only}: words differing {w}; pool {getattr(run_phases, 'last_pool', {}).get('bytes_total')}")
+        assert all(v == 0 for v in w.values()), w
+        return
     for trial in range(trials):
         o, post = out_inputs(trial)
         pre = pres(100 + trial)
