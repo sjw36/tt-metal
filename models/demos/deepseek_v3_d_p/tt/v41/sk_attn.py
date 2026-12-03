@@ -132,6 +132,23 @@ class SkQKV:
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
             )
+        # the hub's receive area as a
+        # per-chip DRAM buffer, tp - 1 pages of a peer's slice (NF tiles) each, replicated so its address is the same on
+        # every chip (the peers' hubs write it through the fabric at this chip's address); one buffer a SkOut, so a layer's
+        # exchange never meets another layer's, and the next step's is a model step away. cb_recv leaves the CB set.
+        self.recv_dram = bool(recv_dram)
+        self.recv_buf = None
+        if self.recv_dram:
+            import torch
+
+            self.recv_buf = ttnn.from_torch(
+                torch.zeros(self.tp - 1, self.NF * X_TILE // 2, dtype=torch.bfloat16),
+                device=mesh_device,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+            )
         # one fidelity for the whole compute kernel: HiFi2 is DecodeDense's for the bf16 x bfp8 products, but it
         # truncates the norm's fp32 operands; HiFi4 by default (V41_SK_FIDELITY)
         self.fidelity = fidelity or os.environ.get("V41_SK_FIDELITY", "hifi4")
@@ -367,7 +384,7 @@ class SkOut:
        ``(p0 + p1) + (p2 + p3)`` by chip position in fp32, written bf16 to the output."""
 
     def __init__(
-        self, wo_a, wo_b, mesh_device, tp: int = 4, wob_late=None, fidelity=None, timers=False, wa_late=None,
+        self, wo_a, wo_b, mesh_device, tp: int = 4, wob_late=None, fidelity=None, timers=False, wa_late=None, recv_dram=False,
         links=None, nb_send=None, hub_index: int = 0,
     ):
         from models.demos.deepseek_v3_d_p.tt.v41.decode_dense import is_column_sharded
@@ -506,6 +523,9 @@ class SkOut:
         ct_reader += [int(post is not None), cb_res, cb_coef, cb_csrc, F_TILE]
         for t in post_t:
             ct_reader += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        # the DRAM receive area, appended after the post accessors (every earlier word keeps its place)
+        ct_reader += [int(self.recv_dram), self.recv_buf.buffer_address() if self.recv_dram else 0]
+        ct_reader += list(ttnn.TensorAccessorArgs(self.recv_buf if self.recv_dram else o).get_compile_time_args())
         ct_writer = [cb_a8, cb_bo, cb_y, cb_xb, cb_sum, cb_info, X_TILE, self.NA, self.NF, self.tp]
         ct_writer += list(ttnn.TensorAccessorArgs(y).get_compile_time_args())
         ct_writer += [int(post is not None), cb_new, F_TILE]
@@ -579,7 +599,7 @@ class SkOut:
                          "writer": ("sk_out_writer", ct_writer, ttnn.WriterConfigDescriptor()),
                          "compute": ("sk_out_compute", ct_compute, self.compute if post is None else self._post_compute(cb_res, cb_coef))}}
         sems = [(sem_base + s, self.cores) for s in range(5)]
-        io = [o, wa, wb] + ([res, pst, cmb] if post is not None else []) + [y] + ([streams] if streams is not None else [])
+        io = [o, wa, wb] + ([res, pst, cmb] if post is not None else []) + ([self.recv_buf] if self.recv_dram else []) + [y] + ([streams] if streams is not None else [])
         outputs = (y, streams) if post is not None else (y,)
         from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import cb_specs_of
 
@@ -591,7 +611,7 @@ class SkOut:
         hg = (self.hub_index // self.gx) // rows_per_group
         hub_local = self.hub_index - hg * self.per_group
         if not (1 <= hub_local <= self.NA) and hub_local >= X_SENDERS and not self.bunits[self.hub_index]:
-            pieces.aliases = [(cb_send, cb_w), (cb_recv, cb_x)]
+            pieces.aliases = [(cb_send, cb_w)] + ([] if self.recv_dram else [(cb_recv, cb_x)])
         return pieces
 
     def __call__(self, o, post=None, standalone=False):
@@ -667,9 +687,10 @@ class SkOut:
             cb(cb_bo, bf, 2, X_TILE),
             cb(cb_y, bf, 1, X_TILE),
             cb(cb_send, bf, (self.tp - 1) * self.NF, X_TILE, self.hub),
-            cb(cb_recv, bf, (self.tp - 1) * self.NF, X_TILE, self.hub),
             cb(cb_hdr, ttnn.uint32, 6 + (self.tp - 1) * (self.NF * X_TILE // self.PAYLOAD), 256, self.hub),
         ]
+        if not self.recv_dram:  # with the receive area in DRAM the hub has no cb_recv
+            cbs.append(cb(cb_recv, bf, (self.tp - 1) * self.NF, X_TILE, self.hub))
         if post:
             f32 = ttnn.float32
             cbs += [
@@ -732,6 +753,9 @@ def _column_copy(w, mesh_device):
     return ttnn.to_device(ttnn.from_device(w), mesh_device, memory_config=mc)
 
 
+RECV_DRAM = os.environ.get("V41_SK_OUT_RECV_DRAM", "0") == "1"  # the hub's receive area in DRAM
+
+
 def sk_out_for(attn) -> SkOut:
     """The layer's :class:`SkOut`, built at its first decode call (before any capture). ``V41_SK_OUT_COL`` (default
     1): on column-sharded copies of ``wo_a`` / ``wo_b`` (20 MB a chip a layer more DRAM), else the layer's own."""
@@ -744,10 +768,12 @@ def sk_out_for(attn) -> SkOut:
         if sk_seg.WITH_OUT:  # segment B whole: the hub on the idle core, the call deferred to the router's
             for var in ("V41_SK_POST_CHECK", "V41_SK_CHECK"):
                 assert not int(os.environ.get(var, "0") or 0), f"V41_SK_SEG=b: {var} would read SkOut's outputs before the segment writes them"
-            sk = attn._sk_out = SkOut(wa, wb, attn.mesh_device, tp=attn.tp, hub_index=sk_seg.OUT_HUB)
+            sk = attn._sk_out = SkOut(wa, wb, attn.mesh_device, tp=attn.tp, hub_index=sk_seg.OUT_HUB, recv_dram=RECV_DRAM)
             sk._defer = True
             extra = f", hub {sk_seg.OUT_HUB}, deferred to the router's call (V41_SK_SEG=b)"
         else:
-            sk = attn._sk_out = SkOut(wa, wb, attn.mesh_device, tp=attn.tp)
+            sk = attn._sk_out = SkOut(wa, wb, attn.mesh_device, tp=attn.tp, recv_dram=RECV_DRAM)
+        if RECV_DRAM:
+            extra += ", the receive area in DRAM (V41_SK_OUT_RECV_DRAM=1)"
         logger.info(f"SkOut installed (layer {getattr(attn, 'layer', None)}){extra}")  # a line a layer to confirm it took
     return sk

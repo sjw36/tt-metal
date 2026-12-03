@@ -120,6 +120,15 @@ inline void phase_sk_out_reader(const uint32_t RT0) {
     constexpr auto res_args = TensorAccessorArgs<PO + 5>();
     constexpr auto post_args = TensorAccessorArgs<res_args.next_compile_time_args_offset()>();
     constexpr auto comb_args = TensorAccessorArgs<post_args.next_compile_time_args_offset()>();
+    // the hub's receive area in DRAM (RECV_DRAM): a per-chip buffer of TP - 1 pages, one a peer's slice of NF
+    // tiles, at the same address on every chip (a mesh tensor), written by the peers' hubs through the fabric and read by
+    // the final owners; cb_recv is then no CB of this program. The completion increment stays ordered after the data:
+    // the receiving router flushes its writes before the increment (NocUnicastAtomicIncCommandHeader's flush, true by
+    // default; tt_metal/fabric/hw/inc/edm_fabric/fabric_edm_packet_transmission.hpp, the NOC_UNICAST_ATOMIC_INC case).
+    constexpr uint32_t RD = comb_args.next_compile_time_args_offset();
+    constexpr uint32_t RECV_DRAM = get_compile_time_arg_val(RD);
+    constexpr uint32_t RECV_ADDR = get_compile_time_arg_val(RD + 1);
+    constexpr auto recv_args = TensorAccessorArgs<RD + 2>();
     constexpr uint32_t NBA = KA / BLK, NBB = KB / BLK;
     constexpr uint32_t GROUP_N = GRID_N / G;
     static_assert(KA % BLK == 0 && KB % BLK == 0, "the blocks must tile K");
@@ -130,6 +139,7 @@ inline void phase_sk_out_reader(const uint32_t RT0) {
     const auto o = TensorAccessor(o_args, o_addr, X_TILE);
     const auto wa = TensorAccessor(wa_args, wa_addr, W_TILE);
     const auto wb = TensorAccessor(wb_args, wb_addr, W_TILE);
+    const auto recvA = TensorAccessor(recv_args, RECV_ADDR, NF * X_TILE);  // a page a peer's slice
     DataflowBuffer xbuf(cb_x), wbuf(cb_w), xbb(cb_xb), sum(cb_sum), scal(cb_scaler);
     volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEMO + SEM_GO));
     volatile tt_l1_ptr uint32_t* ggo = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEMO + SEM_GGO));
@@ -288,9 +298,14 @@ inline void phase_sk_out_reader(const uint32_t RT0) {
     };
     uint32_t send_l1 = 0, recv_l1 = 0;
     if (SK_HUB && is_hub) {
-        DataflowBuffer sb(cb_send), rb(cb_recv);
+        DataflowBuffer sb(cb_send);
         send_l1 = sb.get_write_ptr();
-        recv_l1 = rb.get_write_ptr();
+        if constexpr (RECV_DRAM) {
+            recv_l1 = RECV_ADDR;  // the DRAM buffer's address (carried in cb_info; the owners read through recvA)
+        } else {
+            DataflowBuffer rb(cb_recv);
+            recv_l1 = rb.get_write_ptr();
+        }
         size_t arg_idx = get_arg_val<uint32_t>(RT0 + NB_ARG + 1 + n_b);  // the index word (the words may sit at the list's end)
         fabric = FabricConnectionManager::build_from_args<
             FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
@@ -361,14 +376,18 @@ inline void phase_sk_out_reader(const uint32_t RT0) {
                 continue;
             }
             const uint32_t src = send_l1 + (q < my_pos ? q : q - 1) * NF * X_TILE;
-            const uint32_t dst = recv_l1 + (my_pos < q ? my_pos : my_pos - 1) * NF * X_TILE;  // on chip q
+            const uint32_t slot = my_pos < q ? my_pos : my_pos - 1;  // this chip's slice in chip q's receive area
+            const uint32_t dst = recv_l1 + slot * NF * X_TILE;  // on chip q (its hub's L1, or unused: RECV_DRAM)
             const uint32_t qi = q < my_pos ? q : q - 1;
             for (uint32_t off = 0, k = 0; off < NF * X_TILE; off += PAYLOAD, ++k) {
                 volatile PACKET_HEADER_TYPE* hs = nullptr;
                 if constexpr (NB_SEND) {
                     hs = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h_data + (qi * PKTS + k) * 256);
                 }
-                send(q, src + off, safe_get_noc_addr(hub_nx, hub_ny, dst + off, 0), PAYLOAD, false, LINKS == 2 ? (k & 1) : 0, hs);
+                // the DRAM buffer's bank mapping is the same on every chip (one mesh tensor), so the local
+                // accessor's address for (slot, off) is chip q's
+                const uint64_t dst_noc = RECV_DRAM ? recvA.get_noc_addr(slot, off) : safe_get_noc_addr(hub_nx, hub_ny, dst + off, 0);
+                send(q, src + off, dst_noc, PAYLOAD, false, LINKS == 2 ? (k & 1) : 0, hs);
             }
             for (uint32_t l = 0; l < LINKS; ++l) {
                 send(q, 0, safe_get_noc_addr(hub_nx, hub_ny, gsem_rx_addr, 0), 0, true, l);
@@ -434,7 +453,8 @@ inline void phase_sk_out_reader(const uint32_t RT0) {
         for (uint32_t q = 0; q < TP; ++q) {
             if (q != my_pos) {
                 const uint32_t idx = q < my_pos ? q : q - 1;
-                noc_async_read(get_noc_addr(hub_nx, hub_ny, recv + (idx * NF + fin) * X_TILE), sum.get_write_ptr() + q * X_TILE, X_TILE);
+                const uint64_t src_noc = RECV_DRAM ? recvA.get_noc_addr(idx, fin * X_TILE) : get_noc_addr(hub_nx, hub_ny, recv + (idx * NF + fin) * X_TILE);
+                noc_async_read(src_noc, sum.get_write_ptr() + q * X_TILE, X_TILE);
             }
         }
         noc_async_read_barrier_with_trid(5);
