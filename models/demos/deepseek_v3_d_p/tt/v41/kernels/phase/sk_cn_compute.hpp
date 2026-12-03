@@ -147,6 +147,9 @@ inline void phase_sk_cn_compute(const uint32_t RT0) {
     static_assert(2 * NU + 1 <= 8, "2 NU + 1 fp32 DST tiles (dst_full_sync_en)");
 
     DataflowBuffer in(cb_in), coef(cb_coef), hb(cb_h), sq(cb_sq), eb(cb_e), np(cb_np), gb(cb_g), ob(cb_o), nc(cb_nc);
+    // cb_o's received count at this call's start (the unpacker's view; the packer is behind it here)
+    uint16_t o_base = 0;
+    UNPACK(o_base = (uint16_t)reg_read((uint32_t)get_cb_tiles_received_ptr(cb_o)));
     compute_kernel_hw_startup(cb_in, cb_h);
     copy_init(cb_in);
 
@@ -303,10 +306,9 @@ inline void phase_sk_cn_compute(const uint32_t RT0) {
             o.push_back(1);
             tile_regs_release();
         };
-        if constexpr (QDQ_FIX & 1) {
-            compute_kernel_hw_startup(cb_o, cb_scaler, cb_abs);  // variant 1
-        }
-        ob.wait_front(NU);
+        // cb_o is popped by the writer, not here, so wait_front(NU) is no wait after the first call; wait
+        // for THIS call's NU tiles against the count at its start
+        UNPACK(while ((uint16_t)((uint16_t)reg_read((uint32_t)get_cb_tiles_received_ptr(cb_o)) - o_base) < (uint16_t)NU) {});
         scal.wait_front(1);
         for (uint32_t b = 0; b < NU; ++b) {
             reconfig_data_format_srca(cb_o);
@@ -320,13 +322,6 @@ inline void phase_sk_cn_compute(const uint32_t RT0) {
             reconfig_data_format(cb_abs, cb_scaler);
             reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_abs, cb_scaler, cb_scale);
             tile_regs_acquire();
-            if constexpr (QDQ_FIX & 2) {  // variant 2: DST tile 0 = the packed |x|, not the abs leftovers
-                reconfig_data_format_srca(cb_abs);
-                copy_init(cb_abs);
-                copy_tile(cb_abs, 0, 0);
-                reconfig_data_format(cb_abs, cb_scaler);
-                reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_abs, cb_scaler, cb_scale);
-            }
             reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_abs, cb_scaler, 0, 0, 0);
             reduce_uninit();
             MATH((SFPU_UNARY_INIT(unused)));
