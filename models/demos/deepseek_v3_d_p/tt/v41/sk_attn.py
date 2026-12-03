@@ -583,6 +583,13 @@ class SkOut:
 
         pieces = OutPieces(self, roles, rt, connections, cbs, sems, io, outputs, sem_base)
         pieces.cb_specs = cb_specs_of(cbs, self._fmt_of)
+        # the arena's first step: when the hub computes nothing (no wo_a column, not an x sender: the idle-core
+        # hub of a segment), its send and receive areas are the only buffers it uses after the x multicast, so they may
+        # share L1 with its weight ring and x row, which it never writes or reads; a pool may put them in one region
+        hg = (self.hub_index // self.gx) // rows_per_group
+        hub_local = self.hub_index - hg * self.per_group
+        if not (1 <= hub_local <= self.NA) and hub_local >= X_SENDERS and not self.bunits[self.hub_index]:
+            pieces.aliases = [(cb_send, cb_w), (cb_recv, cb_x)]
         return pieces
 
     def __call__(self, o, post=None):

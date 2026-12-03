@@ -119,9 +119,19 @@ def pool_cbs(pieces: list, max_indices: int = 64):
     index). Phases are placed largest first, their CBs largest first, the named before the free. The per-core index
     count is checked against ``max_indices``."""
     specs = []
+    aliases = {}  # phase -> set of frozenset({i, j}): CBs of one phase that may share a region (never live together)
     for k, p in enumerate(pieces):
         for s in p.cb_specs:
             specs.append((k, s, _cores_of(s["cores"])))
+        aliases[k] = {frozenset(pair) for pair in getattr(p, "aliases", [])}
+
+    def same_phase_clash(k, idx, cores, r):
+        """a CB of phase k lives in r on cores the newcomer touches, and is not its declared alias"""
+        for mc, midx in r["members"].get(k, []):
+            if (mc & cores) and not any(frozenset((i, j)) in aliases[k] for i in idx for j in midx):
+                return True
+        return False
+
     uses = {}  # index -> [(class, cores)]
     per_core = {}
     for k, s, cores in specs:
@@ -169,11 +179,11 @@ def pool_cbs(pieces: list, max_indices: int = 64):
                 r = home[0]
                 for i in idx:
                     assert i not in r["classes"] or r["classes"][i] == classes[i], (i, r["classes"].get(i), classes[i])
-                assert all(not (mc & cores) for mc in r["members"].get(k, [])), (idx, k, "two of one phase's CBs on one region's cores")
+                assert not same_phase_clash(k, idx, cores, r), (idx, k, "two of one phase's CBs on one region's cores")
             else:
                 best, best_cost = None, None
                 for r in regions:
-                    if any(mc & cores for mc in r["members"].get(k, [])):
+                    if same_phase_clash(k, idx, cores, r):
                         continue
                     added = cores - r["cores"]
                     if any(i in r["classes"] for i in idx):
@@ -192,7 +202,7 @@ def pool_cbs(pieces: list, max_indices: int = 64):
                     r = {"size": 0, "cores": frozenset(), "members": {}, "classes": {}, "idx_cores": {}, "lcm": 1}
                     regions.append(r)
             r["cores"] = r["cores"] | cores
-            r["members"].setdefault(k, []).append(cores)
+            r["members"].setdefault(k, []).append((cores, idx))
             for i in idx:
                 r["classes"][i] = classes[i]
                 r["idx_cores"][i] = r["idx_cores"].get(i, frozenset()) | cores
