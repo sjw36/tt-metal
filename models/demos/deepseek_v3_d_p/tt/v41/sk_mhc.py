@@ -328,7 +328,9 @@ class SkSplit:
                            "writer": ("sk_cn_writer", cn_wr_ct, ttnn.WriterConfigDescriptor()),
                            "compute": ("sk_cn_compute", cn_cp_ct, cn_compute)}
         sems = [S0 + 0] + ([S0 + 1, S0 + 2] if NORM else [])
-        return SplitPieces(self, roles, rt, cbs, sems, split_io, outputs, norm_t)
+        pieces = SplitPieces(self, roles, rt, cbs, sems, split_io, outputs, norm_t)
+        pieces.sem_base = sem_base  # the window the segment kernels are told (unused by these headers)
+        return pieces
 
     def __call__(self, x, pre_prev=None):
         """The standalone program (the kernels ``kernels/<name>.cpp``, each the one-phase wrapper of its header)."""
@@ -372,6 +374,19 @@ class SplitPieces:
 
     def order(self):
         return [r for r in ("proj", "hub", "cn") if r in self.roles]
+
+    def sem_descs(self):
+        """the program semaphores as (id, cores)"""
+        return [(s, self.split.cores) for s in self.sems]
+
+    def connections(self, r, col):
+        """The hub reader's fabric connections to the TP peers (link 0), read through the index word at the end of
+        its block (``index_word`` True): (role, risc, logical core, link, [(has, neighbour node)], index_word)"""
+        sk = self.split
+        dirs = []
+        for nb_col, has in ((col + 1, col + 1 < sk.tp), (col - 1, col > 0)):
+            dirs.append((has, sk._node(r, nb_col)[0] if has else None))
+        return [("hub", "reader", ttnn.CoreCoord(0, 0), 0, dirs, True)]
 
 
 def sk_split_for(site, norm=None) -> SkSplit:

@@ -794,12 +794,14 @@ class SkTopk:
     def _xhub_logical(self):
         return ttnn.CoreCoord(self.gx - 1, self.Y0 + 4)
 
-    def _shared_program(self, prog_kernels, cbs, sems, xq, xg, sp, r, c):
-        """the shared phase's kernels, CBs and semaphores, appended to chip (r, c)'s program lists."""
+    def _shared_pieces(self, xq, xg, sp, m, S0):
+        """the shared phase's kernels, CBs and semaphores on the five grid rows after the router's cores, as
+        pieces (the phase framework): the role entry, its per-chip runtime lists, its CBs (indices through
+        ``m``) and its six semaphores at the window ``S0``; the x hub's fabric connections are :meth:`_pieces`'."""
         gx, NI, XQ, TP = self.gx, self.NI, self.XQ, self.TP
         nc = 5 * gx
         dbg = self.dbg if self.dbg is not None else sp
-        cb_sx, cb_sw, cb_sdw, cb_srecv, cb_sact, cb_xrecv, cb_shdr, cb_sp, cb_sacto, cb_sout, cb_sgu = range(16, 27)
+        cb_sx, cb_sw, cb_sdw, cb_srecv, cb_sact, cb_xrecv, cb_shdr, cb_sp, cb_sacto, cb_sout, cb_sgu = (m(i) for i in range(16, 27))
         W_TILE = 1088
         noc = lambda x, y: self.mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
         a0, a1 = noc(0, self.Y0), noc(gx - 1, self.Y0 + 4)
@@ -815,44 +817,48 @@ class SkTopk:
         n_pr = max(len(pairs_of(x)) for x in range(gx))
         assert n_gu <= 4 and n_dn <= 4 and n_pr <= 2, (n_gu, n_dn, n_pr)
         pad = lambda v, n: v + [0] * (n - len(v))
-        _, me_chip, _ = self._node(r, c)
-        me = self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
-        peers = []
-        for nb_col, n_targets in ((c + 1, TP - 1 - c), (c - 1, c)):
-            if n_targets == 0:
-                peers += [0] * 7
-                continue
-            nb, nchip, nmesh = self._node(r, nb_col)
-            hops = [0, 0, 0, 0]
-            hops[ttnn.get_eth_forwarding_direction(me, nb)] = n_targets
-            peers += [1, nchip, nmesh] + hops
-        rd, wr, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         addrs = [xq.buffer_address(), xg.buffer_address(), self.wg.buffer_address(), self.wu.buffer_address()]
         addrs += [self.wd.buffer_address()]
-        for y in range(self.Y0, self.Y0 + 5):
-            for x in range(gx):
-                seg = y - self.Y0
-                role = 0 if seg < 4 else 1
-                gu = gu_of(x) if role == 0 else []
-                dn = down_of(seg * gx + x)
-                pr = pairs_of(x) if role == 1 else []
-                is_hub = int(role == 1 and x == gx - 1)
-                me_n = noc(x, y)
-                row = [noc(xx, y).x for xx in range(gx)]
-                rd[x][y] = (
-                    [role, seg if role == 0 else 0, x, c, len(gu)] + pad(gu, 4) + [len(dn)] + pad(dn, 4)
-                    + [len(pr), is_hub] + addrs + [row[0], row[-1], me_n.y, a0.x, a0.y, a1.x, a1.y, hub.x, hub.y]
-                    + [dbg.buffer_address(), seg * gx + x]
-                    + row
-                    + ([ttnn.get_global_semaphore_address(self.gsem_xready)]
-                       + [ttnn.get_global_semaphore_address(self.gsem_xrx)] + rowy + peers if is_hub else [])
-                )
-                wr[x][y] = (
-                    [role, seg if role == 0 else 0, len(gu)] + pad(gu, 4) + [len(dn)] + pad(dn, 4) + [len(pr)]
-                    + pad(pr, 2) + [is_hub, sp.buffer_address(), oy] + ox + [hub.x, hub.y, a0.x, a0.y, a1.x, a1.y]
-                    + [dbg.buffer_address(), seg * gx + x]
-                )
-                cm[x][y] = [role, len(gu), len(dn), len(pr)]
+        this = self
+
+        def rt(r, c):
+            me = this.mesh.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
+            peers = []
+            for nb_col, n_targets in ((c + 1, TP - 1 - c), (c - 1, c)):
+                if n_targets == 0:
+                    peers += [0] * 7
+                    continue
+                nb, nchip, nmesh = this._node(r, nb_col)
+                hops = [0, 0, 0, 0]
+                hops[ttnn.get_eth_forwarding_direction(me, nb)] = n_targets
+                peers += [1, nchip, nmesh] + hops
+            rd, wr, cm = {}, {}, {}
+            for y in range(this.Y0, this.Y0 + 5):
+                for x in range(gx):
+                    seg = y - this.Y0
+                    role = 0 if seg < 4 else 1
+                    gu = gu_of(x) if role == 0 else []
+                    dn = down_of(seg * gx + x)
+                    pr = pairs_of(x) if role == 1 else []
+                    is_hub = int(role == 1 and x == gx - 1)
+                    me_n = noc(x, y)
+                    row = [noc(xx, y).x for xx in range(gx)]
+                    rd[(x, y)] = (
+                        [role, seg if role == 0 else 0, x, c, len(gu)] + pad(gu, 4) + [len(dn)] + pad(dn, 4)
+                        + [len(pr), is_hub] + addrs + [row[0], row[-1], me_n.y, a0.x, a0.y, a1.x, a1.y, hub.x, hub.y]
+                        + [dbg.buffer_address(), seg * gx + x]
+                        + row
+                        + ([ttnn.get_global_semaphore_address(this.gsem_xready)]
+                           + [ttnn.get_global_semaphore_address(this.gsem_xrx)] + rowy + peers if is_hub else [])
+                    )
+                    wr[(x, y)] = (
+                        [role, seg if role == 0 else 0, len(gu)] + pad(gu, 4) + [len(dn)] + pad(dn, 4) + [len(pr)]
+                        + pad(pr, 2) + [is_hub, sp.buffer_address(), oy] + ox + [hub.x, hub.y, a0.x, a0.y, a1.x, a1.y]
+                        + [dbg.buffer_address(), seg * gx + x]
+                    )
+                    cm[(x, y)] = [role, len(gu), len(dn), len(pr)]
+            return {"reader": rd, "writer": wr, "compute": cm}
+
         ct_rd = [cb_sx, cb_sw, cb_sdw, cb_srecv, cb_sact, cb_xrecv, cb_shdr, NI, XQ, gx, self.GPAYLOAD, TP, W_TILE]
         ct_rd += [self.HT]
         for t in (xq, xg, self.wg, self.wu, self.wd):
@@ -870,14 +876,10 @@ class SkTopk:
         modes = [ttnn.UnpackToDestMode.Default] * 64
         modes[cb_srecv] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cfg.unpack_to_dest_mode = modes
-        k = lambda src, ct, rt, conf: ttnn.KernelDescriptor(
-            kernel_source=f"{_KERNELS}/{src}", core_ranges=self.srect, compile_time_args=ct, runtime_args=rt, config=conf
-        )
-        prog_kernels += [
-            k("sk_shared_reader.cpp", ct_rd, rd, ttnn.ReaderConfigDescriptor()),
-            k("sk_shared_writer.cpp", ct_wr, wr, ttnn.WriterConfigDescriptor()),
-            k("sk_shared_compute.cpp", ct_cm, cm, cfg),
-        ]
+        role = {"cores": self.srect,
+                "reader": ("sk_shared_reader", ct_rd, ttnn.ReaderConfigDescriptor()),
+                "writer": ("sk_shared_writer", ct_wr, ttnn.WriterConfigDescriptor()),
+                "compute": ("sk_shared_compute", ct_cm, cfg)}
 
         def cb(index, fmt, page, pages, cores):
             f = ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=page)
@@ -885,7 +887,7 @@ class SkTopk:
 
         hubset = ttnn.CoreRangeSet([ttnn.CoreRange(self._xhub_logical(), self._xhub_logical())])
         bf, b8, f32 = ttnn.bfloat16, ttnn.bfloat8_b, ttnn.float32
-        cbs += [
+        cbs = [
             cb(cb_sx, bf, X_TILE, XQ, self.srect),
             cb(cb_sw, b8, W_TILE, n_gu * XQ, self.srect),
             cb(cb_sdw, b8, W_TILE, n_dn * NI, self.srect),
@@ -898,8 +900,9 @@ class SkTopk:
             cb(cb_sgu, bf, X_TILE, 2, self.srect),
             cb(cb_xrecv, bf, X_TILE, TP * XQ, hubset),
         ]
-        sems += [ttnn.SemaphoreDescriptor(id=i, core_ranges=self.srect, initial_value=0) for i in range(6, 12)]
-        return hub
+        # the six semaphores at the window S0 on the shared rows (the kernels' ids are relative; they were 6 to 11)
+        sems = [(S0 + i, self.srect) for i in range(6)]
+        return role, rt, cbs, sems
 
     def _hub_logical(self):
         i = self.n - 1
@@ -909,11 +912,17 @@ class SkTopk:
         n = self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
         return n, int(n.chip_id), int(n.mesh_id)
 
-    def __call__(self, logits, actual_isl=None, padding_side="right", padding_config=None, actual_start=0):
+    def _pieces(self, logits, padding_config=None, cb_map=None, sem_base: int = 0):
+        """The route program's pieces (the phase framework; ``SkSplit._pieces`` is the pattern): per
+        role (``router`` the column, row, out, helper and gate hub cores; ``shared`` the five rows after them) and RISC
+        the phase header's name, its compile-time list and config; ``rt(r, c)`` the per-core runtime lists a chip;
+        ``connections(r, c)`` the fabric connections to set up; the CBs (indices through ``cb_map``); the semaphores
+        (the router's six and the shared phase's six, both at the window ``sem_base``, on their own cores); the io
+        tensors and the outputs; ``finish()`` the call's bookkeeping. :meth:`__call__` builds the standalone program
+        from them; ``sk_phase.run_phases`` one program from several programs' pieces."""
         g = self.gate
-        if padding_config is None and actual_isl is not None:
-            padding_config = g.build_padding_config(actual_isl, padding_side, actual_start)
-        assert padding_side == "right", padding_side
+        R = self.route
+        assert R is not None, "the pieces are the route program's"
         rows = int(logits.padded_shape[-2])
         width = self.KT * _TILE if self.fold else self.E  # fold: ``logits`` is the gate's x
         assert rows % _TILE == 0 and int(logits.padded_shape[-1]) == width, tuple(logits.padded_shape)
@@ -921,6 +930,8 @@ class SkTopk:
         assert logits.dtype == ttnn.bfloat16 and logits.layout == ttnn.TILE_LAYOUT, (logits.dtype, logits.layout)
         bias = g.bias
         assert bias.dtype == ttnn.bfloat16 and bias.layout == ttnn.TILE_LAYOUT, (bias.dtype, bias.layout)
+        m = (lambda i: i) if cb_map is None else (lambda i: cb_map[i])
+        S0 = sem_base
         weights = ttnn.allocate_tensor_on_device(
             ttnn.Shape([rows, self.K]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
         )
@@ -928,39 +939,34 @@ class SkTopk:
             ttnn.Shape([rows, self.K]), ttnn.uint16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
         )
         pad = padding_config if padding_config is not None else weights
-        cb_l, cb_bias, cb_u, cb_b, cb_stage, cb_tiles, cb_route = 0, 1, 2, 3, 4, 5, 6
+        cb_l, cb_bias, cb_u, cb_b, cb_stage, cb_tiles, cb_route = (m(i) for i in range(7))
         ct_dm = [cb_l, cb_bias, cb_u, cb_b, cb_stage, cb_tiles, self.NC, self.K, self.E, self.scale, rows]
         for t in (logits, bias, weights, indices, pad):
             ct_dm += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        R = self.route
-        if R is not None:
-            virtual = ttnn.allocate_tensor_on_device(
-                ttnn.Shape([rows, self.K]), ttnn.uint16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
+        virtual = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([rows, self.K]), ttnn.uint16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
+        )
+        pages = [
+            ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, self.EV]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
             )
-            pages = [
-                ttnn.allocate_tensor_on_device(
-                    ttnn.Shape([1, self.EV]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
-                )
-                for _ in range(3)
-            ]
-            offsets, totals, region = pages
-            rt = [virtual, offsets, totals, region, self.packed, R._mask]
-            mask_bytes = int(R._mask.shape[-1]) * 4
-            ct_dm += [1, cb_route, self.EV, self.EPCV, self.CHIPS, mask_bytes, self.PAYLOAD]
-        else:
-            rt = [weights] * 6
-            ct_dm += [0, cb_route, 1, 1, 1, 4, 4096]
-        for t in rt:
+            for _ in range(3)
+        ]
+        offsets, totals, region = pages
+        rt_t = [virtual, offsets, totals, region, self.packed, R._mask]
+        mask_bytes = int(R._mask.shape[-1]) * 4
+        ct_dm += [1, cb_route, self.EV, self.EPCV, self.CHIPS, mask_bytes, self.PAYLOAD]
+        for t in rt_t:
             ct_dm += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ct_dm += [self.timer.buffer_address() if self.timer is not None else 0]
-        cb_gx, cb_gw, cb_gp, cb_grecv, cb_gc, cb_gsum, cb_gsend, cb_grecvh, cb_ghdr = range(7, 16)
+        cb_gx, cb_gw, cb_gp, cb_grecv, cb_gc, cb_gsum, cb_gsend, cb_grecvh, cb_ghdr = (m(i) for i in range(7, 16))
         gcb = [cb_gx, cb_gw, cb_grecv, cb_gsum, cb_gsend, cb_grecvh, cb_ghdr]
         if self.fold:
             ct_dm += [1, self.KS, self.LQ, self.TP] + gcb + [self.GPAYLOAD]
             ct_dm += list(ttnn.TensorAccessorArgs(self.gate.weight).get_compile_time_args())
         else:
             ct_dm += [0, 2, 1, 4] + gcb + [4096] + list(ttnn.TensorAccessorArgs(weights).get_compile_time_args())
-        cb_vrm = 27
+        cb_vrm = m(27)
         vrm = vg = None
         if self.rmout:
             vrm = ttnn.allocate_tensor_on_device(
@@ -993,15 +999,8 @@ class SkTopk:
         cy = [self.noc[i].y for i in range(self.NC)]
         rx = [self.noc[self.NC + r].x for r in range(32)]
         ry = [self.noc[self.NC + r].y for r in range(32)]
-        dm, sig, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         addrs = [logits.buffer_address(), bias.buffer_address(), weights.buffer_address(), indices.buffer_address()]
         addrs += [padding_config.buffer_address() if padding_config is not None else 0, out.x, out.y]
-        for i in range(self.n):
-            x, y = i % self.gx, i // self.gx
-            role, idx = (0, i) if i < self.NC else (1, i - self.NC) if i < self.NC + 32 else (2, 0)
-            dm[x][y] = [role, idx] + addrs + cx + cy
-            sig[x][y] = [int(role == 0), 32] + rx + ry
-            cm[x][y] = [int(role == 0)]
 
         def cb(index, fmt, page, pages=1):
             f = ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=page)
@@ -1030,14 +1029,238 @@ class SkTopk:
                 cb(cb_grecvh, ttnn.bfloat16, X_TILE, TP * NC),
                 cb(cb_ghdr, ttnn.uint32, 256, 3),
             ]
-        if R is not None:
-            p = R._plan
-            route_bytes = 64 + 2 * (rows // _TILE) * X_TILE + (2 * p.E * 4 + 63) // 64 * 64
-            route_bytes += (mask_bytes + 63) // 64 * 64 + p.E * 4 + (p.E + 63) // 64 * 64 + 3 * self.EV * 4
-            if self.wgx:  # the weight tiles' area (aligned) after the route's
-                route_bytes += 64 + 2 * (rows // _TILE) * X_TILE
-            cbs.append(cb(cb_route, ttnn.uint32, route_bytes))
-        make = lambda dm, sig=sig, cm=cm: [
+        p = R._plan
+        route_bytes = 64 + 2 * (rows // _TILE) * X_TILE + (2 * p.E * 4 + 63) // 64 * 64
+        route_bytes += (mask_bytes + 63) // 64 * 64 + p.E * 4 + (p.E + 63) // 64 * 64 + 3 * self.EV * 4
+        if self.wgx:  # the weight tiles' area (aligned) after the route's
+            route_bytes += 64 + 2 * (rows // _TILE) * X_TILE
+        cbs.append(cb(cb_route, ttnn.uint32, route_bytes))
+        roles = {"router": {"cores": self.cores,
+                            "reader": ("sk_topk_dm", ct_dm, ttnn.ReaderConfigDescriptor()),
+                            "writer": ("sk_topk_sig", ct_sig, ttnn.WriterConfigDescriptor()),
+                            "compute": ("sk_topk_compute", ct_cm, self._compute(cb_gp, cb_grecv))}}
+        sems = [(S0 + s, self.cores) for s in range(6 if self.fold else 2)]
+        io = [logits, bias, weights, indices] + ([padding_config] if padding_config is not None else [])
+        ol = self._out_logical()
+        sio = []
+        xq = xg = sp = None
+        shared_rt = None
+        if self.shared is not None:  # the qdq'd expert input in, the gathered x and the shared partial out
+            xq, self.pending_xq = self.pending_xq, None
+            assert xq is not None, "V41_SK_MOE=shared: the expert input was not handed to the router"
+            assert xq.dtype == ttnn.bfloat16 and xq.layout == ttnn.TILE_LAYOUT, (xq.dtype, xq.layout)
+            assert not xq.memory_config().is_sharded(), xq.memory_config()
+            xs = tuple(int(d) for d in xq.padded_shape)
+            assert xs[-1] == self.XQ * _TILE and xs[-2] == rows, xs
+            xg = ttnn.allocate_tensor_on_device(
+                ttnn.Shape(list(xq.shape)[:-1] + [self.HT * _TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh,
+                xq.memory_config(),
+            )
+            sp = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, _TILE, self.HT * _TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh,
+                ttnn.DRAM_MEMORY_CONFIG,
+            )
+            sio = [xq, xg, sp, self.wg, self.wu, self.wd]
+            srole, shared_rt, scbs, ssems = self._shared_pieces(xq, xg, sp, m, S0)
+            roles["shared"] = srole
+            cbs = cbs + scbs
+            sems = sems + ssems
+        gready = ttnn.get_global_semaphore_address(self.gsem_ready)
+        grx = ttnn.get_global_semaphore_address(self.gsem_rx)
+        this = self
+
+        def rt(r, c):
+            """every kernel's runtime arguments on chip (r, c): {role: {risc: {(x, y): [...]}}}"""
+            me, _, _ = this._node(r, c)
+            q = 1 - r
+            _, pchip, pmesh = this._node(q, c)
+            extra = [t.buffer_address() for t in rt_t] + [r, pchip, pmesh, int(q > r), gready, grx, out.x, out.y]
+            if this.rmout:  # before the out core's fabric connection arguments
+                extra = extra + [vrm.buffer_address(), vg.buffer_address()]
+            if this.wgx:  # RA + 16, before the fabric connection arguments
+                extra = extra + [wgt.buffer_address()]
+            d2, s2, c2 = {}, {}, {}
+            if this.fold:
+                hub = this.noc[this.n - 1]
+                gargs = [this.gate.weight.buffer_address(), c, hub.x, hub.y]
+                gtail = [ttnn.get_global_semaphore_address(this.gsem_gready)]
+                gtail += [ttnn.get_global_semaphore_address(this.gsem_grx)]
+                for nb_col, n_targets in ((c + 1, this.TP - 1 - c), (c - 1, c)):  # a line multicast a side
+                    if n_targets == 0:
+                        gtail += [0] * 7
+                        continue
+                    nb, nchip, nmesh = this._node(r, nb_col)
+                    hops = [0, 0, 0, 0]
+                    hops[ttnn.get_eth_forwarding_direction(me, nb)] = n_targets
+                    gtail += [1, nchip, nmesh] + hops
+            for i in range(this.n):
+                x, y = i % this.gx, i // this.gx
+                role, idx = (0, i) if i < this.NC else (1, i - this.NC) if i < this.NC + 32 else (2, 0)
+                if this.fold and i > this.NC + 32:  # the gate's helpers, then its hub
+                    h = i - this.NC - 33
+                    role, idx = (4, h // (this.KS - 1)) if h < this.n_help else (5, 0)
+                row = [role, idx] + addrs + cx + cy + (extra if role == 2 else [])
+                if this.fold:
+                    q_seg = h % (this.KS - 1) + 1 if role == 4 else 0
+                    if role in (0, 4, 5):  # the gate's arguments (the out core's are unchanged)
+                        row = row + gargs + [q_seg] + (gtail if role == 5 else [])
+                d2[(x, y)] = row
+                if this.fold:
+                    grole = {0: 1, 4: 2}.get(role, 0)
+                    dst = hub if role == 0 else this.noc[idx] if role == 4 else hub
+                    me_noc = this.noc[i]
+                    s2[(x, y)] = [int(role == 0), 32] + rx + ry + [grole, idx, q_seg, dst.x, dst.y, c, me_noc.x, me_noc.y]
+                    c2[(x, y)] = [int(role == 0), grole]
+                else:
+                    s2[(x, y)] = [int(role == 0), 32] + rx + ry
+                    c2[(x, y)] = [int(role == 0)]
+            out_rt = {"router": {"reader": d2, "writer": s2, "compute": c2}}
+            if shared_rt is not None:
+                out_rt["shared"] = shared_rt(r, c)
+            return out_rt
+
+        def connections(r, c):
+            """the fabric connections to set up on chip (r, c), in the order the standalone program sets them up:
+            (role, risc, logical core, link, [(has, neighbour node) a direction], False); their words follow the
+            kernel's runtime list, as the kernels read them (``arg_idx`` after their last argument, not an index word)"""
+            me, _, _ = this._node(r, c)
+            q = 1 - r
+            out_c = []
+            if this.shared is not None and not this.fakex:  # the x hub's connections, link 1 (the gate hub's: 0)
+                dirs = []
+                for nb_col, has in ((c + 1, c + 1 < this.TP), (c - 1, c > 0)):
+                    dirs.append((has, this._node(r, nb_col)[0] if has else None))
+                out_c.append(("shared", "reader", this._xhub_logical(), 1, dirs, False))
+            if this.fold:  # the gate hub's connections to its TP neighbours (after all its arguments)
+                dirs = []
+                for nb_col, has in ((c + 1, c + 1 < this.TP), (c - 1, c > 0)):
+                    dirs.append((has, this._node(r, nb_col)[0] if has else None))
+                out_c.append(("router", "reader", this._hub_logical(), 0, dirs, False))
+            dirs = [(has, this._node(q, c)[0] if has else None) for has in (q > r, q < r)]  # forward, then backward
+            out_c.append(("router", "reader", ol, 0, dirs, False))
+            return out_c
+
+        gio = [self.gate.weight] if self.fold else []
+        rio = ([vrm, vg] if self.rmout else []) + ([wgt] if self.wgx else [])
+        io = io + [virtual, offsets, totals, region, self.packed, R._mask] + gio + sio + rio
+        outputs = (weights, indices, virtual, (offsets, totals, region))
+
+        def finish():
+            if this.rmout:
+                this.rm_out = (vrm, vg, wgt)
+                if SEL:  # keep this call's indices (a capture's buffer stays its replays')
+                    if not hasattr(this, "sel_kept"):
+                        this.sel_kept = []
+                        SEL_SKS.append((id(this.mesh), int(getattr(getattr(R, "_plan", None), "layer", -1)), this))
+                    this.sel_kept.append(vrm)
+            if this.shared is not None:
+                this.out = (xg, sp)
+            this.calls += 1
+
+        return TopkPieces(self, roles, rt, connections, cbs, sems, io, outputs, finish, (vrm, vg, wgt, xg, sp), S0)
+
+    def __call__(self, logits, actual_isl=None, padding_side="right", padding_config=None, actual_start=0):
+        g = self.gate
+        if padding_config is None and actual_isl is not None:
+            padding_config = g.build_padding_config(actual_isl, padding_side, actual_start)
+        assert padding_side == "right", padding_side
+        if self.route is None:
+            return self._call_plain(logits, padding_config)
+        pieces = self._pieces(logits, padding_config)
+        mpd = ttnn.MeshProgramDescriptor()
+        for r in range(self.sp):
+            for c in range(int(self.mesh.shape[1])):
+                me, _, _ = self._node(r, c)
+                rt = pieces.rt(r, c)
+                kernels, index = [], {}
+                for role in pieces.order():
+                    for risc in ("reader", "writer", "compute"):
+                        name, ct, config = pieces.roles[role][risc]
+                        ra = ttnn.RuntimeArgs()
+                        for (x, y), args in rt[role][risc].items():
+                            ra[x][y] = list(args)
+                        index[(role, risc)] = len(kernels)
+                        kernels.append(ttnn.KernelDescriptor(kernel_source=f"{_KERNELS}/{name}.cpp", core_ranges=pieces.roles[role]["cores"],
+                                                             compile_time_args=ct, runtime_args=ra, config=config))
+                sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=cores, initial_value=0) for s, cores in pieces.sems]
+                prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=pieces.cbs)
+                for role, risc, core, link, dirs, _index_word in pieces.connections(r, c):
+                    ref = prog.kernels[index[(role, risc)]].runtime_args[core.x][core.y]
+                    for has, nb in dirs:
+                        ref.append(int(has))
+                        if has:
+                            ref.extend(ttnn.setup_fabric_connection(me, nb, link, prog, core))
+                coord = ttnn.MeshCoordinate(r, c)
+                mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+        ttnn.generic_op(pieces.io, mpd)
+        pieces.finish()
+        return pieces.outputs
+
+    def _call_plain(self, logits, padding_config):
+        """The program without the route (``V41_SK_MOE=topk`` alone), as it stood."""
+        g = self.gate
+        rows = int(logits.padded_shape[-2])
+        width = self.KT * _TILE if self.fold else self.E  # fold: ``logits`` is the gate's x
+        assert rows % _TILE == 0 and int(logits.padded_shape[-1]) == width, tuple(logits.padded_shape)
+        assert not logits.memory_config().is_sharded(), logits.memory_config()
+        assert logits.dtype == ttnn.bfloat16 and logits.layout == ttnn.TILE_LAYOUT, (logits.dtype, logits.layout)
+        bias = g.bias
+        assert bias.dtype == ttnn.bfloat16 and bias.layout == ttnn.TILE_LAYOUT, (bias.dtype, bias.layout)
+        weights = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([rows, self.K]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
+        )
+        indices = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([rows, self.K]), ttnn.uint16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
+        )
+        pad = padding_config if padding_config is not None else weights
+        cb_l, cb_bias, cb_u, cb_b, cb_stage, cb_tiles, cb_route = 0, 1, 2, 3, 4, 5, 6
+        ct_dm = [cb_l, cb_bias, cb_u, cb_b, cb_stage, cb_tiles, self.NC, self.K, self.E, self.scale, rows]
+        for t in (logits, bias, weights, indices, pad):
+            ct_dm += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        rt = [weights] * 6
+        ct_dm += [0, cb_route, 1, 1, 1, 4, 4096]
+        for t in rt:
+            ct_dm += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        ct_dm += [self.timer.buffer_address() if self.timer is not None else 0]
+        cb_gx, cb_gw, cb_gp, cb_grecv, cb_gc, cb_gsum, cb_gsend, cb_grecvh, cb_ghdr = range(7, 16)
+        gcb = [cb_gx, cb_gw, cb_grecv, cb_gsum, cb_gsend, cb_grecvh, cb_ghdr]
+        ct_dm += [0, 2, 1, 4] + gcb + [4096] + list(ttnn.TensorAccessorArgs(weights).get_compile_time_args())
+        cb_vrm = 27
+        ct_dm += [0, cb_vrm] + list(ttnn.TensorAccessorArgs(weights).get_compile_time_args()) * 2
+        ct_dm += [int(self.rankroute)]
+        ct_dm += [0] + list(ttnn.TensorAccessorArgs(weights).get_compile_time_args())
+        G = int(self.fold)
+        ct_sig = [cb_u, cb_b, G, cb_gp, cb_gc, cb_gsum, cb_grecv, cb_gsend]
+        ct_cm = [cb_l, cb_bias, cb_u, cb_b, G, cb_gx, cb_gw, cb_gp, cb_grecv, cb_gc, cb_gsum]
+        ct_cm += [self.LQ, self.KS, self.TP] if self.fold else [1, 2, 4]
+        out = self.noc[self.NC + 32]
+        cx = [self.noc[i].x for i in range(self.NC)]
+        cy = [self.noc[i].y for i in range(self.NC)]
+        rx = [self.noc[self.NC + r].x for r in range(32)]
+        ry = [self.noc[self.NC + r].y for r in range(32)]
+        dm, sig, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        addrs = [logits.buffer_address(), bias.buffer_address(), weights.buffer_address(), indices.buffer_address()]
+        addrs += [padding_config.buffer_address() if padding_config is not None else 0, out.x, out.y]
+        for i in range(self.n):
+            x, y = i % self.gx, i // self.gx
+            role, idx = (0, i) if i < self.NC else (1, i - self.NC) if i < self.NC + 32 else (2, 0)
+            dm[x][y] = [role, idx] + addrs + cx + cy
+            sig[x][y] = [int(role == 0), 32] + rx + ry
+            cm[x][y] = [int(role == 0)]
+
+        def cb(index, fmt, page, pages=1):
+            f = ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=page)
+            return ttnn.CBDescriptor(total_size=pages * page, core_ranges=self.cores, format_descriptors=[f])
+
+        cbs = [
+            cb(cb_l, ttnn.bfloat16, X_TILE),
+            cb(cb_bias, ttnn.bfloat16, X_TILE),
+            cb(cb_u, ttnn.float32, F_TILE),
+            cb(cb_b, ttnn.float32, F_TILE),
+            cb(cb_stage, ttnn.uint32, 32 * 64),
+            cb(cb_tiles, ttnn.uint32, 2 * X_TILE + 64 + 512),
+        ]
+        kernels = [
             ttnn.KernelDescriptor(
                 kernel_source=f"{_KERNELS}/sk_topk_dm.cpp",
                 core_ranges=self.cores,
@@ -1060,121 +1283,13 @@ class SkTopk:
                 config=self._compute(cb_gp, cb_grecv),
             ),
         ]
-        kernels = make(dm)
         sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=self.cores, initial_value=0) for s in range(6 if self.fold else 2)]
         io = [logits, bias, weights, indices] + ([padding_config] if padding_config is not None else [])
-        if R is None:
-            ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs))
-            if self.calls < CHECK:
-                self._check(weights, indices, logits, padding_config)
-            self.calls += 1
-            return weights, indices
-        ol = self._out_logical()
-        sio = []
-        if self.shared is not None:  # the qdq'd expert input in, the gathered x and the shared partial out
-            xq, self.pending_xq = self.pending_xq, None
-            assert xq is not None, "V41_SK_MOE=shared: the expert input was not handed to the router"
-            assert xq.dtype == ttnn.bfloat16 and xq.layout == ttnn.TILE_LAYOUT, (xq.dtype, xq.layout)
-            assert not xq.memory_config().is_sharded(), xq.memory_config()
-            xs = tuple(int(d) for d in xq.padded_shape)
-            assert xs[-1] == self.XQ * _TILE and xs[-2] == rows, xs
-            xg = ttnn.allocate_tensor_on_device(
-                ttnn.Shape(list(xq.shape)[:-1] + [self.HT * _TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh,
-                xq.memory_config(),
-            )
-            sp = ttnn.allocate_tensor_on_device(
-                ttnn.Shape([1, 1, _TILE, self.HT * _TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh,
-                ttnn.DRAM_MEMORY_CONFIG,
-            )
-            sio = [xq, xg, sp, self.wg, self.wu, self.wd]
-        gready = ttnn.get_global_semaphore_address(self.gsem_ready)
-        grx = ttnn.get_global_semaphore_address(self.gsem_rx)
-        mpd = ttnn.MeshProgramDescriptor()
-        for r in range(self.sp):
-            for c in range(int(self.mesh.shape[1])):
-                me, _, _ = self._node(r, c)
-                q = 1 - r
-                _, pchip, pmesh = self._node(q, c)
-                extra = [t.buffer_address() for t in rt] + [r, pchip, pmesh, int(q > r), gready, grx, out.x, out.y]
-                if self.rmout:  # before the out core's fabric connection arguments
-                    extra = extra + [vrm.buffer_address(), vg.buffer_address()]
-                if self.wgx:  # stage-kernel-moe: RA + 16, before the fabric connection arguments
-                    extra = extra + [wgt.buffer_address()]
-                d2 = ttnn.RuntimeArgs()
-                if self.fold:
-                    s2, c2 = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-                    hub = self.noc[self.n - 1]
-                    gargs = [self.gate.weight.buffer_address(), c, hub.x, hub.y]
-                    gtail = [ttnn.get_global_semaphore_address(self.gsem_gready)]
-                    gtail += [ttnn.get_global_semaphore_address(self.gsem_grx)]
-                    for nb_col, n_targets in ((c + 1, self.TP - 1 - c), (c - 1, c)):  # a line multicast a side
-                        if n_targets == 0:
-                            gtail += [0] * 7
-                            continue
-                        nb, nchip, nmesh = self._node(r, nb_col)
-                        hops = [0, 0, 0, 0]
-                        hops[ttnn.get_eth_forwarding_direction(me, nb)] = n_targets
-                        gtail += [1, nchip, nmesh] + hops
-                for i in range(self.n):
-                    x, y = i % self.gx, i // self.gx
-                    role, idx = (0, i) if i < self.NC else (1, i - self.NC) if i < self.NC + 32 else (2, 0)
-                    if self.fold and i > self.NC + 32:  # the gate's helpers, then its hub
-                        h = i - self.NC - 33
-                        role, idx = (4, h // (self.KS - 1)) if h < self.n_help else (5, 0)
-                    row = [role, idx] + addrs + cx + cy + (extra if role == 2 else [])
-                    if self.fold:
-                        q_seg = h % (self.KS - 1) + 1 if role == 4 else 0
-                        if role in (0, 4, 5):  # the gate's arguments (the out core's are unchanged)
-                            row = row + gargs + [q_seg] + (gtail if role == 5 else [])
-                    d2[x][y] = row
-                    if self.fold:
-                        grole = {0: 1, 4: 2}.get(role, 0)
-                        dst = hub if role == 0 else self.noc[idx] if role == 4 else hub
-                        me_noc = self.noc[i]
-                        s2[x][y] = [int(role == 0), 32] + rx + ry + [grole, idx, q_seg, dst.x, dst.y, c, me_noc.x, me_noc.y]
-                        c2[x][y] = [int(role == 0), grole]
-                kl, cbs2, sems2 = (make(d2, s2, c2) if self.fold else make(d2)), list(cbs), list(sems)
-                if self.shared is not None:
-                    self._shared_program(kl, cbs2, sems2, xq, xg, sp, r, c)
-                prog = ttnn.ProgramDescriptor(kernels=kl, semaphores=sems2, cbs=cbs2)
-                if self.shared is not None and not self.fakex:  # the x hub's fabric connections, link 1 (the gate hub's: 0)
-                    xl = self._xhub_logical()
-                    xref = prog.kernels[3].runtime_args[xl.x][xl.y]
-                    for nb_col, has in ((c + 1, c + 1 < self.TP), (c - 1, c > 0)):
-                        xref.append(int(has))
-                        if has:
-                            nb, _, _ = self._node(r, nb_col)
-                            xref.extend(ttnn.setup_fabric_connection(me, nb, 1, prog, xl))
-                if self.fold:  # the gate hub's fabric connections to its TP neighbours (after all its arguments)
-                    hl = self._hub_logical()
-                    href = prog.kernels[0].runtime_args[hl.x][hl.y]
-                    for nb_col, has in ((c + 1, c + 1 < self.TP), (c - 1, c > 0)):
-                        href.append(int(has))
-                        if has:
-                            nb, _, _ = self._node(r, nb_col)
-                            href.extend(ttnn.setup_fabric_connection(me, nb, 0, prog, hl))
-                ref = prog.kernels[0].runtime_args[ol.x][ol.y]
-                for has in (q > r, q < r):  # forward, then backward
-                    ref.append(int(has))
-                    if has:
-                        nb, _, _ = self._node(q, c)
-                        ref.extend(ttnn.setup_fabric_connection(me, nb, 0, prog, ol))
-                coord = ttnn.MeshCoordinate(r, c)
-                mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
-        gio = [self.gate.weight] if self.fold else []
-        rio = ([vrm, vg] if self.rmout else []) + ([wgt] if self.wgx else [])
-        ttnn.generic_op(io + [virtual, offsets, totals, region, self.packed, R._mask] + gio + sio + rio, mpd)
-        if self.rmout:
-            self.rm_out = (vrm, vg, wgt)
-            if SEL:  # keep this call's indices (a capture's buffer stays its replays')
-                if not hasattr(self, "sel_kept"):
-                    self.sel_kept = []
-                    SEL_SKS.append((id(self.mesh), int(getattr(getattr(R, "_plan", None), "layer", -1)), self))
-                self.sel_kept.append(vrm)
-        if self.shared is not None:
-            self.out = (xg, sp)
+        ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs))
+        if self.calls < CHECK:
+            self._check(weights, indices, logits, padding_config)
         self.calls += 1
-        return weights, indices, virtual, (offsets, totals, region)
+        return weights, indices
 
     def _check(self, weights, indices, logits, padding_config):
         from loguru import logger
@@ -1201,6 +1316,24 @@ class SkTopk:
             padding_config=padding_config,
             weights_layout=ttnn.ROW_MAJOR_LAYOUT if cfg.n_activated_experts <= 32 else ttnn.TILE_LAYOUT,
         )
+
+
+
+class TopkPieces:
+    """What :meth:`SkTopk._pieces` returns: ``roles[role]`` = {"cores", "reader": (phase name, compile-time
+    list, config), "writer": ..., "compute": ...}; ``rt(r, c)``; ``connections(r, c)``; ``cbs``; ``sems`` [(id,
+    cores)]; ``io``; ``outputs``; ``finish()``; ``extra`` = (vrm, vg, wgt, xg, sp), the outputs the call keeps on the
+    object (``rm_out``, ``out``); ``sem_base`` the semaphore window."""
+
+    def sem_descs(self):
+        return list(self.sems)
+
+    def __init__(self, topk, roles, rt, connections, cbs, sems, io, outputs, finish, extra, sem_base):
+        self.topk, self.roles, self.rt, self.connections, self.cbs, self.sems = topk, roles, rt, connections, cbs, sems
+        self.io, self.outputs, self.finish, self.extra, self.sem_base = io, outputs, finish, extra, sem_base
+
+    def order(self):
+        return [r for r in ("router", "shared") if r in self.roles]
 
 
 def compare_topk(w, i, rw, ri, real=None) -> dict:
