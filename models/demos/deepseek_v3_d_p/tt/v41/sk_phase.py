@@ -502,7 +502,9 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
             # one descriptor an id over the union of the cores that use it (two phases sharing a window declare
             # the same id on cores in common, and the program rejects an id declared twice on a core)
             by_id = {}
-            for s, cores in sem_pairs + [(sem_bar, program_cores), (sem_go, program_cores)]:
+            # sparse declarations: SEM_BAR lands on the hub alone (seg_barrier.hpp: every writer and reader
+            # increments the hub's, only the hub waits on it); SEM_GO is waited on by every reader
+            for s, cores in sem_pairs + [(sem_bar, ttnn.CoreRangeSet([ttnn.CoreRange(hub, hub)])), (sem_go, program_cores)]:
                 by_id[s] = by_id.get(s, frozenset()) | _cores_of(cores)
             sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=_rect_set(sorted(cs)), initial_value=0) for s, cs in sorted(by_id.items())]
             prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)

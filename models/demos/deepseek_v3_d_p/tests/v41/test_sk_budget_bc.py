@@ -311,7 +311,10 @@ def test_sk_budget_bc(mesh_device, device_params):
     result["semaphores"] = {"max_ids_a_core_with_connections": w[1], "worst_core": list(w[0]), "cores_over_16": sum(1 for v in need.values() if v > 16),
                             "over_16": {str(c): n for c, n in need.items() if n > 16}, "declared_on_worst": len(ids_per_core[w[0]]),
                             "connection_cores": {str(c): sorted(v) for c, v in conn_cores.items()},
-                            "ids_on_worst": sorted(ids_per_core[w[0]])}
+                            "ids_on_worst": sorted(ids_per_core[w[0]]),
+                            # every core over 16, its declared ids and its connection directions, for the design
+                            "ids_over_16": {str(c): {"declared": sorted(ids_per_core[c]), "directions": sorted(conn_cores.get(c, ()))} for c, n in need.items() if n > 16},
+                            "declared_max_without_connections": max(len(v) for v in ids_per_core.values())}
     logger.info(f"V41_SK_BUDGET_BC semaphores: {json.dumps(result['semaphores'])}")
     logger.info(f"V41_SK_RESULT {json.dumps(result)}")
     out = os.environ.get("V41_SK_OUT")
