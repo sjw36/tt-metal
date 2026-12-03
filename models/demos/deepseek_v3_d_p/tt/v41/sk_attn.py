@@ -500,39 +500,7 @@ class SkOut:
         ct_compute += [int(post is not None), cb_res, cb_coef, cb_h, cb_new]
         h = self.noc[0]
 
-        def cb(index, fmt, pages, page, cores=None):
-            f = ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=page)
-            return ttnn.CBDescriptor(total_size=pages * page, core_ranges=cores or self.cores, format_descriptors=[f])
-
-        bf = ttnn.bfloat16
-        cbs = [
-            cb(cb_x, bf, self.KA, X_TILE),
-            cb(cb_w, ttnn.bfloat8_b, self.RING * self.BLK, W_TILE),
-            cb(cb_xb, bf, self.KB, X_TILE),
-            cb(cb_sum, bf, self.tp, X_TILE),
-            cb(cb_scaler, bf, 1, X_TILE),
-            cb(cb_abs, bf, 1, X_TILE),
-            cb(cb_scale, bf, 1, X_TILE),
-            cb(cb_sbc, bf, 1, X_TILE),
-            cb(cb_nn, bf, 1, X_TILE),
-            cb(cb_t32, ttnn.float32, 2, F_TILE),
-            cb(cb_info, ttnn.uint32, 1, 64),
-            cb(cb_a8, bf, 1, X_TILE),
-            cb(cb_bo, bf, 2, X_TILE),
-            cb(cb_y, bf, 1, X_TILE),
-            cb(cb_send, bf, (self.tp - 1) * self.NF, X_TILE, self.hub),
-            cb(cb_recv, bf, (self.tp - 1) * self.NF, X_TILE, self.hub),
-            cb(cb_hdr, ttnn.uint32, 6 + (self.tp - 1) * (self.NF * X_TILE // self.PAYLOAD), 256, self.hub),
-        ]
-        if post is not None:
-            f32 = ttnn.float32
-            cbs += [
-                cb(cb_res, f32, 4, F_TILE),
-                cb(cb_coef, f32, 20, F_TILE),
-                cb(cb_csrc, f32, 2, F_TILE),
-                cb(cb_h, bf, 1, X_TILE),
-                cb(cb_new, f32, 4, F_TILE),
-            ]
+        cbs = self._cbs(post is not None)
         post_rd = [res.buffer_address(), pst.buffer_address(), cmb.buffer_address()] if post is not None else []
         post_wr = [streams.buffer_address()] if post is not None else []
         rows_per_group = self.gy // self.G
@@ -615,6 +583,48 @@ class SkOut:
             return y, streams
         ttnn.generic_op([o, wa, wb, y], mpd)
         return y
+
+    def _cbs(self, post: bool) -> list:
+        """The program's CBs (also read by the budget probe), indices as :meth:`__call__` names them."""
+        cb_x, cb_w, cb_xb, cb_sum, cb_scaler, cb_abs, cb_scale, cb_sbc, cb_nn, cb_t32 = 0, 1, 2, 3, 4, 5, 6, 7, 8, 9
+        cb_info, cb_a8, cb_bo, cb_y = 10, 16, 17, 18
+        cb_send, cb_recv, cb_hdr = 19, 20, 21
+        cb_res, cb_coef, cb_csrc, cb_h, cb_new = 11, 12, 13, 22, 23  # post only
+
+        def cb(index, fmt, pages, page, cores=None):
+            f = ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=page)
+            return ttnn.CBDescriptor(total_size=pages * page, core_ranges=cores or self.cores, format_descriptors=[f])
+
+        bf = ttnn.bfloat16
+        cbs = [
+            cb(cb_x, bf, self.KA, X_TILE),
+            cb(cb_w, ttnn.bfloat8_b, self.RING * self.BLK, W_TILE),
+            cb(cb_xb, bf, self.KB, X_TILE),
+            cb(cb_sum, bf, self.tp, X_TILE),
+            cb(cb_scaler, bf, 1, X_TILE),
+            cb(cb_abs, bf, 1, X_TILE),
+            cb(cb_scale, bf, 1, X_TILE),
+            cb(cb_sbc, bf, 1, X_TILE),
+            cb(cb_nn, bf, 1, X_TILE),
+            cb(cb_t32, ttnn.float32, 2, F_TILE),
+            cb(cb_info, ttnn.uint32, 1, 64),
+            cb(cb_a8, bf, 1, X_TILE),
+            cb(cb_bo, bf, 2, X_TILE),
+            cb(cb_y, bf, 1, X_TILE),
+            cb(cb_send, bf, (self.tp - 1) * self.NF, X_TILE, self.hub),
+            cb(cb_recv, bf, (self.tp - 1) * self.NF, X_TILE, self.hub),
+            cb(cb_hdr, ttnn.uint32, 6 + (self.tp - 1) * (self.NF * X_TILE // self.PAYLOAD), 256, self.hub),
+        ]
+        if post:
+            f32 = ttnn.float32
+            cbs += [
+                cb(cb_res, f32, 4, F_TILE),
+                cb(cb_coef, f32, 20, F_TILE),
+                cb(cb_csrc, f32, 2, F_TILE),
+                cb(cb_h, bf, 1, X_TILE),
+                cb(cb_new, f32, 4, F_TILE),
+            ]
+        return cbs
 
     def _post_compute(self, cb_res, cb_coef):
         """``self.compute`` with the epilogue's fp32 operands unpacked straight to DST."""
