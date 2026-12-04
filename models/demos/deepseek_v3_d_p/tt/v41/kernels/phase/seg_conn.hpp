@@ -79,6 +79,13 @@ struct SegConns {
     // release says every core has finished it.
     uint32_t gate_addr = 0, gate_value = 0, gate_k = 0, gate_nph = 1;
     bool gate_open = true;
+    __attribute__((noinline)) void set_gate(uint32_t addr, uint32_t epoch, uint32_t k, uint32_t nph) {
+        gate_addr = addr;
+        gate_value = gsem_flag_value(epoch, k);
+        gate_k = k;
+        gate_nph = nph;
+        gate_open = false;
+    }
     __attribute__((noinline)) void gate() {
         if (!gate_open) {
             gsem_wait_flag(gsem_ptr(gate_addr), gate_value);

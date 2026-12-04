@@ -61,6 +61,7 @@ inline void seg_reader_end() {
     *gsem_ptr(SEM_WDONE) = 0;
 }
 
+
 // the hub's reader before phase k (k >= 1): every core's writer has finished phase k - 1; then release every core.
 // The cores' NoC coordinates are runtime arguments [xy0, nb words a pair) ... ].
 template <uint32_t SEM_BAR, uint32_t SEM_GO>
@@ -160,4 +161,20 @@ __attribute__((noinline)) void seg_flag_wait(uint32_t flag_cb, uint32_t k) {
     volatile tt_reg_ptr uint32_t* p = get_cb_tiles_received_ptr(flag_cb);
     while ((p[0] & 0xFFFFu) < k) {
     }
+}
+
+// the reader's whole boundary into phase k as one call (one copy a kernel: the kernel config ring is 70,656 B
+// and P2's three phases filled it): the writer's done awaited, the CBs reset when a phase follows (flag_cb < 64), the
+// next phase's window zeroed (n == 0: none), the hub told this core has entered phase k
+template <uint32_t SEM_WDONE, uint32_t SEM_BAR>
+__attribute__((noinline)) void seg_reader_boundary(uint32_t k, uint32_t flag_cb, uint32_t win0, uint32_t nwin, uint32_t hub_x, uint32_t hub_y) {
+    noc_semaphore_wait_min(gsem_ptr(SEM_WDONE), k);
+    if (flag_cb < SEG_NUM_CBS) {
+        seg_zero_cb_counters(flag_cb);
+        seg_reset_cb_pointers();
+        seg_flag_set(flag_cb, k);
+    }
+    seg_zero_window(win0, nwin);
+    noc_semaphore_inc(get_noc_addr(hub_x, hub_y, SEM_BAR), 1);
+    noc_async_atomic_barrier();
 }

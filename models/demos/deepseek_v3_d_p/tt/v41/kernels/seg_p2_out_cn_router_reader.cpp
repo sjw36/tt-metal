@@ -38,33 +38,16 @@ void kernel_main() {
     phase_sk_out_reader<get_compile_time_arg_val(9), get_compile_time_arg_val(10), get_compile_time_arg_val(12)>(rt, &sc);  // phase 0
     sc.close_for(0, NPH);  // closed before the done, so the router is free for its next user
     rt += get_arg_val<uint32_t>(1);
-    seg_writer_wait<SEM_WDONE>(1);  // this core's writer is done with phase 0; nothing of it lands here any more
-    seg_zero_cb_counters(FLAG_CB);  // every CB's pages counters at zero for phase 1
-    seg_reset_cb_pointers();
-    seg_flag_set(FLAG_CB, 1);  // the writer and the compute threads may reset their own and go on
-    seg_zero_window(get_compile_time_arg_val(18), get_compile_time_arg_val(19));  // phase 2's window, in case it is an earlier phase's
-    seg_entered<SEM_BAR>(hub_x, hub_y);  // this core has entered phase 1
-    sc.gate_addr = SEM_GO;
-    sc.gate_value = gsem_flag_value(epoch, 1);
-    sc.gate_k = 1;
-    sc.gate_nph = NPH;
-    sc.gate_open = false;  // the header waits the release at its first dependent action, then opens phase 1's connections
+    seg_reader_boundary<SEM_WDONE, SEM_BAR>(1, FLAG_CB, get_compile_time_arg_val(18), get_compile_time_arg_val(19), hub_x, hub_y);  // this core's writer is done with phase 0; its CBs reset; entered phase 1
+    sc.set_gate(SEM_GO, epoch, 1, NPH);  // the header waits the release at its first dependent action, then opens phase 1's connections
     if (sc.gate_open) {
         sc.open_for(1, NPH);  // the hub (released) opens here; the others open inside the gate, after the release
     }
     phase_sk_cn_reader<get_compile_time_arg_val(13)>(rt, &sc);  // phase 1
     sc.close_for(1, NPH);  // closed before the done, so the router is free for its next user
     rt += get_arg_val<uint32_t>(2);
-    seg_writer_wait<SEM_WDONE>(2);  // this core's writer is done with phase 1; nothing of it lands here any more
-    seg_zero_cb_counters(FLAG_CB);  // every CB's pages counters at zero for phase 2
-    seg_reset_cb_pointers();
-    seg_flag_set(FLAG_CB, 2);  // the writer and the compute threads may reset their own and go on
-    seg_entered<SEM_BAR>(hub_x, hub_y);  // this core has entered phase 2
-    sc.gate_addr = SEM_GO;
-    sc.gate_value = gsem_flag_value(epoch, 2);
-    sc.gate_k = 2;
-    sc.gate_nph = NPH;
-    sc.gate_open = false;  // the header waits the release at its first dependent action, then opens phase 2's connections
+    seg_reader_boundary<SEM_WDONE, SEM_BAR>(2, FLAG_CB, 0, 0, hub_x, hub_y);  // this core's writer is done with phase 1; its CBs reset; entered phase 2
+    sc.set_gate(SEM_GO, epoch, 2, NPH);  // the header waits the release at its first dependent action, then opens phase 2's connections
     if (sc.gate_open) {
         sc.open_for(2, NPH);  // the hub (released) opens here; the others open inside the gate, after the release
     }
