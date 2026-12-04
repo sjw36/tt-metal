@@ -21,7 +21,7 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "sk_gsem.hpp"
 
-constexpr uint32_t SEM_GO = 0, SEM_PARTS = 1, SEM_OWN = 2;
+constexpr uint32_t TAIL_SEM_GO = 0, TAIL_SEM_PARTS = 1, SEM_OWN = 2;
 
 #ifdef SKM_TIMER
 // V41_SK_MOE_TIMERS=1: this core's wall clock at the kernel's start and at its end (any

@@ -49,7 +49,7 @@
 #include "seg_conn.hpp"  // the segment's once-opened connections
 #include "sk_gsem.hpp"
 
-constexpr uint32_t SEM_GO = 0, SEM_PARTS = 1, SEM_OWN = 2, SEM_COEF = 3;
+constexpr uint32_t TAIL_SEM_GO = 0, TAIL_SEM_PARTS = 1, SEM_OWN = 2, SEM_COEF = 3;
 constexpr uint32_t SEM_SPS = 4, SEM_SPR = 5, SEM_SPP = 6;  // EP: the SP hub's send area, receive area, deposits
 
 template <uint32_t CTO, uint32_t SEMO>
@@ -135,7 +135,7 @@ inline void phase_sk_tail_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     static_assert(T <= 32, "one tile of tokens");
     (void)SHARED_ROW_TILES;
 
-    volatile tt_l1_ptr uint32_t* go = gsem_ptr(GADDR[SEM_GO]);
+    volatile tt_l1_ptr uint32_t* go = gsem_ptr(GADDR[TAIL_SEM_GO]);
     auto sem_ptr = [&](uint32_t id) { return gsem_ptr(GADDR[id]); };
     DataflowBuffer info(cb_info);
     volatile tt_l1_ptr uint32_t* inf = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(info.get_write_ptr());
@@ -174,7 +174,7 @@ inline void phase_sk_tail_reader(const uint32_t RT0, SegConns* sc = nullptr) {
         noc_async_write_multicast(info.get_write_ptr(), get_noc_multicast_addr(gx0, gy0, gx1, gy1, info.get_write_ptr()), 64, GRID_N - 1);
         noc_async_write_barrier();
         *go = gsem_flag_value(gE, 1);
-        noc_semaphore_set_multicast(GADDR[SEM_GO], get_noc_multicast_addr(gx0, gy0, gx1, gy1, GADDR[SEM_GO]), GRID_N - 1);
+        noc_semaphore_set_multicast(GADDR[TAIL_SEM_GO], get_noc_multicast_addr(gx0, gy0, gx1, gy1, GADDR[TAIL_SEM_GO]), GRID_N - 1);
 
         if (sc != nullptr && sc->open[0]) {
             fp = &sc->m[0];
@@ -202,7 +202,7 @@ inline void phase_sk_tail_reader(const uint32_t RT0, SegConns* sc = nullptr) {
                 send(q, 0, peer_ready, 0, true);
             }
         }
-        gsem_wait_reset(sem_ptr(SEM_PARTS), (TP - 1) * NF);
+        gsem_wait_reset(sem_ptr(TAIL_SEM_PARTS), (TP - 1) * NF);
         noc_semaphore_wait_min(gsem_ready, TP - 1);
         noc_semaphore_inc(get_noc_addr(my_nx, my_ny, gsem_ready_addr), (uint32_t)(0u - (TP - 1)));
         for (uint32_t q = 0; q < TP; ++q) {
@@ -218,7 +218,7 @@ inline void phase_sk_tail_reader(const uint32_t RT0, SegConns* sc = nullptr) {
         }
         noc_semaphore_wait_min(gsem_rx, TP - 1);
         *go = gsem_flag_value(gE, 2);
-        noc_semaphore_set_multicast(GADDR[SEM_GO], get_noc_multicast_addr(gx0, gy0, gx1, gy1, GADDR[SEM_GO]), GRID_N - 1);
+        noc_semaphore_set_multicast(GADDR[TAIL_SEM_GO], get_noc_multicast_addr(gx0, gy0, gx1, gy1, GADDR[TAIL_SEM_GO]), GRID_N - 1);
         noc_semaphore_inc(get_noc_addr(my_nx, my_ny, gsem_rx_addr), (uint32_t)(0u - (TP - 1)));
         if (own_c) {
             fabric.close();

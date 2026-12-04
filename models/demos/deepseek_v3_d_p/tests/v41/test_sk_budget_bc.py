@@ -252,9 +252,30 @@ def test_sk_budget_bc(mesh_device, device_params):
             y2, st2 = tail(out, out, t["gathered"], out, t["shared"], post=(t["res"], t["pst"], t["cmb"]), ep=(out, t["gathered"], E_C))
             return keep([out, st2], y2)
 
+        ONE = os.environ.get("V41_SK_BC_ONE", "0") == "1"  # B and C as ONE program, the five phases through the composer
+
+        def one():
+            po3 = sko._pieces(o, post, cb_map=None if ARENA else OUT_MAP, sem_base=WINDOWS["out"], links=1)
+            ps3 = skn._pieces(po3.outputs[1], pre, sem_base=WINDOWS["split"])
+            skt.pending_xq = ps3.outputs[4]
+            pt3 = skt._pieces(ps3.outputs[3], pad, cb_map=None if ARENA else TOPK_MAP, sem_base=WINDOWS["router"])
+            pf3 = ffn._pieces(x_rm, t["counts"], region, t["gathered"], t["wg"], t["xg"], sem_base=WINDOWS["ffn"], hub_role=True, sparse_sems=True)
+            ptl3 = tail._pieces(pf3.outputs[0], pf3.outputs[0], t["gathered"], pf3.outputs[0], t["shared"], post=(t["res"], t["pst"], t["cmb"]), ep=(pf3.outputs[0], t["gathered"], E_C),
+                                cb_map=None if ARENA else TAIL_MAP, sem_base=WINDOWS["tail"], hub_role=True, sparse_sems=True)
+            sk_phase.run_phases([po3, ps3, pt3, pf3, ptl3], "bc", sub, sp, tp, tail._node, hub=ttnn.CoreCoord(0, 0), sem_bar=SEM_BAR)
+            return keep(list(po3.outputs) + list(ps3.outputs) + list(pt3.outputs[1:3]) + list(pt3.outputs[3]) + [u for u in pt3.extra if u is not None]
+                        + [pf3.outputs[0], ptl3.outputs[1]], ptl3.outputs[0])
+
         if os.environ.get("V41_SK_BC_PROF", "0") == "1":  # the three forms under the device profiler, the log dumped between them
-            prof_r = {"calls": calls, "replays": replays, "blocks": ["five_standalone", "segb_ffn_tail", "two_programs"]}
-            for name, fn in (("us_five_standalone", five), ("us_segb_ffn_tail", bst), ("us_two_programs", two)):
+            prof_r = {"calls": calls, "replays": replays, "blocks": ["five_standalone", "segb_ffn_tail", "two_programs"] + (["one_program"] if ONE else [])}
+            if ONE:  # the words of the tail's y, one program against the five, before the timed blocks
+                chips1 = lambda u: [ttnn.to_torch(dv).reshape(-1) for dv in ttnn.get_device_tensors(u)]  # noqa: E731
+                y5, y1 = five(), one()
+                prof_r["words_tail_y_one_vs_five"] = sum(int((a != b).sum()) for a, b in zip(chips1(y5), chips1(y1)))
+                ttnn.deallocate(y5)
+                ttnn.deallocate(y1)
+                logger.info(f"V41_SK_BC_ONE words_tail_y_one_vs_five {prof_r['words_tail_y_one_vs_five']}")
+            for name, fn in (("us_five_standalone", five), ("us_segb_ffn_tail", bst), ("us_two_programs", two)) + ((("us_one_program", one),) if ONE else ()):
                 ttnn.synchronize_device(sub)
                 ttnn.ReadDeviceProfiler(sub)
                 prof_r[name] = _trace_us(sub, fn, calls, replays)
