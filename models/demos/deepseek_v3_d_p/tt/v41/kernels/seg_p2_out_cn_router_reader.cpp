@@ -46,6 +46,7 @@ void kernel_main() {
     phase_sk_cn_reader<get_compile_time_arg_val(13)>(rt, &sc);  // phase 1
     sc.close_for(1, NPH);  // closed before the done, so the router is free for its next user
     rt += get_arg_val<uint32_t>(2);
+    sc.gate();  // the release of phase 1 first, so this core's entered count for phase 2 cannot pad an earlier boundary's
     seg_reader_boundary<SEM_WDONE, SEM_BAR>(2, FLAG_CB, 0, 0, hub_x, hub_y, (epoch - 1) * (NPH - 1) + 2);  // this core's writer is done with phase 1; its CBs reset; entered phase 2
     sc.set_gate(SEM_GO, epoch, 2, NPH);  // the header waits the release at its first dependent action, then opens phase 2's connections
     if (sc.gate_open) {

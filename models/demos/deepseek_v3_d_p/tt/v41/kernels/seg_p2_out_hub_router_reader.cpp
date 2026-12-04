@@ -49,6 +49,7 @@ void kernel_main() {
     phase_sk_split_hub_reader<get_compile_time_arg_val(13)>(rt, &sc);  // phase 1
     sc.close_for(1, NPH);  // closed before the done, so the router is free for its next user
     rt += get_arg_val<uint32_t>(2);
+    sc.gate();  // the release of phase 1 first, so this core's entered count for phase 2 cannot pad an earlier boundary's
     seg_reader_boundary<SEM_WDONE, SEM_BAR>(2, FLAG_CB, 0, 0, hub_x, hub_y, (epoch - 1) * (NPH - 1) + 2);  // this core's writer is done with phase 1; its CBs reset; entered phase 2
     seg_hub_release_mcast<SEM_BAR, SEM_GO>(2, nbar, r0, nrect, epoch, NPH);  // every core entered: the release
     sc.gate_open = true;  // the hub released, so its own gate is open
