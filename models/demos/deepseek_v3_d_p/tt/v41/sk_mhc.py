@@ -131,7 +131,7 @@ class SkSplit:
             )
         return self.gamma
 
-    def _pieces(self, x, pre_prev=None, sem_base: int = 0):
+    def _pieces(self, x, pre_prev=None, sem_base: int = 0, cb_map=None):
         """The program's pieces (the phase framework): per role (``proj`` the K-split cores, ``hub``, ``cn`` the
         collapse cores) and RISC, the phase header's name, its compile-time list, its per-core runtime lists a chip
         (``rt(r, col)``) and its compute config; the CBs; the program semaphore ids (``sem_base`` on); the io tensors and
@@ -162,11 +162,12 @@ class SkSplit:
                 )
         fn_T, consts = site.fn_T, site.consts
         # CBs on every core of the program (the same L1 addresses everywhere: the split cores write the hub's cb_p)
-        cb_x, cb_xsq, cb_w, cb_const, cb_mix, cb_hi, cb_lo = 0, 1, 2, 3, 4, 5, 6  # mhc.py's projection
-        cb_p, cb_s, cb_t, cb_r, cb_r2, cb_coef, cb_mixes, cb_consts = 8, 9, 10, 11, 12, 13, 14, 15
-        cb_out = 16  # mhc.py's _CB_OUT: the projection's partial
-        cb_pre, cb_post, cb_comb, cb_ma, cb_mb, cb_rs, cb_recip, cb_tmp, cb_hdr = 17, 18, 19, 20, 21, 22, 23, 24, 25
-        cb_log, cb_skin, cb_skout = 26, 27, 28
+        m = (lambda i: i) if cb_map is None else (lambda i: cb_map[i])  # the arena's indices (sk_phase.pool_rank's maps)
+        cb_x, cb_xsq, cb_w, cb_const, cb_mix, cb_hi, cb_lo = (m(i) for i in range(7))  # mhc.py's projection
+        cb_p, cb_s, cb_t, cb_r, cb_r2, cb_coef, cb_mixes, cb_consts = (m(i) for i in range(8, 16))
+        cb_out = m(16)  # mhc.py's _CB_OUT: the projection's partial
+        cb_pre, cb_post, cb_comb, cb_ma, cb_mb, cb_rs, cb_recip, cb_tmp, cb_hdr = (m(i) for i in range(17, 26))
+        cb_log, cb_skin, cb_skout = (m(i) for i in (26, 27, 28))
         fmt_of = {}  # (index, cores) -> (format, page), what the pool needs and the binding does not read back
         cores_key = str(self.cores)  # every CB of this program is on self.cores
 
@@ -207,9 +208,9 @@ class SkSplit:
             ttnn.CBDescriptor(total_size=3 * 256, core_ranges=self.cores, format_descriptors=[page(cb_hdr, ttnn.uint32, 256)]),
         ]
         # the norm part: the collapse cores reuse the projection's CBs (same pages) and add three bf16 ones
-        cb_h, cb_nsb, cb_o = 29, 30, 31
+        cb_h, cb_nsb, cb_o = (m(i) for i in (29, 30, 31))
         B_TILE = 2048
-        cb_scaler, cb_abs, cb_scale, cb_sbc, cb_q = 32, 33, 34, 35, 36  # the QDQ epilogue
+        cb_scaler, cb_abs, cb_scale, cb_sbc, cb_q = (m(i) for i in range(32, 37))  # the QDQ epilogue
         qdq_fix = int(os.environ.get("V41_SK_QDQ_FIX", "0"))  # bit 8 = the scale-tile diagnostic, 0 = none
         if NORM and self.qdq:
             for i in (cb_scaler, cb_abs, cb_scale, cb_sbc, cb_q):
