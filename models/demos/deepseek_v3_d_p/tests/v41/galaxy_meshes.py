@@ -14,6 +14,8 @@ Galaxy chunks are multiples of 1024 (``V41MeshLayout.check_chunk``: 32 * sp * tp
 cases (512 tokens) cannot run there; tests deselect them with ``uncollect_if`` and ``on_galaxy``.
 """
 
+import os
+
 import pytest
 
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, torus_xy_device_params
@@ -22,7 +24,14 @@ GALAXY_SHAPES = ((8, 4), (4, 8))
 
 
 def galaxy_meshes(**device_overrides) -> list:
-    """``mesh_device, device_params`` params for 8x4 TorusXY and 4x8 Fabric2D; fresh dicts per call."""
+    """``mesh_device, device_params`` params for 8x4 TorusXY and 4x8 Fabric2D; fresh dicts per call.
+
+    ``V41_WORKER_L1_SIZE`` in the environment is the device open's ``worker_l1_size``
+    (bytes; ttnn/device.py:106), which sets the Tensix kernel config ring (ring = 1,572,864 - 40,960 - worker_l1_size,
+    in bytes); unset, the default (1,461,248, a 70,656 B ring)."""
+    wl1 = os.environ.get("V41_WORKER_L1_SIZE")
+    if wl1:
+        device_overrides.setdefault("worker_l1_size", int(wl1))
     return [
         pytest.param(
             (8, 4),
