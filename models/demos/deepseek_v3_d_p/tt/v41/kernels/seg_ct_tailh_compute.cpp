@@ -9,15 +9,35 @@
 // spec: ct tailh compute: sk_tail_compute
 // compile_time_args = [NPH, SEM_BAR, SEM_GO, NBAR, HUB_X, HUB_Y, FLAG_CB, EPOCH, WDONE] + [CTO_k, SEMO_k, NSEM_k, MASK_k] a phase + the phases' blocks
 //                     (SEM_BAR, SEM_GO and EPOCH are the barrier's global semaphores' ADDRESSES; WDONE the writer-done word)
-// runtime args      = [NPH] + [len_k] a phase + the phases' blocks
+// runtime args      = [NPH] + [len_k] a phase + the phases' blocks (SK_ARENA: each block begins with its CB table, phase/seg_table.hpp)
 #define SK_IN_SEGMENT 1  // the headers' standalone connection path folds away (phase/seg_conn.hpp)
+#ifdef SK_ARENA
+#define SKP_SHIMS 1  // the compute API's format-reading calls as the skp:: shims on the phase's format table (phase/skp_fmt.hpp)
+#endif
 #include "phase/sk_tail_compute.hpp"
 #include "phase/seg_compute.hpp"
 
 void kernel_main() {
     constexpr uint32_t NPH = get_compile_time_arg_val(0);
     static_assert(NPH == 1, "NPH");
+    constexpr uint32_t FLAG_CB = get_compile_time_arg_val(6);  // the phase flag's index
+    (void)FLAG_CB;
     uint32_t rt = 1 + NPH;
-    phase_sk_tail_compute<get_compile_time_arg_val(9)>(rt);  // phase 0
+#ifdef SK_ARENA
+    uint32_t arena = 0;
+    UNPACK(arena = seg_arena_base());
+    PACK(arena = seg_arena_base());  // the math thread has no cb_interface
+    (void)arena;
+    seg_compute_flag_wait(FLAG_CB, 1);
+    UNPACK((seg_cb_apply<3>(rt, arena)));
+    PACK((seg_cb_apply<3>(rt, arena)));
+    seg_fmt_apply(rt);  // every thread's format table
+#endif
+#ifdef SK_ARENA
+    const uint32_t rt0_0 = rt + 1 + 3 * get_arg_val<uint32_t>(rt);  // the phase's own list, after its table
+#else
+    const uint32_t rt0_0 = rt;
+#endif
+    phase_sk_tail_compute<get_compile_time_arg_val(9)>(rt0_0);  // phase 0
     (void)rt;
 }

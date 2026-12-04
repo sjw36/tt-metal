@@ -30,6 +30,14 @@ assert SK_SEG <= {"b", "b1"} and len(SK_SEG) <= 1, SK_SEG
 SEG_B = bool(SK_SEG)  # a segment B of either form: the FFN split deferred to the router's call
 WITH_OUT = "b" in SK_SEG  # SkOut's call deferred too, segment B whole
 CHECK = int(os.environ.get("V41_SK_SEG_CHECK", "0") or 0)
+# ``V41_SK_CBS=arena`` composes a segment on ONE host CB, the
+# arena (index 63 over the program's cores, sized by the largest phase), every other index a phase's OWN (no cb_map): the
+# kernels write each phase's extents into their cb_interface at every boundary from a per-core table in the runtime
+# arguments and the compute threads take the formats from it (kernels/phase/seg_table.hpp, skp_fmt.hpp's shims;
+# sk_phase.run_phases builds the tables). Default ``pool``: the CB pool, the maps below.
+CBS = os.environ.get("V41_SK_CBS", "pool")
+assert CBS in ("pool", "arena"), CBS
+ARENA = CBS == "arena"
 if WITH_OUT:
     # test_sk_p2: SkOut's 24 CBs on 37..57 (its hdr on 25), the split's 0..36 as they are, the router's and
     # the shared rows' named onto SkOut's where the pool joins them (the comment of test_sk_p2 has each join); the
@@ -42,6 +50,8 @@ if WITH_OUT:
     OUT_SEMS, SPLIT_SEMS, TOPK_SEMS, SEM_BAR = 0, 6, 0, 9
     OUT_HUB = 58
     SEGMENT = "p2"  # the generated kernels seg_p2_<group>_<risc>.cpp
+    if ARENA:  # every phase on its own indices
+        OUT_CB_MAP = TOPK_CB_MAP = None
 else:
     # test_sk_p1: the router's CBs after the split's 0..36: the router cores' 17 (0..15, 27) and the shared rows'
     # 11 (16..26), the latter on their own cores, so both start at 37; the semaphore windows and the barrier pair
@@ -51,6 +61,8 @@ else:
     OUT_SEMS, SPLIT_SEMS, TOPK_SEMS, SEM_BAR = 0, 0, 3, 9
     OUT_HUB = 0
     SEGMENT = "p1"  # the generated kernels seg_p1_<group>_<risc>.cpp, unchanged
+    if ARENA:
+        TOPK_CB_MAP = None
 _PENDING = []  # [(SplitPieces, x, pre_prev)]: FFN-site splits whose program has not run yet
 _PENDING_OUT = []  # [(SkOut, OutPieces, o, post)]: attention SkOuts whose program has not run yet
 _LOGGED = set()  # ids of the routers that logged their first composed call
@@ -113,8 +125,9 @@ def run_b(topk, entry, logits, padding_config):
         _LOGGED.add(id(topk))
         layer = int(getattr(getattr(topk.route, "_plan", None), "layer", -1))
         what = "SkOut, the FFN split and the route program" if WITH_OUT else "the FFN split and the route program"
+        cbs = f"the arena, {run_phases.last_pool.get('arena')} B" if ARENA else f"CB map {min(TOPK_CB_MAP.values())}..{max(TOPK_CB_MAP.values())}"
         logger.info(f"V41_SK_SEG {'b' if WITH_OUT else 'b1'}: {what} as one program ({SEGMENT}), layer {layer}, "
-                    f"{sk.n_cores + sk.NCN} split cores, {topk.n} router cores, CB map {min(TOPK_CB_MAP.values())}..{max(TOPK_CB_MAP.values())}")
+                    f"{sk.n_cores + sk.NCN} split cores, {topk.n} router cores, {cbs}")
     n = topk.__dict__.get("_seg_checked", 0)
     if n < CHECK:
         topk._seg_checked = n + 1

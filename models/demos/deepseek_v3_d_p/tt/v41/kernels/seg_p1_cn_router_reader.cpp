@@ -9,7 +9,7 @@
 // spec: p1 cn_router reader: sk_cn_reader,sk_topk_dm
 // compile_time_args = [NPH, SEM_BAR, SEM_GO, NBAR, HUB_X, HUB_Y, FLAG_CB, EPOCH, WDONE] + [CTO_k, SEMO_k, NSEM_k, MASK_k] a phase + the phases' blocks
 //                     (SEM_BAR, SEM_GO and EPOCH are the barrier's global semaphores' ADDRESSES; WDONE the writer-done word)
-// runtime args      = [NPH] + [len_k] a phase, NCONN, (2 * kind + link, index, phases) x NCONN + the phases' blocks
+// runtime args      = [NPH] + [len_k] a phase, NCONN, (2 * kind + link, index, phases) x NCONN + the phases' blocks (SK_ARENA: each block begins with its CB table, phase/seg_table.hpp)
 #define SK_IN_SEGMENT 1  // the headers' standalone connection path folds away (phase/seg_conn.hpp)
 #include "phase/sk_cn_reader.hpp"
 #include "phase/sk_topk_dm.hpp"
@@ -23,6 +23,7 @@ void kernel_main() {
     constexpr uint32_t nbar = get_compile_time_arg_val(3), hub_x = get_compile_time_arg_val(4), hub_y = get_compile_time_arg_val(5);
     (void)nbar; (void)hub_x; (void)hub_y;
     constexpr uint32_t FLAG_CB = get_compile_time_arg_val(6);  // the phase flag's index
+    (void)FLAG_CB;
     constexpr uint32_t SEM_EPOCH = get_compile_time_arg_val(7);  // this reader's epoch word (a global semaphore)
     const uint32_t epoch = gsem_epoch(SEM_EPOCH);  // bumped once a program, before any barrier
     constexpr uint32_t SEM_WDONE = get_compile_time_arg_val(8);  // this core's writer-done word (a global semaphore)
@@ -33,16 +34,35 @@ void kernel_main() {
     SegConns sc;
     sc.c0 = c0;
     sc.n = nconn;
+#ifdef SK_ARENA
+    const uint32_t arena = seg_arena_base();
+    seg_cb_apply<2>(rt, arena);  // phase 0's extents into this RISC's interface
+    seg_flag_set(FLAG_CB, 1);  // the writer and the compute threads apply theirs
+#endif
     sc.open_for(0, NPH);  // the connections phase 0 uses (or every persistent one, at phase 0)
-    phase_sk_cn_reader<get_compile_time_arg_val(9)>(rt, &sc);  // phase 0
+#ifdef SK_ARENA
+    const uint32_t rt0_0 = rt + 1 + 2 * get_arg_val<uint32_t>(rt);  // the phase's own list, after its table
+#else
+    const uint32_t rt0_0 = rt;
+#endif
+    phase_sk_cn_reader<get_compile_time_arg_val(9)>(rt0_0, &sc);  // phase 0
     sc.close_for(0, NPH);  // closed before the done, so the router is free for its next user
     rt += get_arg_val<uint32_t>(1);
-    seg_reader_boundary<SEM_WDONE, SEM_BAR>(1, FLAG_CB, 0, 0, hub_x, hub_y, (epoch - 1) * (NPH - 1) + 1);  // this core's writer is done with phase 0; its CBs reset; entered phase 1
+#ifdef SK_ARENA
+    seg_reader_boundary<SEM_WDONE, SEM_BAR>(1, FLAG_CB, 2, 0, 0, hub_x, hub_y, (epoch - 1) * (NPH - 1) + 1, rt, arena);  // this core's writer is done with phase 0; phase 1's table applied; entered phase 1
+#else
+    seg_reader_boundary<SEM_WDONE, SEM_BAR>(1, FLAG_CB, 1, 0, 0, hub_x, hub_y, (epoch - 1) * (NPH - 1) + 1, SEG_NOTAB, 0);  // this core's writer is done with phase 0; its CBs reset; entered phase 1
+#endif
     sc.set_gate(SEM_GO, epoch, 1, NPH);  // the header waits the release at its first dependent action, then opens phase 1's connections
     if (sc.gate_open) {
         sc.open_for(1, NPH);  // the hub (released) opens here; the others open inside the gate, after the release
     }
-    phase_sk_topk_dm<get_compile_time_arg_val(13), get_compile_time_arg_val(14), get_compile_time_arg_val(16)>(rt, &sc);  // phase 1
+#ifdef SK_ARENA
+    const uint32_t rt0_1 = rt + 1 + 2 * get_arg_val<uint32_t>(rt);  // the phase's own list, after its table
+#else
+    const uint32_t rt0_1 = rt;
+#endif
+    phase_sk_topk_dm<get_compile_time_arg_val(13), get_compile_time_arg_val(14), get_compile_time_arg_val(16)>(rt0_1, &sc);  // phase 1
     sc.close_for(1, NPH);  // closed before the done, so the router is free for its next user
     (void)epoch;
     (void)rt;

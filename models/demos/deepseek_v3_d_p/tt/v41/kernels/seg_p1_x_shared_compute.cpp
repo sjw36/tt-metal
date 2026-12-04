@@ -9,8 +9,11 @@
 // spec: p1 x_shared compute: -,sk_shared_compute
 // compile_time_args = [NPH, SEM_BAR, SEM_GO, NBAR, HUB_X, HUB_Y, FLAG_CB, EPOCH, WDONE] + [CTO_k, SEMO_k, NSEM_k, MASK_k] a phase + the phases' blocks
 //                     (SEM_BAR, SEM_GO and EPOCH are the barrier's global semaphores' ADDRESSES; WDONE the writer-done word)
-// runtime args      = [NPH] + [len_k] a phase + the phases' blocks
+// runtime args      = [NPH] + [len_k] a phase + the phases' blocks (SK_ARENA: each block begins with its CB table, phase/seg_table.hpp)
 #define SK_IN_SEGMENT 1  // the headers' standalone connection path folds away (phase/seg_conn.hpp)
+#ifdef SK_ARENA
+#define SKP_SHIMS 1  // the compute API's format-reading calls as the skp:: shims on the phase's format table (phase/skp_fmt.hpp)
+#endif
 #include "phase/sk_shared_compute.hpp"
 #include "phase/seg_compute.hpp"
 
@@ -18,14 +21,33 @@ void kernel_main() {
     constexpr uint32_t NPH = get_compile_time_arg_val(0);
     static_assert(NPH == 2, "NPH");
     constexpr uint32_t FLAG_CB = get_compile_time_arg_val(6);  // the phase flag's index
+    (void)FLAG_CB;
     uint32_t rt = 1 + NPH;
+#ifdef SK_ARENA
+    uint32_t arena = 0;
+    UNPACK(arena = seg_arena_base());
+    PACK(arena = seg_arena_base());  // the math thread has no cb_interface
+    (void)arena;
+#endif
     // phase 0: not on this group's cores
     rt += get_arg_val<uint32_t>(1);
     PACK((ckernel::tensix_sync()));  // phase 0's packs retired
     PACK((TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK)));  // phase 1's packer configuration waits for the packer
+#ifdef SK_ARENA
+    seg_compute_flag_wait(FLAG_CB, 2);  // the reader has zeroed every CB's counters for phase 1
+    UNPACK((seg_cb_apply<3>(rt, arena)));  // phase 1's extents and formats (the math thread has no cb_interface)
+    PACK((seg_cb_apply<3>(rt, arena)));
+    seg_fmt_apply(rt);
+#else
     seg_compute_flag_wait(FLAG_CB, 1);  // the reader has zeroed every CB's counters for phase 1
     UNPACK((seg_compute_reset_cbs()));  // the unpacker's and the packer's pointers and counts at the CBs' bases (the math thread has no cb_interface)
     PACK((seg_compute_reset_cbs()));
-    phase_sk_shared_compute<get_compile_time_arg_val(13)>(rt);  // phase 1
+#endif
+#ifdef SK_ARENA
+    const uint32_t rt0_1 = rt + 1 + 3 * get_arg_val<uint32_t>(rt);  // the phase's own list, after its table
+#else
+    const uint32_t rt0_1 = rt;
+#endif
+    phase_sk_shared_compute<get_compile_time_arg_val(13)>(rt0_1);  // phase 1
     (void)rt;
 }

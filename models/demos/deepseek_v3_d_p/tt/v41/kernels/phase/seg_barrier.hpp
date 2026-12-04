@@ -15,6 +15,7 @@
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "sk_gsem.hpp"
+#include "seg_table.hpp"  // the arena-relative CB table
 // the helpers a segment kernel calls once a phase are noinline, one copy a kernel (70,720 B against the
 // 70,656 B kernel config ring with them inlined at every barrier)
 
@@ -168,14 +169,25 @@ __attribute__((noinline)) void seg_flag_wait(uint32_t flag_cb, uint32_t k) {
 
 // the reader's whole boundary into phase k as one call (one copy a kernel: the kernel config ring is 70,656 B
 // and P2's three phases filled it): the writer's done awaited, the CBs reset when a phase follows (flag_cb < 64), the
-// next phase's window zeroed (n == 0: none), the hub told this core has entered phase k
+// next phase's window zeroed (n == 0: none), the hub told this core has entered phase k.
+// SK_ARENA: the CBs are not reset but WRITTEN for phase k from the phase's table at runtime argument
+// tab0 (seg_table.hpp; SEG_NOTAB: no kernel of phase k on this core, nothing to write), and the flag carries flag_value
+// (k + 1: phase 0 has a flag too). Without SK_ARENA the pool's form of the hand-off (tab0 unused, flag_value = k).
 template <uint32_t SEM_WDONE, uint32_t SEM_BAR>
-__attribute__((noinline)) void seg_reader_boundary(uint32_t k, uint32_t flag_cb, uint32_t win0, uint32_t nwin, uint32_t hub_x, uint32_t hub_y, uint32_t wdone_target) {
+__attribute__((noinline)) void seg_reader_boundary(uint32_t k, uint32_t flag_cb, uint32_t flag_value, uint32_t win0, uint32_t nwin, uint32_t hub_x, uint32_t hub_y, uint32_t wdone_target, uint32_t tab0, uint32_t arena) {
     gsem_wait_flag(gsem_ptr(SEM_WDONE), wdone_target);  // (epoch - 1) * (nph - 1) + k, never zeroed
+    (void)tab0;
+    (void)arena;
     if (flag_cb < SEG_NUM_CBS) {
         seg_zero_cb_counters(flag_cb);
+#ifdef SK_ARENA
+        if (tab0 != SEG_NOTAB) {
+            seg_cb_apply<2>(tab0, arena);
+        }
+#else
         seg_reset_cb_pointers();
-        seg_flag_set(flag_cb, k);
+#endif
+        seg_flag_set(flag_cb, flag_value);
     }
     seg_zero_window(win0, nwin);
     noc_semaphore_inc(get_noc_addr(hub_x, hub_y, SEM_BAR), 1);

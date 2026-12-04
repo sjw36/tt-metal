@@ -9,7 +9,7 @@
 // spec: p2 out_x_x writer: sk_out_writer,-,-
 // compile_time_args = [NPH, SEM_BAR, SEM_GO, NBAR, HUB_X, HUB_Y, FLAG_CB, EPOCH, WDONE] + [CTO_k, SEMO_k, NSEM_k, MASK_k] a phase + the phases' blocks
 //                     (SEM_BAR, SEM_GO and EPOCH are the barrier's global semaphores' ADDRESSES; WDONE the writer-done word)
-// runtime args      = [NPH] + [len_k] a phase + the phases' blocks
+// runtime args      = [NPH] + [len_k] a phase + the phases' blocks (SK_ARENA: each block begins with its CB table, phase/seg_table.hpp)
 #define SK_IN_SEGMENT 1  // the headers' standalone connection path folds away (phase/seg_conn.hpp)
 #include "phase/sk_out_writer.hpp"
 #include "phase/seg_barrier.hpp"
@@ -22,10 +22,21 @@ void kernel_main() {
     constexpr uint32_t nbar = get_compile_time_arg_val(3), hub_x = get_compile_time_arg_val(4), hub_y = get_compile_time_arg_val(5);
     (void)nbar; (void)hub_x; (void)hub_y;
     constexpr uint32_t FLAG_CB = get_compile_time_arg_val(6);  // the phase flag's index
+    (void)FLAG_CB;
     constexpr uint32_t SEM_WDONE = get_compile_time_arg_val(8);  // this core's writer-done word (a global semaphore)
     (void)SEM_WDONE;
     uint32_t rt = 1 + NPH;
-    phase_sk_out_writer<get_compile_time_arg_val(9), get_compile_time_arg_val(10)>(rt);  // phase 0
+#ifdef SK_ARENA
+    const uint32_t arena = seg_arena_base();
+    seg_flag_wait(FLAG_CB, 1);
+    seg_cb_apply<2>(rt, arena);
+#endif
+#ifdef SK_ARENA
+    const uint32_t rt0_0 = rt + 1 + 2 * get_arg_val<uint32_t>(rt);  // the phase's own list, after its table
+#else
+    const uint32_t rt0_0 = rt;
+#endif
+    phase_sk_out_writer<get_compile_time_arg_val(9), get_compile_time_arg_val(10)>(rt0_0);  // phase 0
     rt += get_arg_val<uint32_t>(1);
     seg_writer_done_local<SEM_WDONE>();  // phase 0 written out, this core's word
     // phase 1: not on this group's cores

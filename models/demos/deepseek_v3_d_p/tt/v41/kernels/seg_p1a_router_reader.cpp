@@ -9,7 +9,7 @@
 // spec: p1a router reader: sk_topk_dm
 // compile_time_args = [NPH, SEM_BAR, SEM_GO, NBAR, HUB_X, HUB_Y, FLAG_CB, EPOCH, WDONE] + [CTO_k, SEMO_k, NSEM_k, MASK_k] a phase + the phases' blocks
 //                     (SEM_BAR, SEM_GO and EPOCH are the barrier's global semaphores' ADDRESSES; WDONE the writer-done word)
-// runtime args      = [NPH] + [len_k] a phase, NRECT, (x0, y0, x1, y1, ndests) x NRECT, NCONN, (2 * kind + link, index, phases) x NCONN + the phases' blocks
+// runtime args      = [NPH] + [len_k] a phase, NRECT, (x0, y0, x1, y1, ndests) x NRECT, NCONN, (2 * kind + link, index, phases) x NCONN + the phases' blocks (SK_ARENA: each block begins with its CB table, phase/seg_table.hpp)
 #define SK_IN_SEGMENT 1  // the headers' standalone connection path folds away (phase/seg_conn.hpp)
 #include "phase/sk_topk_dm.hpp"
 #include "phase/seg_barrier.hpp"
@@ -21,6 +21,8 @@ void kernel_main() {
     constexpr uint32_t SEM_GO = get_compile_time_arg_val(2);
     constexpr uint32_t nbar = get_compile_time_arg_val(3), hub_x = get_compile_time_arg_val(4), hub_y = get_compile_time_arg_val(5);
     (void)nbar; (void)hub_x; (void)hub_y;
+    constexpr uint32_t FLAG_CB = get_compile_time_arg_val(6);  // the phase flag's index
+    (void)FLAG_CB;
     constexpr uint32_t SEM_EPOCH = get_compile_time_arg_val(7);  // this reader's epoch word (a global semaphore)
     const uint32_t epoch = gsem_epoch(SEM_EPOCH);  // bumped once a program, before any barrier
     constexpr uint32_t SEM_WDONE = get_compile_time_arg_val(8);  // this core's writer-done word (a global semaphore)
@@ -31,8 +33,18 @@ void kernel_main() {
     SegConns sc;
     sc.c0 = c0;
     sc.n = nconn;
+#ifdef SK_ARENA
+    const uint32_t arena = seg_arena_base();
+    seg_cb_apply<2>(rt, arena);  // phase 0's extents into this RISC's interface
+    seg_flag_set(FLAG_CB, 1);  // the writer and the compute threads apply theirs
+#endif
     sc.open_for(0, NPH);  // the connections phase 0 uses (or every persistent one, at phase 0)
-    phase_sk_topk_dm<get_compile_time_arg_val(9), get_compile_time_arg_val(10), get_compile_time_arg_val(12)>(rt, &sc);  // phase 0
+#ifdef SK_ARENA
+    const uint32_t rt0_0 = rt + 1 + 2 * get_arg_val<uint32_t>(rt);  // the phase's own list, after its table
+#else
+    const uint32_t rt0_0 = rt;
+#endif
+    phase_sk_topk_dm<get_compile_time_arg_val(9), get_compile_time_arg_val(10), get_compile_time_arg_val(12)>(rt0_0, &sc);  // phase 0
     sc.close_for(0, NPH);  // closed before the done, so the router is free for its next user
     (void)epoch;
     (void)rt;

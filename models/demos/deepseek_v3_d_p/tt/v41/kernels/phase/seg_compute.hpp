@@ -9,6 +9,7 @@
 // which bring the compute API (cb_interface, get_cb_tiles_received_ptr, reg_read).
 #pragma once
 #include <cstdint>
+#include "seg_table.hpp"  // the arena-relative CB table and the format table
 
 __attribute__((noinline)) void seg_compute_flag_wait(uint32_t flag_cb, uint32_t k) {
     const uint32_t p = reinterpret_cast<uint32_t>(get_cb_tiles_received_ptr(flag_cb));

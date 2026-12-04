@@ -31,6 +31,64 @@ from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import _KERNELS, SkSplit
 SEMS_PER_PHASE = 3  # SkSplit's program semaphores (one; three with the norm), windowed a phase
 RISCS = ("reader", "writer", "compute")
 SEG_PREFIX_RT = 1  # [NPH] then the lengths
+# The arena (sk_seg.ARENA, V41_SK_CBS=arena): ONE host CB
+# a program, the arena (ARENA_CB over the program's cores, the largest phase's extents), every other index a phase's own;
+# the kernels write a phase's extents into their cb_interface at every boundary from a per-core table in the runtime
+# arguments (kernels/phase/seg_table.hpp), the compute threads the four format bytes a CB too (skp_fmt.hpp's shims). The
+# format bytes are what the JIT's chlkc_descriptors.h holds for a CB of that format under the compute config, read off
+# every standalone program of this family in the cache: fp32 unpacks to Tf32 (4) unless the index's
+# UnpackToDestMode is set (then 0), packs from and to fp32; bf16 (5), bfp8_b (6), uint16 (9), int32 (8), uint32 (24) are
+# themselves in all four; bfp4_b (7) unpacks to itself and packs FROM bfp8_b.
+ARENA_CB, ARENA_PAGE, ARENA_ALIGN = 63, 64, 64
+_DF = {"FLOAT32": 0, "BFLOAT16": 5, "BFLOAT8_B": 6, "BFLOAT4_B": 7, "UINT16": 9, "INT32": 8, "UINT32": 24}
+
+
+def _fmt_word(dtype, to_dest: bool) -> int:
+    """usrc | udst << 8 | psrc << 16 | pdst << 24 of a CB of ``dtype`` (a ttnn.DataType) under the compute config."""
+    f = _DF[str(dtype).split(".")[-1]]
+    if f == 0:
+        return (0 if to_dest else 4) << 8
+    if f == 7:
+        return 7 | (7 << 8) | (6 << 16) | (7 << 24)
+    return f | (f << 8) | (f << 16) | (f << 24)
+
+
+def arena_tables(pieces: list, core_roles: dict):
+    """the arena's size and every core's table a phase (seg_table.hpp's words). A phase's extents are laid out
+    chip-wide in ``cb_specs`` order from offset 0, each ARENA_ALIGN-aligned, a multi-index descriptor (the split's cb_x /
+    cb_xsq) one extent, so a CB index has ONE base on every core it reaches (the raw multicasts into another core's CB use
+    the sender's own pointer); a core's table lists the entries of the specs that reach it, the format bytes
+    from the core's role's compute config. Returns (arena bytes, {phase: bytes}, {(core, k): {"dm": [...], "cm": [...]}})
+    with each list ``[NCB] + the entries`` (two words an entry for the data-movement RISCs, three for the compute)."""
+    arena, phase_bytes, tables = 0, {}, {}
+    for k, p in enumerate(pieces):
+        top, placed = 0, []
+        for s in p.cb_specs:
+            top = -(-top // ARENA_ALIGN) * ARENA_ALIGN
+            placed.append((s, top, _cores_of(s["cores"])))
+            top += int(s["total"])
+        phase_bytes[k] = top
+        arena = max(arena, top)
+        for core, roles in core_roles.items():
+            role = roles[k]
+            if role is None:
+                continue
+            modes = list(p.roles[role]["compute"][2].unpack_to_dest_mode)
+            dm, cm = [], []
+            for s, base, cores in placed:
+                if core not in cores:
+                    continue
+                for i, f, pg in zip(s["idx"], s["fmt"], s["page"]):
+                    pg = int(pg)
+                    npages = int(s["total"]) // pg
+                    assert base % 16 == 0 and pg % 16 == 0 and (base >> 4) < (1 << 17) and (pg >> 4) < (1 << 15) and npages < (1 << 24) and i < 64, (i, base, pg, npages)
+                    w0, w1 = i | (npages << 8), (base >> 4) | ((pg >> 4) << 17)
+                    to_dest = i < len(modes) and modes[i] != ttnn.UnpackToDestMode.Default
+                    dm += [w0, w1]
+                    cm += [w0, w1, _fmt_word(f, to_dest)]
+            tables[(core, k)] = {"dm": [len(dm) // 2] + dm, "cm": [len(cm) // 3] + cm}
+    arena = -(-arena // ARENA_PAGE) * ARENA_PAGE
+    return arena, phase_bytes, tables
 
 
 class SplitSegment:
@@ -327,6 +385,9 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
     the union of its phases' (one fidelity, the fp32 unpack modes by index)."""
     nph = len(pieces)
     assert nph >= 1
+    from models.demos.deepseek_v3_d_p.tt.v41 import sk_seg  # ARENA (sk_seg reads the environment; imported here, sk_mhc imports sk_seg)
+
+    ARENA = sk_seg.ARENA
     # --- the cores a role and the groups: a core's group is the tuple of its role (or None) in every phase
     rt0 = [p.rt(0, 0) for p in pieces]  # the core layout (the same on every chip)
     core_roles = {}
@@ -362,7 +423,18 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
     # size where an index is shared across pieces (the two splits' rule)
     if pool is None:
         pool = all(hasattr(p, "cb_specs") for p in pieces)
-    if pool:
+    tables = None
+    if ARENA:  # one host CB, the arena; the phases' CBs are written by the kernels from the tables
+        from loguru import logger
+
+        arena_bytes, phase_bytes, tables = arena_tables(pieces, core_roles)
+        cbs = [ttnn.CBDescriptor(total_size=arena_bytes, core_ranges=_rect_set(all_cores),
+                                 format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=ARENA_CB, data_format=ttnn.uint32, page_size=ARENA_PAGE)])]
+        used_idx = {ARENA_CB}
+        entries = {k: max(tables[(c, k)]["dm"][0] for c in all_cores if (c, k) in tables) for k in range(nph)}
+        run_phases.last_pool = {"arena": arena_bytes, "phase_bytes": phase_bytes, "max_entries_a_phase": entries}
+        logger.info(f"V41_SK_ARENA {name}: the arena {arena_bytes} B on every core (the phases {phase_bytes}), at most {entries} CB entries a core a phase")
+    elif pool:
         cbs, regions, per_core = pool_cbs(pieces)
         run_phases.last_pool = {"regions": len(regions), "bytes_total": sum(r["size"] for r in regions),
                                 "max_indices_a_core": max(len(v) for v in per_core.values()),
@@ -439,6 +511,8 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
         modes = [ttnn.UnpackToDestMode.Default] * 64
         any_mode = False
         phase_of = [k for k, role in enumerate(roles) if role]
+        if ARENA:  # the compute threads read no JIT format array (the shims read the phase's table): no modes
+            phase_of = []
         for k, c in zip(phase_of, cfgs):
             for i, m in enumerate(list(c.unpack_to_dest_mode)):
                 if m != ttnn.UnpackToDestMode.Default:
@@ -527,8 +601,11 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
                     for ct in cts:
                         ct_all += ct
                     ra = ttnn.RuntimeArgs()
+                    rta_max = 0
                     for core in cores:
                         blocks = [list(rts[k][role][risc][core]) if role else [] for k, role in enumerate(roles)]
+                        if ARENA:  # a phase's block begins with its CB table (seg_table.hpp)
+                            blocks = [(tables[(core, k)]["cm" if risc == "compute" else "dm"] + b) if roles[k] else b for k, b in enumerate(blocks)]
                         prefix = [nph] + [len(b) for b in blocks]
                         if is_hub_group and risc == "reader" and core == hub_xy and nph > 1:
                             prefix += [len(rects)] + rect_words
@@ -545,12 +622,17 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
                         for b in blocks:
                             args += b
                         ra[core[0]][core[1]] = args
+                        rta_max = max(rta_max, len(args))
                     config = merged_compute(roles, cores) if risc == "compute" else (
                         ttnn.ReaderConfigDescriptor() if risc == "reader" else ttnn.WriterConfigDescriptor())
                     for core in cores:
                         kindex[(core, risc)] = len(kernels)
-                    kernels.append(ttnn.KernelDescriptor(kernel_source=f"{_KERNELS}/seg_{name}_{lab}_{risc}.cpp", core_ranges=core_set,
-                                                         compile_time_args=ct_all, runtime_args=ra, config=config))
+                    kd = dict(kernel_source=f"{_KERNELS}/seg_{name}_{lab}_{risc}.cpp", core_ranges=core_set, compile_time_args=ct_all, runtime_args=ra, config=config)
+                    if ARENA:
+                        kd["defines"] = [("SK_ARENA", "1")]  # the kernels' arena form (gen_seg.py's #ifdef SK_ARENA blocks)
+                        if r == 0 and col == 0:
+                            run_phases.last_pool.setdefault("rta_words", {})[f"{lab}/{risc}"] = rta_max  # the ring's RTA share, a group and RISC
+                    kernels.append(ttnn.KernelDescriptor(**kd))
             # one descriptor an id over the union of the cores that use it (two phases sharing a window declare
             # the same id on cores in common, and the program rejects an id declared twice on a core)
             by_id = {}

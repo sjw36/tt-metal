@@ -27,6 +27,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.sk_attn import SkOut, _column_copy
 from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import SkSplit
 from models.demos.deepseek_v3_d_p.tt.v41.sk_moe import SK_MOE, SkTopk
 from models.demos.deepseek_v3_d_p.tt.v41.sk_phase import run_phases
+from models.demos.deepseek_v3_d_p.tt.v41.sk_seg import ARENA  # V41_SK_CBS=arena, every phase on its own indices
 
 GROUPS, IN_PER_GROUP, RANK, HIDDEN = 8, 4096, 1024, 5120
 OUT_HUB = 58  # (10, 4): idle in the P1 layout
@@ -49,6 +50,8 @@ TOPK_MAP.update({21: 37, 17: 38, 16: 39, 20: 40, 19: 49, 23: 50, 24: 52, 25: 44,
 if os.environ.get("V41_SK_P2_SHARED_FRESH", "0") == "1":  # a bisection: the shared rows on indices SkOut never
     # touches on their cores (the split is not on them), so a fill SkOut leaves on a named index cannot reach them
     TOPK_MAP.update({21: 0, 17: 1, 16: 2, 20: 3, 19: 4, 23: 5, 24: 6, 25: 7, 26: 8, 22: 9, 18: 10})
+if ARENA:  # no CB map, the arena
+    OUT_MAP = TOPK_MAP = None
 SEM_OUT, SEM_SPLIT, SEM_TOPK, SEM_BAR = 0, 6, 0, 9  # the router window [0, 6) is SkOut [0, 5) widened (two phases apart: zeroed); the split at [6, 9); the connections need three ids a core
 
 
