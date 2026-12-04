@@ -8,7 +8,7 @@
 //  - a COUNTER: remote noc_semaphore_inc's, one waiting RISC, waited once (or cumulatively) a program; the waiter zeroes
 //    it right after its last wait (every increment of this program has arrived, the next program's come after this
 //    program ends), as the pieces' gready / grx have always done;
-//  - a FLAG: one RISC sets its own word to a value and multicasts it; the value is EPOCH * 16 + k (k < 16 the step), where
+//  - a FLAG: one RISC sets its own word to a value and multicasts it; the value is EPOCH * 256 + k (k < 256 the step), where
 //    EPOCH is a per-RISC word every participating RISC bumps once at its kernel's start (gsem_epoch), so a flag is never
 //    reset and a stale value from an earlier program can never satisfy a wait (the comparison is wrap-safe). A flag that
 //    also carries data (an address) has the data in a second word, written before the flag.
@@ -34,7 +34,7 @@ inline uint32_t gsem_epoch(uint32_t addr) {
     return e;
 }
 
-inline uint32_t gsem_flag_value(uint32_t epoch, uint32_t k) { return epoch * 16u + k; }
+inline uint32_t gsem_flag_value(uint32_t epoch, uint32_t k) { return epoch * 256u + k; }  // k < 256 (the FFN's actgo carries the pass)
 
 // a flag's wait: the word has reached the value (wrap-safe)
 inline void gsem_wait_flag(volatile tt_l1_ptr uint32_t* p, uint32_t value) {

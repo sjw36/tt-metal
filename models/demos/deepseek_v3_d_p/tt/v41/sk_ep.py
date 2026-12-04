@@ -78,6 +78,7 @@ class SkEpFfn(EpFfnDecode):
         composer passes none). ``fidelity_in_kernel``: the compute header pins its matmuls at LoFi
         (kernels/phase/sk_mm_fid.hpp), so a segment's compute kernel may be another phase's fidelity; the standalone
         wrapper passes the kernel's."""
+        GA = [ttnn.get_global_semaphore_address(g) for g in self.gsem_ffn]  # the global semaphores' addresses
         assert x_rm.dtype == ttnn.bfloat16 and x_rm.layout == ttnn.ROW_MAJOR_LAYOUT, (x_rm.dtype, x_rm.layout)
         assert gathered.dtype == ttnn.uint16 and gathered.layout == ttnn.TILE_LAYOUT, (gathered.dtype, gathered.layout)
         assert wg.dtype == ttnn.bfloat16 and wg.layout == ttnn.TILE_LAYOUT, (wg.dtype, wg.layout)
@@ -217,7 +218,6 @@ class SkEpFfn(EpFfnDecode):
         hx, hy = self.xh_logical.x, self.xh_logical.y
         xh_noc = device.worker_core_from_logical_core(self.xh_logical)
         gready = ttnn.get_global_semaphore_address(self.gsem_xready) if epx else 0
-        GA = [ttnn.get_global_semaphore_address(g) for g in self.gsem_ffn]
         grx = ttnn.get_global_semaphore_address(self.gsem_xrx) if epx else 0
         this = self
 
