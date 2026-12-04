@@ -36,6 +36,8 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/dataflow_buffer.h"
 
+#include "phase/skp_fmt.hpp"  // the skp:: shims of the format-reading compute API calls; the API itself unless SKP_SHIMS
+
 template <uint32_t CTO, uint32_t MASK>
 inline void phase_sk_topk_compute(const uint32_t RT0) {
 #define SK_ROLE(r) ((MASK >> (r)) & 1u)  // the roles this kernel's cores take
@@ -63,12 +65,12 @@ inline void phase_sk_topk_compute(const uint32_t RT0) {
             return;
         }
         DataflowBuffer gx(cb_gx), gw(cb_gw), gp(cb_gp), gr(cb_grecv), gc(cb_gc), gs(cb_gsum);
-        compute_kernel_hw_startup<SrcOrder::Reverse>(cb_gx, cb_gw, cb_gp);
+        skp::startup(cb_gw, cb_gx, cb_gp);
         // this core's K segment: DST[0] = sum_t x[0, k] @ W[k, n] in fp32
         gx.wait_front(LQ);
         gw.wait_front(LQ);
-        reconfig_data_format(cb_gw, cb_gx);
-        pack_reconfig_data_format(cb_gp);
+        skp::reconf_ab(cb_gw, cb_gx);
+        skp::pack_reconf(cb_gp);
         matmul_init(cb_gx, cb_gw);
         tile_regs_acquire();
         for (uint32_t t = 0; t < LQ; ++t) {
@@ -88,20 +90,20 @@ inline void phase_sk_topk_compute(const uint32_t RT0) {
         // the chip partial: ((p0 + p1) + p2) + .. in fp32 (unpacked to DST as fp32), packed bf16
         gp.wait_front(1);
         gr.wait_front(KS - 1);
-        reconfig_data_format_srca(cb_gp);
-        copy_init(cb_gp);
+        skp::reconf_a(cb_gp);
+        skp::copy_init(cb_gp);
         tile_regs_acquire();
-        copy_tile(cb_gp, 0, 0);
-        reconfig_data_format_srca(cb_grecv);
-        copy_init(cb_grecv);
+        skp::copy_tile(cb_gp, 0, 0);
+        skp::reconf_a(cb_grecv);
+        skp::copy_init(cb_grecv);
         add_binary_tile_init();
         for (uint32_t q = 0; q + 1 < KS; ++q) {
-            copy_tile(cb_grecv, q, 1);
+            skp::copy_tile(cb_grecv, q, 1);
             add_binary_tile(0, 1, 0);
         }
         tile_regs_commit();
         tile_regs_wait();
-        pack_reconfig_data_format(cb_gc);
+        skp::pack_reconf(cb_gc);
         gc.reserve_back(1);
         pack_tile(0, cb_gc);
         gc.push_back(1);
@@ -110,11 +112,11 @@ inline void phase_sk_topk_compute(const uint32_t RT0) {
         gr.pop_front(KS - 1);
         // the logits tile: (s0 + s1) + (s2 + s3) of the four chip partials, fp32, packed bf16
         gs.wait_front(TP);
-        reconfig_data_format_srca(cb_gsum);
-        copy_init(cb_gsum);
+        skp::reconf_a(cb_gsum);
+        skp::copy_init(cb_gsum);
         tile_regs_acquire();
         for (uint32_t q = 0; q < TP; ++q) {
-            copy_tile(cb_gsum, q, q);
+            skp::copy_tile(cb_gsum, q, q);
         }
         add_binary_tile_init();
         add_binary_tile(0, 1, 0);
@@ -122,7 +124,7 @@ inline void phase_sk_topk_compute(const uint32_t RT0) {
         add_binary_tile(0, 2, 0);
         tile_regs_commit();
         tile_regs_wait();
-        pack_reconfig_data_format(cb_l);
+        skp::pack_reconf(cb_l);
         lb.reserve_back(1);
         pack_tile(0, cb_l);
         lb.push_back(1);
@@ -132,13 +134,13 @@ inline void phase_sk_topk_compute(const uint32_t RT0) {
         if (SK_ROLE(1) && !is_col) {  // a row core's top-k, only where a group has row cores
             return;
         }
-        compute_kernel_hw_startup(cb_l, cb_bias, cb_u);
+        skp::startup(cb_l, cb_bias, cb_u);
     }
     lb.wait_front(1);
-    reconfig_data_format_srca(cb_l);
-    copy_init(cb_l);
+    skp::reconf_a(cb_l);
+    skp::copy_init(cb_l);
     tile_regs_acquire();
-    copy_tile(cb_l, 0, 0);
+    skp::copy_tile(cb_l, 0, 0);
     softplus_tile_init();
     softplus_tile(0, 0x3F800000u, 0x3F800000u, 0x41A00000u);
     sqrt_tile_init();
@@ -146,7 +148,7 @@ inline void phase_sk_topk_compute(const uint32_t RT0) {
     tile_regs_commit();
     ub.reserve_back(1);
     tile_regs_wait();
-    pack_reconfig_data_format(cb_u);
+    skp::pack_reconf(cb_u);
     pack_tile(0, cb_u);
     tile_regs_release();
     ub.push_back(1);
@@ -154,14 +156,14 @@ inline void phase_sk_topk_compute(const uint32_t RT0) {
 
     ub.wait_front(1);
     bb.wait_front(1);
-    reconfig_data_format(cb_u, cb_bias);
+    skp::reconf_ab(cb_u, cb_bias);
     add_init(cb_u, cb_bias);
     tile_regs_acquire();
     add_tiles(cb_u, cb_bias, 0, 0, 0);
     tile_regs_commit();
     kb.reserve_back(1);
     tile_regs_wait();
-    pack_reconfig_data_format(cb_b);
+    skp::pack_reconf(cb_b);
     pack_tile(0, cb_b);
     tile_regs_release();
     kb.push_back(1);

@@ -8,6 +8,7 @@
 // thread's cb_interface and format table written from the row: phase/skp_fmt.hpp), then the kind's body selected by the
 // row's KIND word, on the raw LLK format path. The compile-time list is empty; the kernel's MATH_FIDELITY (HiFi4) and
 // DST_SYNC_MODE (Full) are the compute config's, one for every kind of the program.
+#define SKP_SHIMS 1  // the shim form of phase/skp_fmt.hpp (the default became the API, for the phase headers' standalone kernels)
 #include <cstdint>
 #include "phase/skp_split_compute.hpp"
 

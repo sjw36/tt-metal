@@ -46,6 +46,8 @@
 
 constexpr uint32_t NONE = 0xFFFFFFFFu;
 
+#include "phase/skp_fmt.hpp"  // the skp:: shims of the format-reading compute API calls; the API itself unless SKP_SHIMS
+
 template <uint32_t CTO, ckernel::MathFidelity FID = ckernel::MathFidelity::LoFi>
 inline void phase_sk_ep_compute(const uint32_t RT0) {
     const uint32_t my_ngu = get_arg_val<uint32_t>(RT0 + 0);
@@ -84,7 +86,7 @@ inline void phase_sk_ep_compute(const uint32_t RT0) {
     DataflowBuffer xb(cb_x), gate(cb_gate), up(cb_up), down(cb_down), act(cb_act), actf(cb_actf), scr(cb_scr);
     DataflowBuffer done(cb_done), out(cb_out), cbP(cb_P), yx(cb_yx), acc(cb_acc);
     (void)yx;
-    compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x, cb_gate, cb_act);
+    skp::startup(cb_gate, cb_x, cb_act);
 
     // the scratch page: counts [E], the chip's expert table [EPC], the region offsets [E], each at a 64-byte aligned
     // offset (a Blackhole DRAM read lands at an L1 address aligned like its source modulo 64: back to back, the region
@@ -138,7 +140,7 @@ inline void phase_sk_ep_compute(const uint32_t RT0) {
         if (my_ngu != NONE) {
             tile_regs_acquire();
             // the unpacker's A operand is bfp4 weights again (a tilize leaves it at the row-major x's bf16)
-            reconfig_data_format_srca(cb_gate);
+            skp::reconf_a(cb_gate);
             sk_mm_init<FID>(cb_x, cb_gate);
             for (uint32_t kb = 0; kb < KT; kb += BLK_GU) {
                 gate.wait_front(BLK_GU * TPC);
@@ -158,7 +160,7 @@ inline void phase_sk_ep_compute(const uint32_t RT0) {
             }
             tile_regs_commit();
             tile_regs_wait();
-            pack_reconfig_data_format(cb_act);
+            skp::pack_reconf(cb_act);
             act.reserve_back(TPC);
             for (uint32_t j = 0; j < TPC; ++j) {
                 pack_tile(j, cb_act);
@@ -169,7 +171,7 @@ inline void phase_sk_ep_compute(const uint32_t RT0) {
         actf.wait_front(NT_GU);
         if (nd_count > 0) {
             tile_regs_acquire();
-            reconfig_data_format_srca(cb_down);
+            skp::reconf_a(cb_down);
             sk_mm_block_init<FID>(cb_actf, cb_down, 0, nd_count, 1, 1);
             for (uint32_t kb = 0; kb < KD; kb += BLK_D) {
                 down.wait_front(BLK_D * nd_count);
@@ -182,34 +184,34 @@ inline void phase_sk_ep_compute(const uint32_t RT0) {
             // the weighting: DST[j] = DST[j] * W, then + the partial of the earlier passes (fp32 throughout)
             constexpr uint32_t WD = 2, AD = 3;  // nd_count <= 2: four fp32 DST tiles
             cbP.wait_front(1);
-            reconfig_data_format_srca(cb_down, cb_P);
-            copy_init(cb_P);
-            copy_tile(cb_P, 0, WD);
+            skp::reconf_a(cb_P);
+            skp::copy_init(cb_P);
+            skp::copy_tile(cb_P, 0, WD);
             mul_binary_tile_init();
             for (uint32_t j = 0; j < nd_count; ++j) {
                 mul_binary_tile(j, WD, j);
             }
             if (p > 0) {
                 acc.wait_front(nd_count);
-                reconfig_data_format_srca(cb_P, cb_acc);
-                copy_init(cb_acc);
+                skp::reconf_a(cb_acc);
+                skp::copy_init(cb_acc);
                 add_binary_tile_init();
                 for (uint32_t j = 0; j < nd_count; ++j) {
-                    copy_tile(cb_acc, j, AD);
+                    skp::copy_tile(cb_acc, j, AD);
                     add_binary_tile(j, AD, j);
                 }
             }
             tile_regs_commit();
             tile_regs_wait();
             if (p + 1 == n_pass) {
-                pack_reconfig_data_format(cb_out);  // bf16, the chip's partial tile row
+                skp::pack_reconf(cb_out);  // bf16, the chip's partial tile row
                 out.reserve_back(nd_count);
                 for (uint32_t j = 0; j < nd_count; ++j) {
                     pack_tile(j, cb_out);
                 }
                 out.push_back(nd_count);
             } else {
-                pack_reconfig_data_format(cb_acc);
+                skp::pack_reconf(cb_acc);
                 acc.reserve_back(nd_count);
                 for (uint32_t j = 0; j < nd_count; ++j) {
                     pack_tile(j, cb_acc);

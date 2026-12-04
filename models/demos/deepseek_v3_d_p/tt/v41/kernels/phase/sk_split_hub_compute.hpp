@@ -37,6 +37,8 @@
 #include "api/dataflow/circular_buffer.h"
 #include "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/mhc_split_sinkhorn/device/kernels/compute/mhc_sinkhorn_sfpu.h"
 
+#include "phase/skp_fmt.hpp"  // the skp:: shims of the format-reading compute API calls; the API itself unless SKP_SHIMS
+
 template <uint32_t CTO>
 struct SplitHubCompute {
 static constexpr uint32_t CB_P = get_compile_time_arg_val(CTO + 0);
@@ -74,7 +76,7 @@ static __attribute__((noinline)) void mm(  // one copy (the kernel config ring)
 uint32_t a, uint32_t b_tile, uint32_t out) {
     CircularBuffer cb_a(a), cb_out(out);
     cb_a.wait_front(1);
-    reconfig_data_format(a, CB_CONSTS);
+    skp::reconf_ab(a, CB_CONSTS);
     matmul_init(a, CB_CONSTS);
     tile_regs_acquire();
     matmul_tiles(a, CB_CONSTS, 0, b_tile, 0);
@@ -90,7 +92,7 @@ static __attribute__((noinline)) void add_bias(  // one copy (the kernel config 
 uint32_t a, uint32_t b_tile, uint32_t out) {
     CircularBuffer cb_a(a), cb_out(out);
     cb_a.wait_front(1);
-    reconfig_data_format(a, CB_CONSTS);
+    skp::reconf_ab(a, CB_CONSTS);
     add_tiles_init(a, CB_CONSTS);
     tile_regs_acquire();
     add_tiles(a, CB_CONSTS, 0, b_tile, 0);
@@ -108,7 +110,7 @@ uint32_t a, uint32_t b, uint32_t out) {
     CircularBuffer cb_a(a), cb_b(b), cb_out(out);
     cb_a.wait_front(1);
     cb_b.wait_front(1);
-    reconfig_data_format(a, b);
+    skp::reconf_ab(a, b);
     mul_tiles_init(a, b);
     tile_regs_acquire();
     mul_tiles(a, b, 0, 0, 0);
@@ -128,10 +130,10 @@ static __attribute__((noinline)) void unary(  // one copy (the kernel config rin
 uint32_t a, uint32_t op, uint32_t scalar_bits, uint32_t out) {
     CircularBuffer cb_a(a), cb_out(out);
     cb_a.wait_front(1);
-    reconfig_data_format_srca(a);
-    copy_tile_to_dst_init_short(a);
+    skp::reconf_a(a);
+    skp::copy_init(a);
     tile_regs_acquire();
-    copy_tile(a, 0, 0);
+    skp::copy_tile(a, 0, 0);
     if (op == OP_EXP) {
         unary_min_tile_init();
         unary_min_tile(0, 0x42a00000u);  // min(x, 80.0f)
@@ -175,13 +177,13 @@ static __attribute__((noinline)) void sum_tiles(  // one copy (the kernel config
 uint32_t cb, uint32_t n, uint32_t out, uint32_t out2) {
     CircularBuffer in(cb), o(out);
     in.wait_front(n);
-    reconfig_data_format_srca(cb);
-    copy_tile_to_dst_init_short(cb);
+    skp::reconf_a(cb);
+    skp::copy_init(cb);
     tile_regs_acquire();
-    copy_tile(cb, 0, 0);
+    skp::copy_tile(cb, 0, 0);
     add_binary_tile_init();
     for (uint32_t i = 1; i < n; ++i) {
-        copy_tile(cb, i, 1);
+        skp::copy_tile(cb, i, 1);
         add_binary_tile(0, 1, 0);
     }
     tile_regs_commit();
@@ -201,7 +203,7 @@ uint32_t cb, uint32_t n, uint32_t out, uint32_t out2) {
     static void run(const uint32_t RT0) {
     constexpr uint32_t iters = get_compile_time_arg_val(CTO + 18);
     constexpr uint32_t eps_bits = get_compile_time_arg_val(CTO + 19);
-    compute_kernel_hw_startup(CB_P, CB_CONSTS, CB_S);  // must precede any other compute work
+    skp::startup(CB_P, CB_CONSTS, CB_S);  // must precede any other compute work
 
     // 1. the chip's sum of the K splits; 2. the TP sum
     sum_tiles(CB_P, S, CB_S, CB_S);
@@ -212,13 +214,13 @@ uint32_t cb, uint32_t n, uint32_t out, uint32_t out2) {
         CircularBuffer r2(CB_R2), coef(CB_COEF), mx(CB_MIXES);
         r2.wait_front(1);
         coef.wait_front(1);
-        reconfig_data_format_srca(CB_COEF);
-        copy_tile_to_dst_init_short(CB_COEF);
+        skp::reconf_a(CB_COEF);
+        skp::copy_init(CB_COEF);
         tile_regs_acquire();
-        copy_tile(CB_COEF, 0, 1);
+        skp::copy_tile(CB_COEF, 0, 1);
         rsqrt_tile_init();
         rsqrt_tile(1);
-        copy_tile(CB_R2, 0, 0);
+        skp::copy_tile(CB_R2, 0, 0);
         mul_binary_tile_init();
         mul_binary_tile(0, 1, 0);
         tile_regs_commit();
@@ -264,10 +266,10 @@ uint32_t cb, uint32_t n, uint32_t out, uint32_t out2) {
         // mhc_split_sinkhorn_compute.cpp's SFPU branch, unchanged: the reader has permuted the logits into CB_SKIN
         CircularBuffer cb_skin(CB_SKIN), cb_skout(CB_SKOUT);
         cb_skin.wait_front(1);
-        reconfig_data_format_srca(CB_SKIN);
-        copy_tile_to_dst_init_short(CB_SKIN);
+        skp::reconf_a(CB_SKIN);
+        skp::copy_init(CB_SKIN);
         tile_regs_acquire();
-        copy_tile(CB_SKIN, 0, 0);
+        skp::copy_tile(CB_SKIN, 0, 0);
         unary_min_tile_init();
         unary_min_tile(0, 0x42a00000u);  // min(x, 80.0f), as the matmul form
         exp_tile_init();

@@ -44,6 +44,8 @@ ALWI void sk_matmul_tiles_hifi2(std::uint32_t in0_cb_id, std::uint32_t in1_cb_id
     MATH((llk_math_matmul<ckernel::MathFidelity::HiFi2, MM_THROTTLE>(idst)));
 }
 
+#include "phase/skp_fmt.hpp"  // the skp:: shims of the format-reading compute API calls; the API itself unless SKP_SHIMS
+
 template <uint32_t CTO>
 inline void phase_sk_shared_compute(const uint32_t RT0) {
     constexpr uint32_t cb_sx = get_compile_time_arg_val(CTO + 0);
@@ -64,13 +66,13 @@ inline void phase_sk_shared_compute(const uint32_t RT0) {
 
     DataflowBuffer sx(cb_sx), sw(cb_sw), sp(cb_sp), srecv(cb_srecv), sgu(cb_sgu), sacto(cb_sacto), sact(cb_sact);
     DataflowBuffer sdw(cb_sdw), so(cb_sout);
-    compute_kernel_hw_startup<SrcOrder::Reverse>(cb_sx, cb_sw, cb_sp);
+    skp::startup(cb_sw, cb_sx, cb_sp);
 
     if (role == 0 && n_gu > 0) {  // the segment's gate / up columns
         sx.wait_front(XQ);
         sw.wait_front(n_gu * XQ);
-        reconfig_data_format(cb_sw, cb_sx);
-        pack_reconfig_data_format(cb_sp);
+        skp::reconf_ab(cb_sw, cb_sx);
+        skp::pack_reconf(cb_sp);
         sk_matmul_init_hifi2(cb_sx, cb_sw);
         for (uint32_t u = 0; u < n_gu; ++u) {
             tile_regs_acquire();
@@ -91,39 +93,39 @@ inline void phase_sk_shared_compute(const uint32_t RT0) {
     if (n_pairs > 0) {  // an owner: gate and up summed over the four segments, rounded bf16, then the GLU
         srecv.wait_front(8 * n_pairs);
         for (uint32_t p = 0; p < n_pairs; ++p) {
-            reconfig_data_format_srca(cb_srecv);
-            copy_init(cb_srecv);
+            skp::reconf_a(cb_srecv);
+            skp::copy_init(cb_srecv);
             tile_regs_acquire();
             for (uint32_t up = 0; up < 2; ++up) {
                 const uint32_t base = (p * 2 + up) * 4;
-                copy_tile(cb_srecv, base, up);
-                copy_tile(cb_srecv, base + 1, 2);
+                skp::copy_tile(cb_srecv, base, up);
+                skp::copy_tile(cb_srecv, base + 1, 2);
                 add_binary_tile_init();
                 add_binary_tile(up, 2, up);
-                copy_tile(cb_srecv, base + 2, 2);
+                skp::copy_tile(cb_srecv, base + 2, 2);
                 add_binary_tile(up, 2, up);
-                copy_tile(cb_srecv, base + 3, 2);
+                skp::copy_tile(cb_srecv, base + 3, 2);
                 add_binary_tile(up, 2, up);
             }
             tile_regs_commit();
             tile_regs_wait();
-            pack_reconfig_data_format(cb_sgu);
+            skp::pack_reconf(cb_sgu);
             sgu.reserve_back(2);
             pack_tile(0, cb_sgu);
             pack_tile(1, cb_sgu);
             sgu.push_back(2);
             tile_regs_release();
             sgu.wait_front(2);
-            reconfig_data_format_srca(cb_sgu);
-            copy_init(cb_sgu);
+            skp::reconf_a(cb_sgu);
+            skp::copy_init(cb_sgu);
             tile_regs_acquire();
-            copy_tile(cb_sgu, 0, 0);
-            copy_tile(cb_sgu, 1, 1);
+            skp::copy_tile(cb_sgu, 0, 0);
+            skp::copy_tile(cb_sgu, 1, 1);
             clamped_silu_glu_tile_init();
             clamped_silu_glu_tile(0, 1, 0);  // silu(min(gate, 10)) * clamp(up, -10, 10)
             tile_regs_commit();
             tile_regs_wait();
-            pack_reconfig_data_format(cb_sacto);
+            skp::pack_reconf(cb_sacto);
             sacto.reserve_back(1);
             pack_tile(0, cb_sacto);
             sacto.push_back(1);
@@ -136,8 +138,8 @@ inline void phase_sk_shared_compute(const uint32_t RT0) {
     if (n_down > 0) {  // the down columns over the activated row
         sact.wait_front(NI);
         sdw.wait_front(n_down * NI);
-        reconfig_data_format(cb_sdw, cb_sact);
-        pack_reconfig_data_format(cb_sout);
+        skp::reconf_ab(cb_sdw, cb_sact);
+        skp::pack_reconf(cb_sout);
         sk_matmul_init_hifi2(cb_sact, cb_sdw);
         for (uint32_t u = 0; u < n_down; ++u) {
             tile_regs_acquire();

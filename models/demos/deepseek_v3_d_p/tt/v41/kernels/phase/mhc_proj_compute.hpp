@@ -34,6 +34,8 @@
 #include "api/compute/eltwise_unary/bitwise.h"
 #include "api/dataflow/dataflow_buffer.h"
 
+#include "phase/skp_fmt.hpp"  // the skp:: shims of the format-reading compute API calls; the API itself unless SKP_SHIMS
+
 template <uint32_t CTO>
 inline void phase_mhc_proj_compute(const uint32_t RT0) {
     const uint32_t row_count = get_arg_val<uint32_t>(RT0 + 0);
@@ -69,7 +71,7 @@ inline void phase_mhc_proj_compute(const uint32_t RT0) {
     DataflowBuffer hi(cb_hi);
     DataflowBuffer lo(cb_lo);
     DataflowBuffer out(cb_out);
-    compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x, cb_w, cb_out);
+    skp::startup(cb_w, cb_x, cb_out);
     consts.wait_front(1);
 
     for (uint32_t r = 0; r < row_count; ++r) {
@@ -82,15 +84,15 @@ inline void phase_mhc_proj_compute(const uint32_t RT0) {
                 matmul_tiles(cb_x, cb_w, i, i, MIX);  // DST[MIX] += x_k @ w_k
             }
             xsq.wait_front(BK);
-            copy_init(cb_xsq);
+            skp::copy_init(cb_xsq);
             if (b == 0) {
-                copy_tile(cb_xsq, 0, IN);
+                skp::copy_tile(cb_xsq, 0, IN);
                 mul_binary_tile_init();
                 mul_binary_tile(IN, IN, SQ);
             }
             addcmul_tile_init();
             for (uint32_t i = (b == 0); i < BK; ++i) {
-                copy_tile(cb_xsq, i, IN);
+                skp::copy_tile(cb_xsq, i, IN);
                 addcmul_tile<DataFormat::Float32>(SQ, IN, IN, SQ, ONE);  // DST[SQ] += x_k * x_k
             }
             x.pop_front(BK);
@@ -123,8 +125,8 @@ inline void phase_mhc_proj_compute(const uint32_t RT0) {
         hi.wait_front(1);
         lo.wait_front(1);
         tile_regs_acquire();
-        copy_init(cb_mix);
-        copy_tile(cb_mix, 0, MIX);
+        skp::copy_init(cb_mix);
+        skp::copy_tile(cb_mix, 0, MIX);
         matmul_init(cb_hi, cb_const, 0);
         matmul_tiles(cb_hi, cb_const, 0, E_TILE, MIX);  // DST[MIX][:, MIX_COL] += rowsum(S_hi)
         matmul_init(cb_lo, cb_const, 0);

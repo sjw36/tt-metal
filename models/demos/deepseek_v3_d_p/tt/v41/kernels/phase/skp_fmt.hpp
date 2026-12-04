@@ -22,16 +22,28 @@
 // (llk_unpack_AB_reduce_init: "format-free at the op level") and SFPU calls read no format array and stay the API's.
 // The dest path of a copy is decided by the format values, as the API's own UnpackToDestEn form does on Blackhole
 // (bcast.h:40-46: Float32 / UInt32 / Int32 dst -> unpack to dest), so the table's udst byte selects it.
+// The eight compute phase headers call these shims at every format-reading
+// site. The shim form needs SKP_SHIMS (a segment kernel under SK_ARENA defines it, kernels/skp_compute.cpp
+// too); without it, and under SKP_API, every shim is the compute API's own call on the JIT arrays, so a standalone
+// program's kernels and the pool's segment kernels are what they were.
 #pragma once
 #include <cstdint>
 
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/bcast.h"
+#include "api/compute/pack.h"
+#include "tensor_shape.h"  // ckernel::TensorShape on every thread (reduce.h brought it to the headers that reduce; sk_ep / sk_tail do not)
 #include "skp_desc.hpp"
 
 namespace skp {
 
-#ifdef SKP_API
+#if defined(SKP_API) || !defined(SKP_SHIMS)
 // The bisection form: the shims are the compute API's own calls, the formats from the JIT arrays (the host declared
-// the CBs: SKP_HOST_CBS); the table is unused. The same names, so the bodies do not change.
+// the CBs: SKP_HOST_CBS); the table is unused. The same names, so the bodies do not change. Also the form of
+// every kernel that does not define SKP_SHIMS.
 inline void fmt_apply(const Phase&) {}
 inline void startup(uint32_t a, uint32_t b, uint32_t o) { ckernel::compute_kernel_hw_startup<SrcOrder::Regular>(a, b, o); }
 inline void reconf_a(uint32_t cb) { ckernel::reconfig_data_format_srca(cb); }
@@ -42,6 +54,7 @@ inline void copy_init(uint32_t cb) { ckernel::copy_init(cb); }
 inline void copy_tile(uint32_t cb, uint32_t i, uint32_t d) { ckernel::copy_tile(cb, i, d); }
 inline void bcast_col_init(uint32_t cb) { ckernel::unary_bcast_init<BroadcastType::COL>(cb); }
 inline void bcast_col(uint32_t cb, uint32_t i, uint32_t d) { ckernel::unary_bcast<BroadcastType::COL>(cb, i, d); }
+inline void bcast_col_uninit(uint32_t cb) { ckernel::unary_bcast_uninit<BroadcastType::COL>(cb); }
 #else
 
 // the four format bytes a CB index, this thread's copy (TRISC local memory: 256 B)
@@ -139,6 +152,16 @@ __attribute__((noinline)) void bcast_col(uint32_t cb, uint32_t i, uint32_t d) {
     }
 }
 
-#endif  // SKP_API
+// unary_bcast_uninit<COL>(cb) (bcast.h:134-150): the math uninit by the dst format, as the init
+__attribute__((noinline)) void bcast_col_uninit(uint32_t cb) {
+    UNPACK((llk_unpack_A_uninit<BroadcastType::COL>()));
+    if (fmt_to_dest(cb)) {
+        MATH((llk_math_eltwise_unary_datacopy_uninit<BroadcastType::COL, true>()));
+    } else {
+        MATH((llk_math_eltwise_unary_datacopy_uninit<BroadcastType::COL, false>()));
+    }
+}
+
+#endif  // SKP_API || !SKP_SHIMS
 
 }  // namespace skp

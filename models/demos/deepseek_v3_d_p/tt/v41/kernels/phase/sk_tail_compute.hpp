@@ -30,6 +30,8 @@
 #include "api/compute/eltwise_unary/addcmul.h"
 #include "api/dataflow/dataflow_buffer.h"
 
+#include "phase/skp_fmt.hpp"  // the skp:: shims of the format-reading compute API calls; the API itself unless SKP_SHIMS
+
 template <uint32_t CTO>
 inline void phase_sk_tail_compute(const uint32_t RT0) {
     const uint32_t is_worker = get_arg_val<uint32_t>(RT0 + 0);
@@ -54,11 +56,11 @@ inline void phase_sk_tail_compute(const uint32_t RT0) {
         return;
     }
     DataflowBuffer act(cb_act), score(cb_score), out(cb_out), sum(cb_sum), t32(cb_t32), yb(cb_y);
-    compute_kernel_hw_startup(cb_act, cb_score, cb_out);
+    skp::startup(cb_act, cb_score, cb_out);
     bcast_init<EltwiseBinaryType::ELWMUL, BroadcastType::COL>(cb_act, cb_score);
     MATH((llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::COL, MATH_FIDELITY>(
         cb_act, cb_score, 1)));
-    reconfig_data_format(cb_act, cb_score);
+    skp::reconf_ab(cb_act, cb_score);
     score.wait_front(K1);
     act.wait_front(K1 * TPC);
     for (uint32_t jj = 0; jj < TPC; ++jj) {
@@ -68,7 +70,7 @@ inline void phase_sk_tail_compute(const uint32_t RT0) {
         }
         tile_regs_commit();
         out.reserve_back(1);
-        pack_reconfig_data_format(cb_out);
+        skp::pack_reconf(cb_out);
         tile_regs_wait();
         pack_tile(0, cb_out);
         tile_regs_release();
@@ -82,27 +84,27 @@ inline void phase_sk_tail_compute(const uint32_t RT0) {
     sum.wait_front(TP * TPC);
     for (uint32_t jj = 0; jj < TPC; ++jj) {
         const uint32_t s = jj * TP;
-        reconfig_data_format(cb_sum, cb_sum);
+        skp::reconf_ab(cb_sum, cb_sum);
         add_init(cb_sum, cb_sum);
         tile_regs_acquire();
         add_tiles(cb_sum, cb_sum, s + 0, s + 1, 0);
         add_tiles(cb_sum, cb_sum, s + 2, s + 3, 1);
         tile_regs_commit();
         tile_regs_wait();
-        pack_reconfig_data_format(cb_t32);
+        skp::pack_reconf(cb_t32);
         t32.reserve_back(2);
         pack_tile(0, cb_t32);
         pack_tile(1, cb_t32);
         t32.push_back(2);
         tile_regs_release();
         t32.wait_front(2);
-        reconfig_data_format(cb_t32, cb_t32);
+        skp::reconf_ab(cb_t32, cb_t32);
         add_init(cb_t32, cb_t32);
         tile_regs_acquire();
         add_tiles(cb_t32, cb_t32, 0, 1, 0);
         tile_regs_commit();
         tile_regs_wait();
-        pack_reconfig_data_format(cb_y);
+        skp::pack_reconf(cb_y);
         yb.reserve_back(1);
         pack_tile(0, cb_y);
         yb.push_back(1);
@@ -127,27 +129,27 @@ inline void phase_sk_tail_compute(const uint32_t RT0) {
         hb.wait_front(TPC);
         res.wait_front(NS * TPC);
         cf.wait_front(NJ * NK);
-        reconfig_data_format_srca(cb_res);
-        copy_init(cb_res);
-        pack_reconfig_data_format(cb_new);
+        skp::reconf_a(cb_res);
+        skp::copy_init(cb_res);
+        skp::pack_reconf(cb_new);
         nw.reserve_back(TPC * NJ);  // unit-major: tile jj * NJ + j
         for (uint32_t j = 0; j < NJ && !POST_NOMIX; ++j) {
             tile_regs_acquire();
-            copy_tile(cb_coef, j * NK, COEF);
-            reconfig_data_format_srca(cb_coef, cb_h);
-            copy_init(cb_h);
+            skp::copy_tile(cb_coef, j * NK, COEF);
+            skp::reconf_a(cb_h);
+            skp::copy_init(cb_h);
             mul_binary_tile_init();
             for (uint32_t jj = 0; jj < TPC; ++jj) {
-                copy_tile(cb_h, jj, IN);
+                skp::copy_tile(cb_h, jj, IN);
                 mul_binary_tile(IN, COEF, jj);
             }
-            reconfig_data_format_srca(cb_h, cb_res);
-            copy_init(cb_res);
+            skp::reconf_a(cb_res);
+            skp::copy_init(cb_res);
             addcmul_tile_init();
             for (uint32_t k = 1; k < NK; ++k) {
-                copy_tile(cb_coef, j * NK + k, COEF);
+                skp::copy_tile(cb_coef, j * NK + k, COEF);
                 for (uint32_t jj = 0; jj < TPC; ++jj) {
-                    copy_tile(cb_res, jj * NS + k - 1, IN);
+                    skp::copy_tile(cb_res, jj * NS + k - 1, IN);
                     addcmul_tile<DataFormat::Float32>(jj, IN, COEF, jj, ONE);
                 }
             }
