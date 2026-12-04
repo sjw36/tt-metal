@@ -302,14 +302,19 @@ def pool_cbs(pieces: list, max_indices: int = 64):
 _BAR_GSEMS = {}
 
 
-def _bar_gsems(mesh, cores):
+def _bar_gsems(mesh, cores, nph):
     """the segment barrier's three global semaphores on the program's cores (the counter the hub waits on and
     zeroes after the last barrier, the release flag the hub multicasts as epoch * 16 + k, the readers' epoch word), one
     set a (mesh, core set), as addresses."""
-    key = (id(mesh), str(cores))
+    key = (id(mesh), str(cores), nph)  # a segment kind's words (the counters count (nph - 1) a program, never zeroed)
     if key not in _BAR_GSEMS:
         _BAR_GSEMS[key] = [ttnn.create_global_semaphore(mesh, cores, 0) for _ in range(4)]  # + the writer-done word
-    return [ttnn.get_global_semaphore_address(g) for g in _BAR_GSEMS[key]]
+    addrs = [ttnn.get_global_semaphore_address(g) for g in _BAR_GSEMS[key]]
+    f = os.environ.get("V41_SK_GSEM_FILE")  # the hang hook reads the four words at these addresses (sk_phase_state.py)
+    if f:
+        with open(f, "a") as fh:
+            fh.write(f"nph={nph} bar={addrs[0]:#x} go={addrs[1]:#x} epoch={addrs[2]:#x} wdone={addrs[3]:#x}\n")
+    return addrs
 
 
 def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem_bar: int, finish=True, pool=None, extra_connections=()) -> list:
@@ -406,7 +411,7 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
         a, b = set(range(bases[k], bases[k] + nsem[k])), set(range(bases[k + 1], bases[k + 1] + nsem[k + 1]))
         assert not (a & b), (k, sorted(a & b), "adjacent phases share semaphore ids")
     program_cores = _rect_set(all_cores)
-    bar_addr, go_addr, epoch_addr, wdone_addr = _bar_gsems(mesh, program_cores)
+    bar_addr, go_addr, epoch_addr, wdone_addr = _bar_gsems(mesh, program_cores, nph)
     # --- the compute config a group: one fidelity, the fp32 unpack modes by index
     def merged_compute(roles, cores):
         cfgs = [pieces[k].roles[role]["compute"][2] for k, role in enumerate(roles) if role]

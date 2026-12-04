@@ -87,9 +87,12 @@ inline void seg_hub_release(uint32_t k, uint32_t nbar, uint32_t xy0, uint32_t nc
 // killed the one still in use (tt-triage: the hubs at TP positions 2 and 3 blocked in the send, 0 and 1
 // waiting for their acknowledgements). The hub waits for 2 * nbar a phase and signals for its own reader first.
 template <uint32_t SEM_BAR, uint32_t SEM_GO>
-__attribute__((noinline)) void seg_hub_release_mcast(uint32_t k, uint32_t nbar, uint32_t r0, uint32_t nrect, uint32_t epoch) {
+__attribute__((noinline)) void seg_hub_release_mcast(uint32_t k, uint32_t nbar, uint32_t r0, uint32_t nrect, uint32_t epoch, uint32_t nph) {
     volatile tt_l1_ptr uint32_t* bar = gsem_ptr(SEM_BAR);
-    noc_semaphore_wait_min(bar, k * nbar);  // the readers' entered count (the writers signal their own core)
+    // the readers' entered count, never zeroed: (nph - 1) * nbar a program, so this program's phase k is reached
+    // at (epoch - 1) * (nph - 1) * nbar + k * nbar (every reader bumps its epoch once a program; the words are a segment
+    // kind's, one NPH); a zeroing at the hub's end raced the next program's early cores
+    gsem_wait_flag(bar, (epoch - 1) * (nph - 1) * nbar + k * nbar);
     volatile tt_l1_ptr uint32_t* go = gsem_ptr(SEM_GO);
     *go = gsem_flag_value(epoch, k);  // the flag's value carries the epoch
     for (uint32_t i = 0; i < nrect; ++i) {
@@ -167,8 +170,8 @@ __attribute__((noinline)) void seg_flag_wait(uint32_t flag_cb, uint32_t k) {
 // and P2's three phases filled it): the writer's done awaited, the CBs reset when a phase follows (flag_cb < 64), the
 // next phase's window zeroed (n == 0: none), the hub told this core has entered phase k
 template <uint32_t SEM_WDONE, uint32_t SEM_BAR>
-__attribute__((noinline)) void seg_reader_boundary(uint32_t k, uint32_t flag_cb, uint32_t win0, uint32_t nwin, uint32_t hub_x, uint32_t hub_y) {
-    noc_semaphore_wait_min(gsem_ptr(SEM_WDONE), k);
+__attribute__((noinline)) void seg_reader_boundary(uint32_t k, uint32_t flag_cb, uint32_t win0, uint32_t nwin, uint32_t hub_x, uint32_t hub_y, uint32_t wdone_target) {
+    gsem_wait_flag(gsem_ptr(SEM_WDONE), wdone_target);  // (epoch - 1) * (nph - 1) + k, never zeroed
     if (flag_cb < SEG_NUM_CBS) {
         seg_zero_cb_counters(flag_cb);
         seg_reset_cb_pointers();

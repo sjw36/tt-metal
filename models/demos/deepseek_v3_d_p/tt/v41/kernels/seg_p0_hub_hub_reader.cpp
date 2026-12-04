@@ -39,16 +39,14 @@ void kernel_main() {
     phase_sk_split_hub_reader<get_compile_time_arg_val(9)>(rt, &sc);  // phase 0
     sc.close_for(0, NPH);  // closed before the done, so the router is free for its next user
     rt += get_arg_val<uint32_t>(1);
-    seg_reader_boundary<SEM_WDONE, SEM_BAR>(1, FLAG_CB, 0, 0, hub_x, hub_y);  // this core's writer is done with phase 0; its CBs reset; entered phase 1
-    seg_hub_release_mcast<SEM_BAR, SEM_GO>(1, nbar, r0, nrect, epoch);  // every core entered: the release
+    seg_reader_boundary<SEM_WDONE, SEM_BAR>(1, FLAG_CB, 0, 0, hub_x, hub_y, (epoch - 1) * (NPH - 1) + 1);  // this core's writer is done with phase 0; its CBs reset; entered phase 1
+    seg_hub_release_mcast<SEM_BAR, SEM_GO>(1, nbar, r0, nrect, epoch, NPH);  // every core entered: the release
     sc.gate_open = true;  // the hub released, so its own gate is open
     if (sc.gate_open) {
         sc.open_for(1, NPH);  // the hub (released) opens here; the others open inside the gate, after the release
     }
     phase_sk_split_hub_reader<get_compile_time_arg_val(13)>(rt, &sc);  // phase 1
     sc.close_for(1, NPH);  // closed before the done, so the router is free for its next user
-    seg_hub_end<SEM_BAR>();  // every entered counted, the barrier counter zeroed for the next program
-    seg_reader_end<SEM_WDONE>();  // every writer-done counted, the word zeroed for the next program
     (void)epoch;
     (void)rt;
 }
