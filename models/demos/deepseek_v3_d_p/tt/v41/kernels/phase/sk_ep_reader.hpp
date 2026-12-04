@@ -47,7 +47,8 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
-#include "seg_conn.hpp"  // the segment's once-opened connections
+#include "seg_conn.hpp"
+#include "sk_gsem.hpp"  // the segment's once-opened connections
 
 constexpr uint32_t NO_IDX = 0xFFFFFFFFu;
 #if defined(SKM_XS)
@@ -162,6 +163,12 @@ inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     constexpr uint32_t EPX = get_compile_time_arg_val(wts_args.next_compile_time_args_offset());
     constexpr auto xg_args = TensorAccessorArgs<wts_args.next_compile_time_args_offset() + 1>();
     constexpr uint32_t XPAYLOAD = get_compile_time_arg_val(xg_args.next_compile_time_args_offset());
+    // the six runtime "ids" (RT0 + 15 .. 20) are the ADDRESSES of global semaphores now (sk_gsem.hpp), xgo, actgo
+    // and the xs release flags stamped with this reader's epoch, act, done and xready counters core 0 (and the x row hub)
+    // reset after their last wait; GS6 the xs release flag's address, GS_EPOCH the epoch word's
+    constexpr uint32_t GS6 = get_compile_time_arg_val(xg_args.next_compile_time_args_offset() + 1);
+    constexpr uint32_t GS_EPOCH = get_compile_time_arg_val(xg_args.next_compile_time_args_offset() + 2);
+    const uint32_t gE = gsem_epoch(GS_EPOCH);
     constexpr uint32_t GTPC = GROWS / 32;  // index tiles a chip
     static_assert(GROWS % 32 == 0 && GH * 16 <= 32, "the column's live tokens fit one 32-row tile: 16 a chip");
     const uint32_t gidx_addr = get_arg_val<uint32_t>(RT0 + WADDR + 3 * EPC);
@@ -195,20 +202,20 @@ inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     DataflowBuffer done(cb_done), stage(cb_stage), xrm(cb_xrm), xt(cb_xt), cbP(cb_P);
     const auto gidx = TensorAccessor(gidx_args, gidx_addr);
     const auto wts = TensorAccessor(wts_args, wts_addr);
-    volatile tt_l1_ptr uint32_t* sem_xgo = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEMO + sem_xgo_id));
-    volatile tt_l1_ptr uint32_t* sem_act = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEMO + sem_act_id));
+    volatile tt_l1_ptr uint32_t* sem_xgo = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_xgo_id);
+    volatile tt_l1_ptr uint32_t* sem_act = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_act_id);
     volatile tt_l1_ptr uint32_t* sem_actgo =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEMO + sem_actgo_id));
-    volatile tt_l1_ptr uint32_t* sem_done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEMO + sem_done_id));
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_actgo_id);
+    volatile tt_l1_ptr uint32_t* sem_done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_done_id);
     volatile tt_l1_ptr uint32_t* sem_xready =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEMO + sem_xready_id));
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_xready_id);
     volatile tt_l1_ptr uint32_t* sem_xfree =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEMO + sem_xfree_id));
-    const uint64_t core0_act = get_noc_addr(core0_nx, core0_ny, get_semaphore(SEMO + sem_act_id));
-    const uint64_t core0_done = get_noc_addr(core0_nx, core0_ny, get_semaphore(SEMO + sem_done_id));
-    const uint64_t core0_xready = get_noc_addr(core0_nx, core0_ny, get_semaphore(SEMO + sem_xready_id));
-    const uint64_t core0_xfree = get_noc_addr(core0_nx, core0_ny, get_semaphore(SEMO + sem_xfree_id));
-    const uint64_t grid_actgo = get_noc_multicast_addr(gx0, gy0, gx1, gy1, get_semaphore(SEMO + sem_actgo_id));
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_xfree_id);
+    const uint64_t core0_act = get_noc_addr(core0_nx, core0_ny, sem_act_id);
+    const uint64_t core0_done = get_noc_addr(core0_nx, core0_ny, sem_done_id);
+    const uint64_t core0_xready = get_noc_addr(core0_nx, core0_ny, sem_xready_id);
+    const uint64_t core0_xfree = get_noc_addr(core0_nx, core0_ny, sem_xfree_id);
+    const uint64_t grid_actgo = get_noc_multicast_addr(gx0, gy0, gx1, gy1, sem_actgo_id);
     const uint32_t nd_count = (nd[0] == NO_IDX) ? 0 : ((nd[1] == NO_IDX) ? 1 : 2);
     const bool nd_pair = (nd_count == 2) && (nd[1] == nd[0] + 1) && (SHARD_D == 0 || (nd[0] % SHARD_D) + 1 < SHARD_D);
     const uint32_t d_blk_tiles = BLK_D * nd_count;
@@ -356,10 +363,10 @@ inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
             }
 #if defined(SKM_XS)
             {  // xs: release the x senders; they read the receive area below and the gathered x themselves
-                volatile tt_l1_ptr uint32_t* s6 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEMO + 6));
-                *s6 = 1;
+                volatile tt_l1_ptr uint32_t* s6 = gsem_ptr(GS6);
+                *s6 = gsem_flag_value(gE, 1);
                 noc_semaphore_set_multicast(
-                    get_semaphore(SEMO + 6), get_noc_multicast_addr(gx0, gy0, gx1, gy1, get_semaphore(SEMO + 6)), GRID_N - 1);
+                    GS6, get_noc_multicast_addr(gx0, gy0, gx1, gy1, GS6), GRID_N - 1);
                 noc_async_write_barrier();
             }
 #else
@@ -471,7 +478,7 @@ inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     const uint32_t xrh_nx = (EPX && !is_xhub) ? get_arg_val<uint32_t>(RT0 + WADDR + 3 * EPC + 7) : core0_nx;
     const uint32_t xrh_ny = (EPX && !is_xhub) ? get_arg_val<uint32_t>(RT0 + WADDR + 3 * EPC + 8) : core0_ny;
     const uint64_t xrh_x = get_noc_addr(xrh_nx, xrh_ny, x_l1);
-    const uint64_t xrh_xready = get_noc_addr(xrh_nx, xrh_ny, get_semaphore(SEMO + sem_xready_id));
+    const uint64_t xrh_xready = get_noc_addr(xrh_nx, xrh_ny, sem_xready_id);
 #endif
     stage.reserve_back(NT_GU);
     const uint32_t stage_l1 = stage.get_write_ptr();
@@ -566,7 +573,7 @@ inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
                             xgA.get_noc_addr(x_first + i, f * 512), a_l1 + i * X_TILE + my_h * 1024 + f * 512, seg);
                     }
                 }
-                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEMO + 6)), 1);
+                gsem_wait_flag(gsem_ptr(GS6), gsem_flag_value(gE, 1));
                 for (uint32_t i = 0; i < X_PER_SENDER; ++i) {  // the partner's: the x hub's receive area
                     const uint32_t c = x_first + i;
                     for (uint32_t f = 0; f < 2; ++f) {
@@ -616,20 +623,20 @@ inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
 #if defined(SKM_XS)
         if constexpr (EPX) {
             if (is_xrh) {  // the row to every gate / up core (core 0 among them; this core is outside)
-                noc_semaphore_wait_min(sem_xready, X_SENDERS);
+                gsem_wait_reset(sem_xready, X_SENDERS);
                 noc_async_write_multicast(x_l1, get_noc_multicast_addr(gx0, gy0, gx1, mc1_y1, x_l1), KT * X_TILE, mc1_n);
                 if (mc2_n > 0) {
                     noc_async_write_multicast(
                         x_l1, get_noc_multicast_addr(gx0, mc2_y, mc2_x1, mc2_y, x_l1), KT * X_TILE, mc2_n);
                 }
                 noc_async_write_barrier();
-                *sem_xgo = 1;
+                *sem_xgo = gsem_flag_value(gE, 1);
                 noc_semaphore_set_multicast(
-                    get_semaphore(SEMO + sem_xgo_id), get_noc_multicast_addr(gx0, gy0, gx1, mc1_y1, get_semaphore(SEMO + sem_xgo_id)), mc1_n);
+                    sem_xgo_id, get_noc_multicast_addr(gx0, gy0, gx1, mc1_y1, sem_xgo_id), mc1_n);
                 if (mc2_n > 0) {
                     noc_semaphore_set_multicast(
-                        get_semaphore(SEMO + sem_xgo_id),
-                        get_noc_multicast_addr(gx0, mc2_y, mc2_x1, mc2_y, get_semaphore(SEMO + sem_xgo_id)),
+                        sem_xgo_id,
+                        get_noc_multicast_addr(gx0, mc2_y, mc2_x1, mc2_y, sem_xgo_id),
                         mc2_n);
                 }
                 noc_async_write_barrier();
@@ -639,7 +646,7 @@ inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
 #else
         if (is_core0) {
 #endif
-            noc_semaphore_wait_min(sem_xready, X_SENDERS);
+            gsem_wait_reset(sem_xready, X_SENDERS);
             SKM_RSTAMP(9);
             noc_async_write_multicast(
                 x_l1, get_noc_multicast_addr(gx0, gy0, gx1, mc1_y1, x_l1), KT * X_TILE, mc1_n - 1);
@@ -649,20 +656,20 @@ inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
             }
             noc_async_write_barrier();
             SKM_RSTAMP(10);
-            *sem_xgo = 1;
+            *sem_xgo = gsem_flag_value(gE, 1);
             noc_semaphore_set_multicast(
-                get_semaphore(SEMO + sem_xgo_id),
-                get_noc_multicast_addr(gx0, gy0, gx1, mc1_y1, get_semaphore(SEMO + sem_xgo_id)),
+                sem_xgo_id,
+                get_noc_multicast_addr(gx0, gy0, gx1, mc1_y1, sem_xgo_id),
                 mc1_n - 1);
             if (mc2_n > 0) {
                 noc_semaphore_set_multicast(
-                    get_semaphore(SEMO + sem_xgo_id),
-                    get_noc_multicast_addr(gx0, mc2_y, mc2_x1, mc2_y, get_semaphore(SEMO + sem_xgo_id)),
+                    sem_xgo_id,
+                    get_noc_multicast_addr(gx0, mc2_y, mc2_x1, mc2_y, sem_xgo_id),
                     mc2_n);
             }
         }
         if (is_ngu) {
-            noc_semaphore_wait_min(sem_xgo, 1);
+            gsem_wait_flag(sem_xgo, gsem_flag_value(gE, 1));
             xb.push_back(KT);
         }
     };
@@ -774,10 +781,10 @@ inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
                 noc_async_write_multicast_loopback_src(
                     stage_l1, get_noc_multicast_addr(gx0, gy0, gx1, gy1, slot), NT_GU * ACT_TILE, GRID_N);
                 noc_async_write_barrier();
-                *sem_actgo = p + 1;
-                noc_semaphore_set_multicast(get_semaphore(SEMO + sem_actgo_id), grid_actgo, GRID_N - 1);
+                *sem_actgo = gsem_flag_value(gE, p + 1);
+                noc_semaphore_set_multicast(sem_actgo_id, grid_actgo, GRID_N - 1);
             }
-            noc_semaphore_wait_min(sem_actgo, p + 1);
+            gsem_wait_flag(sem_actgo, gsem_flag_value(gE, p + 1));
         }
         if (p == 0) {
             SKM_RSTAMP(6);
@@ -793,6 +800,13 @@ inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
                 down.push_back(d_blk_tiles);
             }
         }
+    }
+    if (!NOGATHER && is_core0) {  // the counters zeroed once every increment of this program has arrived
+        if (n_pass + 1 > ACT_SLOTS) {  // the last pass's done batch is sent after the last wait
+            noc_semaphore_wait_min(sem_done, GRID_N * (n_pass - ACT_SLOTS + 1));
+        }
+        *sem_act = 0;
+        *sem_done = 0;
     }
     noc_async_read_set_trid(0);
     noc_async_read_barrier();

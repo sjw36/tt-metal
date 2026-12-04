@@ -57,6 +57,9 @@ class SkEpFfn(EpFfnDecode):
             xh = ttnn.CoreRangeSet([ttnn.CoreRange(self.xh_logical, self.xh_logical)])
             self.gsem_xready = ttnn.create_global_semaphore(device, xh, 0)
             self.gsem_xrx = ttnn.create_global_semaphore(device, xh, 0)
+        # the FFN's semaphores as global semaphores on its cores: 0 xgo,
+        # 1 act, 2 actgo, 3 done, 4 xready, 5 xfree (unused), 6 the xs release, 7 the reader's epoch word
+        self.gsem_ffn = [ttnn.create_global_semaphore(device, self.cores, 0) for _ in range(8)]
 
     def _node(self, r, c):
         n = self.device.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
@@ -119,7 +122,7 @@ class SkEpFfn(EpFfnDecode):
                     self.rect[1],
                 ]
                 + self.rect
-                + [0, 1, 2, 3, 4, 5, c["x_sender"], c["x_first"], mc1_y1]
+                + GA[:6] + [c["x_sender"], c["x_first"], mc1_y1]  # the six global semaphores' addresses
                 + mc2
                 + self.waddr
                 + [gathered.buffer_address(), wg.buffer_address()]
@@ -152,7 +155,7 @@ class SkEpFfn(EpFfnDecode):
             + _accessors(wg)
             + [int(epx)]
             + _accessors(xg if epx else wg)
-            + [self.XPAYLOAD]
+            + [self.XPAYLOAD, GA[6], GA[7]]  # the xs release flag and the epoch word
         )
         ct_cm = (
             [cb_x, cb_gate, cb_up, cb_down, cb_act, cb_actf, cb_scr, cb_done, cb_out]
@@ -196,8 +199,8 @@ class SkEpFfn(EpFfnDecode):
         if hub_role:  # core 0 as a role of its own, ``ffnh``, so the composer's hub group is that core alone
             hub_set = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
             roles = {"ffn": dict(cores=sk_moe._cores_but(self.gx, self.gy, hub_xy), **triple), "ffnh": dict(cores=hub_set, **triple)}
-        sems = [(sem_base + i, self.cores) for i in range(7 if self.xs else 6)]
-        if sparse_sems:
+        sems = []  # no program semaphores (``self.gsem_ffn``); the sparse sets below are kept for the record
+        if False and sparse_sems:
             # a fabric connection takes three program semaphore ids on its core (fabric.cpp's
             # find_available_semaphore_id), so a segment declares each id only where a kernel waits on it or a remote
             # write lands: 0 (xgo) on the gate / up multicast rows, 1 (act), 3 (done) on core 0, 4 (xready) on core 0
@@ -214,6 +217,7 @@ class SkEpFfn(EpFfnDecode):
         hx, hy = self.xh_logical.x, self.xh_logical.y
         xh_noc = device.worker_core_from_logical_core(self.xh_logical)
         gready = ttnn.get_global_semaphore_address(self.gsem_xready) if epx else 0
+        GA = [ttnn.get_global_semaphore_address(g) for g in self.gsem_ffn]
         grx = ttnn.get_global_semaphore_address(self.gsem_xrx) if epx else 0
         this = self
 
