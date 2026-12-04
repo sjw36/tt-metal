@@ -139,7 +139,7 @@ def test_sk_budget_bc(mesh_device, device_params):
     route = SimpleNamespace(fused=True, _mask=mask, _table=table, _plan=plan)
     os.environ["V41_SK_GATE_KS"] = "2"
     skt = SkTopk(gate, route=route, fold=True, shared=cols)
-    po = sko._pieces(o, post, cb_map=OUT_MAP, sem_base=WINDOWS["out"])
+    po = sko._pieces(o, post, cb_map=OUT_MAP, sem_base=WINDOWS["out"], links=1)
     ps = skn._pieces(po.outputs[1], pre, sem_base=WINDOWS["split"])
     skt.pending_xq = ps.outputs[4]
     pt = skt._pieces(ps.outputs[3], pad, cb_map=TOPK_MAP, sem_base=WINDOWS["router"])

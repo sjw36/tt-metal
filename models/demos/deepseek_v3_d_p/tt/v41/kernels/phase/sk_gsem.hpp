@@ -26,6 +26,14 @@ inline void gsem_wait_reset(volatile tt_l1_ptr uint32_t* p, uint32_t n) {
     *p = 0;
 }
 
+// a counter's wait, then an atomic decrement by what was waited for (the word may still receive this core's own later
+// increments, e.g. SkOut's PARTS on a hub that is also a final owner)
+inline void gsem_wait_dec(uint32_t addr, uint32_t n) {
+    noc_semaphore_wait_min(gsem_ptr(addr), n);
+    noc_semaphore_inc(get_noc_addr(addr), (uint32_t)(0u - n));
+    noc_async_atomic_barrier();
+}
+
 // this RISC's epoch for a piece's flags: bumped once a program, at the kernel's start, before any flag is set or waited
 inline uint32_t gsem_epoch(uint32_t addr) {
     volatile tt_l1_ptr uint32_t* p = gsem_ptr(addr);

@@ -440,6 +440,9 @@ class SkOut:
                 ttnn.create_global_semaphore(mesh_device, all_cores, 0),
             )
         self.gsem_ready, self.gsem_rx = _GSEMS[key]
+        # SkOut's five semaphores as global semaphores on its cores (GO,
+        # XREADY, GGO, QR, PARTS) and the reader's epoch word; the kernels take the addresses as compile-time words
+        self.gsem_out = [ttnn.create_global_semaphore(mesh_device, self.cores, 0) for _ in range(6)]
         self.fidelity = fidelity or os.environ.get("V41_SK_FIDELITY", "hifi4")
         math = {"hifi2": ttnn.MathFidelity.HiFi2, "hifi4": ttnn.MathFidelity.HiFi4}[self.fidelity]
         self.compute = ttnn.ComputeConfigDescriptor(math_fidelity=math, fp32_dest_acc_en=True, math_approx_mode=False)
@@ -477,7 +480,7 @@ class SkOut:
         n = self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
         return n, int(n.chip_id), int(n.mesh_id)
 
-    def _pieces(self, o, post=None, cb_map=None, sem_base: int = 0):
+    def _pieces(self, o, post=None, cb_map=None, sem_base: int = 0, links=None):
         """The program's pieces (the phase framework; ``SkTopk._pieces`` is the pattern): the one
         role ``out`` on the grid with its three (header, compile-time list, config), ``rt(r, col)``, ``connections(r,
         col)`` (the hub's, one a link, read through an index word), the CBs through ``cb_map`` with their specs, the
@@ -517,7 +520,10 @@ class SkOut:
         ct_reader += [self.G, self.KA, self.NA, self.KB, self.NB, self.NF, self.BLK, self.RING, self.n_cores]
         ct_reader += [self.X_SENDERS, X_TILE, W_TILE, self.tp, self.PAYLOAD, self.wob_late, cb_info]
         ct_reader += [self.timer.buffer_address() if self.timer is not None else 0, self.noc[1].x, self.noc[1].y]
-        ct_reader += [self.wa_late] + self.col + [self.links, self.nb_send]
+        # the segment composes SkOut on one fabric
+        # link (``links=1``); the standalone keeps the object's (``self.links``)
+        links = self.links if links is None else int(links)
+        ct_reader += [self.wa_late] + self.col + [links, self.nb_send]
         for t in (o, wa, wb):
             ct_reader += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ct_reader += [int(post is not None), cb_res, cb_coef, cb_csrc, F_TILE]
@@ -526,10 +532,13 @@ class SkOut:
         # the DRAM receive area, appended after the post accessors (every earlier word keeps its place)
         ct_reader += [int(self.recv_dram), self.recv_buf.buffer_address() if self.recv_dram else 0]
         ct_reader += list(ttnn.TensorAccessorArgs(self.recv_buf if self.recv_dram else o).get_compile_time_args())
+        GO_ = [ttnn.get_global_semaphore_address(g) for g in self.gsem_out]
+        ct_reader += GO_  # GO, XREADY, GGO, QR, PARTS, the reader's epoch
         ct_writer = [cb_a8, cb_bo, cb_y, cb_xb, cb_sum, cb_info, X_TILE, self.NA, self.NF, self.tp]
         ct_writer += list(ttnn.TensorAccessorArgs(y).get_compile_time_args())
         ct_writer += [int(post is not None), cb_new, F_TILE]
         ct_writer += list(ttnn.TensorAccessorArgs(streams if streams is not None else y).get_compile_time_args())
+        ct_writer += [GO_[3], GO_[4]]  # QR, PARTS
         ct_compute = [cb_x, cb_w, cb_xb, cb_sum, cb_scaler, cb_abs, cb_scale, cb_sbc, cb_nn, cb_t32, cb_a8, cb_bo, cb_y]
         ct_compute += [self.KA, self.KB, self.BLK, self.tp]
         ct_compute += [int(post is not None), cb_res, cb_coef, cb_h, cb_new]
@@ -587,7 +596,7 @@ class SkOut:
             """the hub's fabric connections, one a link, to the TP neighbours, read through the index word after the
             hub reader's units (index_word True): (role, risc, logical core, link, [(has, neighbour node)], True)"""
             out_c = []
-            for link in range(this.links):  # a connection manager a link
+            for link in range(links):  # a connection manager a link (the segment's one)
                 dirs = []
                 for nb_col, has in ((col + 1, col + 1 < this.tp), (col - 1, col > 0)):
                     dirs.append((has, this._node(r, nb_col)[0] if has else None))
@@ -603,11 +612,7 @@ class SkOut:
         # waits); XREADY (1): the group hubs (the x senders' increments); QR (3): the hub (the owners' writers'); PARTS (4):
         # the hub (the finals' writers') and every core with units (a final owner's own writer increments its own): a core
         # is a final on some chip's column, so the union over chips. The standalone program has the same sets.
-        from models.demos.deepseek_v3_d_p.tt.v41.sk_phase import _rect_set
-
-        ghubs = _rect_set(sorted((i % self.gx, i // self.gx) for i in range(0, self.n_cores, self.per_group)))
-        units_cores = _rect_set(sorted({(i % self.gx, i // self.gx) for i in range(self.n_cores) if self.bunits[i]} | {(self.hub_logical.x, self.hub_logical.y)}))
-        sems = [(sem_base + 0, self.cores), (sem_base + 1, ghubs), (sem_base + 2, self.cores), (sem_base + 3, self.hub), (sem_base + 4, units_cores)]
+        sems = []  # no program semaphores (``self.gsem_out``)
         io = [o, wa, wb] + ([res, pst, cmb] if post is not None else []) + ([self.recv_buf] if self.recv_dram else []) + [y] + ([streams] if streams is not None else [])
         outputs = (y, streams) if post is not None else (y,)
         from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import cb_specs_of
@@ -630,7 +635,7 @@ class SkOut:
         ``y`` and ``streams`` come back allocated, not written; ``standalone`` forces the program (the check's reference)."""
         if not standalone and self.__dict__.get("_defer", False):
             assert post is not None, "V41_SK_SEG=b: SkOut without its hc_post epilogue cannot head segment B"
-            pieces = self._pieces(o, post, cb_map=sk_seg.OUT_CB_MAP, sem_base=sk_seg.OUT_SEMS)
+            pieces = self._pieces(o, post, cb_map=sk_seg.OUT_CB_MAP, sem_base=sk_seg.OUT_SEMS, links=1)  # the segment's one link
             sk_seg.pend_out(self, pieces, o, post)
             return pieces.outputs
         pieces = self._pieces(o, post)

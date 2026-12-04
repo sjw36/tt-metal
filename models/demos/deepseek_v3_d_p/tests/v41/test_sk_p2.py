@@ -159,7 +159,7 @@ def test_sk_p2(mesh_device, device_params):
         return [y, st] + list(s_) + list(t[:3]) + list(t[3]) + [u for u in skt.rm_out if u is not None] + list(skt.out)
 
     def segment(o, post, pre):
-        po = sko._pieces(o, post, cb_map=OUT_MAP, sem_base=SEM_OUT)
+        po = sko._pieces(o, post, cb_map=OUT_MAP, sem_base=SEM_OUT, links=1)
         ps = skn._pieces(po.outputs[1], pre, sem_base=SEM_SPLIT)
         skt.pending_xq = ps.outputs[4]
         pt = skt._pieces(ps.outputs[3], pad, cb_map=TOPK_MAP, sem_base=SEM_TOPK)
@@ -173,7 +173,7 @@ def test_sk_p2(mesh_device, device_params):
         pre = pres(100)
         y0, st0 = sko0(o, post=post)
         if only in ("out", "outconn"):
-            po = sko._pieces(o, post, cb_map=OUT_MAP, sem_base=SEM_OUT)
+            po = sko._pieces(o, post, cb_map=OUT_MAP, sem_base=SEM_OUT, links=1)
             extra = [(ttnn.CoreCoord(0, 0), 0)] if only == "outconn" else []  # a second, never opened connection on link 0
             run_phases([po], "p2a", sub, sp, tp, skn._node, hub=sko.hub_logical, sem_bar=5, extra_connections=extra)
             got = list(po.outputs)
@@ -181,7 +181,7 @@ def test_sk_p2(mesh_device, device_params):
             ref = [y0, st0]
         else:
             s_ = skn(st0, pre)
-            po = sko._pieces(o, post, cb_map=OUT_MAP, sem_base=SEM_OUT)
+            po = sko._pieces(o, post, cb_map=OUT_MAP, sem_base=SEM_OUT, links=1)
             ps = skn._pieces(po.outputs[1], pre, sem_base=SEM_SPLIT)
             run_phases([po, ps], "p2b", sub, sp, tp, skn._node, hub=ttnn.CoreCoord(0, 0), sem_bar=9)
             got = list(po.outputs) + list(ps.outputs)

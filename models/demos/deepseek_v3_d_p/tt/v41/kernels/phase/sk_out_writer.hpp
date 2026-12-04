@@ -21,6 +21,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "sk_gsem.hpp"
 
 constexpr uint32_t SEM_QR = 3, SEM_PARTS = 4;
 constexpr uint32_t SK_NO_COL = 0xFFFF;
@@ -48,6 +49,11 @@ inline void phase_sk_out_writer(const uint32_t RT0) {
     constexpr uint32_t NF = get_compile_time_arg_val(CTO + 8);
     constexpr uint32_t TP = get_compile_time_arg_val(CTO + 9);
     constexpr auto y_args = TensorAccessorArgs<CTO + 10>();
+    // the QR and PARTS counters' addresses (global semaphores), the last two compile-time words
+    constexpr uint32_t PWE = y_args.next_compile_time_args_offset();
+    constexpr auto post_new_args = TensorAccessorArgs<PWE + 3>();
+    constexpr uint32_t G_QR = get_compile_time_arg_val(post_new_args.next_compile_time_args_offset());
+    constexpr uint32_t G_PARTS = get_compile_time_arg_val(post_new_args.next_compile_time_args_offset() + 1);
 
     const auto y = TensorAccessor(y_args, y_addr, X_TILE);
     DataflowBuffer a8(cb_a8), bo(cb_bo), yb(cb_y), xbb(cb_xb), sum(cb_sum), info(cb_info);
@@ -56,7 +62,7 @@ inline void phase_sk_out_writer(const uint32_t RT0) {
         a8.wait_front(1);
         noc_async_write(a8.get_read_ptr(), get_noc_addr(hub_nx, hub_ny, xbb.get_write_ptr() + (g * NA + a_col) * X_TILE), X_TILE);
         noc_async_write_barrier();
-        noc_semaphore_inc(get_noc_addr(hub_nx, hub_ny, get_semaphore(SEMO + SEM_QR)), 1);
+        noc_semaphore_inc(get_noc_addr(hub_nx, hub_ny, G_QR), 1);
         a8.pop_front(1);
     }
     for (uint32_t u = 0; u < n_b; ++u) {
@@ -66,13 +72,13 @@ inline void phase_sk_out_writer(const uint32_t RT0) {
         if (c == my_pos) {
             noc_async_write(bo.get_read_ptr(), get_noc_addr(sum.get_write_ptr() + my_pos * X_TILE), X_TILE);
             noc_async_write_barrier();
-            noc_semaphore_inc(get_noc_addr(get_semaphore(SEMO + SEM_PARTS)), 1);
+            noc_semaphore_inc(get_noc_addr(G_PARTS), 1);
         } else {
             const uint32_t send = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(info.get_write_ptr());
             const uint32_t idx = c < my_pos ? c : c - 1;
             noc_async_write(bo.get_read_ptr(), get_noc_addr(hub_nx, hub_ny, send + (idx * NF + j % NF) * X_TILE), X_TILE);
             noc_async_write_barrier();
-            noc_semaphore_inc(get_noc_addr(hub_nx, hub_ny, get_semaphore(SEMO + SEM_PARTS)), 1);
+            noc_semaphore_inc(get_noc_addr(hub_nx, hub_ny, G_PARTS), 1);
         }
         bo.pop_front(1);
     }

@@ -31,6 +31,7 @@
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 #include "seg_conn.hpp"  // the segment's once-opened connections
+#include "sk_gsem.hpp"
 
 constexpr uint32_t SEM_GO = 0, SEM_XREADY = 1, SEM_GGO = 2, SEM_QR = 3, SEM_PARTS = 4;
 constexpr uint32_t SK_NO_COL = 0xFFFF;
@@ -130,6 +131,14 @@ inline void phase_sk_out_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     constexpr uint32_t RECV_DRAM = get_compile_time_arg_val(RD);
     constexpr uint32_t RECV_ADDR = get_compile_time_arg_val(RD + 1);
     constexpr auto recv_args = TensorAccessorArgs<RD + 2>();
+    // the five semaphores are global semaphores (sk_gsem.hpp), GADDR[id] their addresses, then this reader's
+    // epoch word; GO and GGO flags (epoch-stamped), XREADY and QR counters their waiter resets, PARTS a counter its
+    // waiters decrement by what they waited for (a hub may be a final owner too)
+    constexpr uint32_t GSO = recv_args.next_compile_time_args_offset();
+    constexpr uint32_t GADDR[5] = {get_compile_time_arg_val(GSO + 0), get_compile_time_arg_val(GSO + 1), get_compile_time_arg_val(GSO + 2),
+                                   get_compile_time_arg_val(GSO + 3), get_compile_time_arg_val(GSO + 4)};
+    constexpr uint32_t G_EPOCH = get_compile_time_arg_val(GSO + 5);
+    const uint32_t gE = gsem_epoch(G_EPOCH);
     constexpr uint32_t NBA = KA / BLK, NBB = KB / BLK;
     constexpr uint32_t GROUP_N = GRID_N / G;
     static_assert(KA % BLK == 0 && KB % BLK == 0, "the blocks must tile K");
@@ -142,9 +151,9 @@ inline void phase_sk_out_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     const auto wb = TensorAccessor(wb_args, wb_addr, W_TILE);
     const auto recvA = TensorAccessor(recv_args, RECV_ADDR, NF * X_TILE);  // a page a peer's slice
     DataflowBuffer xbuf(cb_x), wbuf(cb_w), xbb(cb_xb), sum(cb_sum), scal(cb_scaler);
-    volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEMO + SEM_GO));
-    volatile tt_l1_ptr uint32_t* ggo = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEMO + SEM_GGO));
-    auto sem_ptr = [](uint32_t id) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEMO + id)); };
+    volatile tt_l1_ptr uint32_t* go = gsem_ptr(GADDR[SEM_GO]);
+    volatile tt_l1_ptr uint32_t* ggo = gsem_ptr(GADDR[SEM_GGO]);
+    auto sem_ptr = [&](uint32_t id) { return gsem_ptr(GADDR[id]); };
     const bool probe = my_nx == PROBE_NX && my_ny == PROBE_NY;
     const bool timed = TIMER_ADDR != 0 && (is_hub || probe);
     uint32_t ts[12] = {0};
@@ -229,16 +238,16 @@ inline void phase_sk_out_reader(const uint32_t RT0, SegConns* sc = nullptr) {
         noc_async_read_barrier_with_trid(4);
         noc_async_write(x_l1 + x_first * X_TILE, get_noc_addr(ghub_nx, ghub_ny, x_l1 + x_first * X_TILE), x_count * X_TILE);
         noc_async_write_barrier();
-        noc_semaphore_inc(get_noc_addr(ghub_nx, ghub_ny, get_semaphore(SEMO + SEM_XREADY)), 1);
+        noc_semaphore_inc(get_noc_addr(ghub_nx, ghub_ny, GADDR[SEM_XREADY]), 1);
     }
     if (SK_GHUB && is_ghub) {
-        noc_semaphore_wait_min(sem_ptr(SEM_XREADY), X_SENDERS);
+        gsem_wait_reset(sem_ptr(SEM_XREADY), X_SENDERS);
         noc_async_write_multicast(x_l1, get_noc_multicast_addr(rx0, ry0, rx1, ry1, x_l1), KA * X_TILE, GROUP_N - 1);
         noc_async_write_barrier();
-        *ggo = 1;
-        noc_semaphore_set_multicast(get_semaphore(SEMO + SEM_GGO), get_noc_multicast_addr(rx0, ry0, rx1, ry1, get_semaphore(SEMO + SEM_GGO)), GROUP_N - 1);
+        *ggo = gsem_flag_value(gE, 1);
+        noc_semaphore_set_multicast(GADDR[SEM_GGO], get_noc_multicast_addr(rx0, ry0, rx1, ry1, GADDR[SEM_GGO]), GROUP_N - 1);
     }
-    noc_semaphore_wait_min(ggo, 1);
+    gsem_wait_flag(ggo, gsem_flag_value(gE, 1));
     stamp();  // the group's row in
     if (SK_OWNER && a_col != SK_NO_COL) {  // pushed where the compute pops it
         xbuf.push_back(KA);
@@ -358,15 +367,15 @@ inline void phase_sk_out_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     if (SK_HUB && is_hub) {
         inf[0] = send_l1;  // the hub's send and receive areas, multicast with the row
         inf[1] = recv_l1;
-        noc_semaphore_wait_min(sem_ptr(SEM_QR), G * NA);
+        gsem_wait_reset(sem_ptr(SEM_QR), G * NA);
         stamp();  // hub: the QDQ'd wo_a tiles in
         noc_async_write_multicast(info.get_write_ptr(), get_noc_multicast_addr(gx0, gy0, gx1, gy1, info.get_write_ptr()), 64, GRID_N - 1);
         noc_async_write_multicast(xbb.get_write_ptr(), get_noc_multicast_addr(gx0, gy0, gx1, gy1, xbb.get_write_ptr()), KB * X_TILE, GRID_N - 1);
         noc_async_write_barrier();
-        *go = 2;
-        noc_semaphore_set_multicast(get_semaphore(SEMO + SEM_GO), get_noc_multicast_addr(gx0, gy0, gx1, gy1, get_semaphore(SEMO + SEM_GO)), GRID_N - 1);
+        *go = gsem_flag_value(gE, 2);
+        noc_semaphore_set_multicast(GADDR[SEM_GO], get_noc_multicast_addr(gx0, gy0, gx1, gy1, GADDR[SEM_GO]), GRID_N - 1);
     }
-    noc_semaphore_wait_min(go, 2);
+    gsem_wait_flag(go, gsem_flag_value(gE, 2));
     stamp();  // wo_b's row in
     if (SK_UNITS && n_b) {  // pushed where the compute pops it
         xbb.push_back(KB);
@@ -379,7 +388,7 @@ inline void phase_sk_out_reader(const uint32_t RT0, SegConns* sc = nullptr) {
 
     // phase 3: the reduce-scatter's exchange (the hub), then the final owners pull the peers' partials
     if (SK_HUB && is_hub) {
-        noc_semaphore_wait_min(sem_ptr(SEM_PARTS), (TP - 1) * NF);
+        gsem_wait_dec(GADDR[SEM_PARTS], (TP - 1) * NF);
         stamp();  // hub: the partials for the peers in
         noc_semaphore_wait_min(gsem_ready, TP - 1);
         stamp();  // hub: the peers ready
@@ -408,8 +417,8 @@ inline void phase_sk_out_reader(const uint32_t RT0, SegConns* sc = nullptr) {
         }
         noc_semaphore_wait_min(gsem_rx, LINKS * (TP - 1));
         stamp();  // hub: the exchange done
-        *go = 3;
-        noc_semaphore_set_multicast(get_semaphore(SEMO + SEM_GO), get_noc_multicast_addr(gx0, gy0, gx1, gy1, get_semaphore(SEMO + SEM_GO)), GRID_N - 1);
+        *go = gsem_flag_value(gE, 3);
+        noc_semaphore_set_multicast(GADDR[SEM_GO], get_noc_multicast_addr(gx0, gy0, gx1, gy1, GADDR[SEM_GO]), GRID_N - 1);
     }
     if (SK_FIN && fin != SK_NO_COL) {
         if constexpr (POST) {
@@ -460,7 +469,7 @@ inline void phase_sk_out_reader(const uint32_t RT0, SegConns* sc = nullptr) {
             cf.push_back(NJ * NK);
         }
         sum.reserve_back(TP);  // slot my_pos is written by this core's writer (its own partial)
-        noc_semaphore_wait_min(go, 3);
+        gsem_wait_flag(go, gsem_flag_value(gE, 3));
         const uint32_t recv = inf[1];  // the chip hub's receive area (cb_info, multicast at GO = 2)
         noc_async_read_set_trid(5);
         for (uint32_t q = 0; q < TP; ++q) {
@@ -471,7 +480,7 @@ inline void phase_sk_out_reader(const uint32_t RT0, SegConns* sc = nullptr) {
             }
         }
         noc_async_read_barrier_with_trid(5);
-        noc_semaphore_wait_min(sem_ptr(SEM_PARTS), 1);  // this core's own partial is in slot my_pos (its writer's)
+        gsem_wait_dec(GADDR[SEM_PARTS], 1);  // this core's own partial is in slot my_pos (its writer's)
         sum.push_back(TP);
     }
     stamp();  // the final owner's partials in
