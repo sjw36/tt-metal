@@ -42,6 +42,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "phase/sk_mcast.hpp"  // multicasts as linked chains
 
 constexpr uint32_t NONE = 0xFFFFFFFFu;
 
@@ -238,7 +239,7 @@ void kernel_main() {
     }
     if (is_core0) {
         noc_semaphore_wait_min(sem_xready, X_SENDERS);
-        noc_async_write_multicast(x_l1, get_noc_multicast_addr(gx0, gy0, gx1, gy1, x_l1), KT * X_TILE, GRID_N - 1);
+        sk_mcast_last(x_l1, get_noc_multicast_addr(gx0, gy0, gx1, gy1, x_l1), KT * X_TILE, GRID_N - 1);
         noc_async_write_barrier();
         *sem_xgo = 1;
         noc_semaphore_set_multicast(
@@ -301,7 +302,8 @@ void kernel_main() {
                     noc_semaphore_wait_min(sem_done, GRID_N * (eidx - ACT_SLOTS + 1));
                 }
                 const uint32_t slot = actf_l1 + (eidx % ACT_SLOTS) * NT_GU * ACT_TILE;
-                noc_async_write_multicast_loopback_src(
+                noc_async_write_barrier();  // the previous pass's semaphore multicast may still be in flight
+                sk_mcast_last_loopback(
                     stage_l1, get_noc_multicast_addr(gx0, gy0, gx1, gy1, slot), NT_GU * ACT_TILE, GRID_N);
                 noc_async_write_barrier();
                 *sem_actgo = eidx + 1;

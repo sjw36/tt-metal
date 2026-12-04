@@ -48,7 +48,8 @@
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 #include "seg_conn.hpp"
-#include "sk_gsem.hpp"  // the segment's once-opened connections
+#include "sk_gsem.hpp"
+#include "sk_mcast.hpp"  // multicasts as linked chains  // the segment's once-opened connections
 
 constexpr uint32_t NO_IDX = 0xFFFFFFFFu;
 #if defined(SKM_XS)
@@ -624,16 +625,17 @@ inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
         if constexpr (EPX) {
             if (is_xrh) {  // the row to every gate / up core (core 0 among them; this core is outside)
                 gsem_wait_reset(sem_xready, X_SENDERS);
-                noc_async_write_multicast(x_l1, get_noc_multicast_addr(gx0, gy0, gx1, mc1_y1, x_l1), KT * X_TILE, mc1_n);
-                if (mc2_n > 0) {
-                    noc_async_write_multicast(
-                        x_l1, get_noc_multicast_addr(gx0, mc2_y, mc2_x1, mc2_y, x_l1), KT * X_TILE, mc2_n);
+                sk_mcast_last(x_l1, get_noc_multicast_addr(gx0, gy0, gx1, mc1_y1, x_l1), KT * X_TILE, mc1_n);
+                if (mc2_n > 0) {  // another rectangle: no multicast in flight when its path is reserved
+                    noc_async_write_barrier();
+                    sk_mcast_last(x_l1, get_noc_multicast_addr(gx0, mc2_y, mc2_x1, mc2_y, x_l1), KT * X_TILE, mc2_n);
                 }
                 noc_async_write_barrier();
                 *sem_xgo = gsem_flag_value(gE, 1);
                 noc_semaphore_set_multicast(
                     sem_xgo_id, get_noc_multicast_addr(gx0, gy0, gx1, mc1_y1, sem_xgo_id), mc1_n);
                 if (mc2_n > 0) {
+                    noc_async_write_barrier();
                     noc_semaphore_set_multicast(
                         sem_xgo_id,
                         get_noc_multicast_addr(gx0, mc2_y, mc2_x1, mc2_y, sem_xgo_id),
@@ -648,11 +650,10 @@ inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
 #endif
             gsem_wait_reset(sem_xready, X_SENDERS);
             SKM_RSTAMP(9);
-            noc_async_write_multicast(
-                x_l1, get_noc_multicast_addr(gx0, gy0, gx1, mc1_y1, x_l1), KT * X_TILE, mc1_n - 1);
-            if (mc2_n > 0) {
-                noc_async_write_multicast(
-                    x_l1, get_noc_multicast_addr(gx0, mc2_y, mc2_x1, mc2_y, x_l1), KT * X_TILE, mc2_n);
+            sk_mcast_last(x_l1, get_noc_multicast_addr(gx0, gy0, gx1, mc1_y1, x_l1), KT * X_TILE, mc1_n - 1);
+            if (mc2_n > 0) {  // another rectangle: no multicast in flight when its path is reserved
+                noc_async_write_barrier();
+                sk_mcast_last(x_l1, get_noc_multicast_addr(gx0, mc2_y, mc2_x1, mc2_y, x_l1), KT * X_TILE, mc2_n);
             }
             noc_async_write_barrier();
             SKM_RSTAMP(10);
@@ -662,6 +663,7 @@ inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
                 get_noc_multicast_addr(gx0, gy0, gx1, mc1_y1, sem_xgo_id),
                 mc1_n - 1);
             if (mc2_n > 0) {
+                noc_async_write_barrier();
                 noc_semaphore_set_multicast(
                     sem_xgo_id,
                     get_noc_multicast_addr(gx0, mc2_y, mc2_x1, mc2_y, sem_xgo_id),
@@ -778,7 +780,8 @@ inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
                     noc_semaphore_wait_min(sem_done, GRID_N * (p - ACT_SLOTS + 1));
                 }
                 const uint32_t slot = actf_l1 + (p % ACT_SLOTS) * NT_GU * ACT_TILE;
-                noc_async_write_multicast_loopback_src(
+                noc_async_write_barrier();  // the previous pass's semaphore multicast may still be in flight
+                sk_mcast_last_loopback(
                     stage_l1, get_noc_multicast_addr(gx0, gy0, gx1, gy1, slot), NT_GU * ACT_TILE, GRID_N);
                 noc_async_write_barrier();
                 *sem_actgo = gsem_flag_value(gE, p + 1);

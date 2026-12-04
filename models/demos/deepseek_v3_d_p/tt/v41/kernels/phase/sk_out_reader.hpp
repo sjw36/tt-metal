@@ -32,6 +32,7 @@
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 #include "seg_conn.hpp"  // the segment's once-opened connections
 #include "sk_gsem.hpp"
+#include "sk_mcast.hpp"  // multicasts as linked chains
 
 constexpr uint32_t SEM_GO = 0, SEM_XREADY = 1, SEM_GGO = 2, SEM_QR = 3, SEM_PARTS = 4;
 constexpr uint32_t SK_NO_COL = 0xFFFF;
@@ -242,7 +243,7 @@ inline void phase_sk_out_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     }
     if (SK_GHUB && is_ghub) {
         gsem_wait_reset(sem_ptr(SEM_XREADY), X_SENDERS);
-        noc_async_write_multicast(x_l1, get_noc_multicast_addr(rx0, ry0, rx1, ry1, x_l1), KA * X_TILE, GROUP_N - 1);
+        sk_mcast_last(x_l1, get_noc_multicast_addr(rx0, ry0, rx1, ry1, x_l1), KA * X_TILE, GROUP_N - 1);
         noc_async_write_barrier();
         *ggo = gsem_flag_value(gE, 1);
         noc_semaphore_set_multicast(GADDR[SEM_GGO], get_noc_multicast_addr(rx0, ry0, rx1, ry1, GADDR[SEM_GGO]), GROUP_N - 1);
@@ -369,8 +370,8 @@ inline void phase_sk_out_reader(const uint32_t RT0, SegConns* sc = nullptr) {
         inf[1] = recv_l1;
         gsem_wait_reset(sem_ptr(SEM_QR), G * NA);
         stamp();  // hub: the QDQ'd wo_a tiles in
-        noc_async_write_multicast(info.get_write_ptr(), get_noc_multicast_addr(gx0, gy0, gx1, gy1, info.get_write_ptr()), 64, GRID_N - 1);
-        noc_async_write_multicast(xbb.get_write_ptr(), get_noc_multicast_addr(gx0, gy0, gx1, gy1, xbb.get_write_ptr()), KB * X_TILE, GRID_N - 1);
+        sk_mcast_linked(info.get_write_ptr(), get_noc_multicast_addr(gx0, gy0, gx1, gy1, info.get_write_ptr()), 64, GRID_N - 1);
+        sk_mcast_last(xbb.get_write_ptr(), get_noc_multicast_addr(gx0, gy0, gx1, gy1, xbb.get_write_ptr()), KB * X_TILE, GRID_N - 1);
         noc_async_write_barrier();
         *go = gsem_flag_value(gE, 2);
         noc_semaphore_set_multicast(GADDR[SEM_GO], get_noc_multicast_addr(gx0, gy0, gx1, gy1, GADDR[SEM_GO]), GRID_N - 1);

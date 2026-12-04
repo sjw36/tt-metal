@@ -35,6 +35,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "phase/sk_mcast.hpp"  // multicasts as linked chains
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
@@ -139,12 +140,18 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_GO));
     const uint64_t hub_xready = get_noc_addr(hub_nx, hub_ny, get_semaphore(SEM_XREADY));
     const uint64_t mc_go = get_noc_multicast_addr(gx0, gy0, gx1, gy1, get_semaphore(SEM_GO));
-    auto set_go = [&](uint32_t v) {  // the hub only
+    auto set_go = [&](uint32_t v) {  // the hub only; no multicast of this core in flight when the path is reserved
+        noc_async_write_barrier();
         *go = v;
         noc_semaphore_set_multicast(get_semaphore(SEM_GO), mc_go, GRID_N - 1);
     };
-    auto mcast = [&](uint32_t l1, uint32_t bytes) {
-        noc_async_write_multicast(l1, get_noc_multicast_addr(gx0, gy0, gx1, gy1, l1), bytes, GRID_N - 1);
+    auto mcast = [&](uint32_t l1, uint32_t bytes, bool last) {  // one linked chain over the grid (sk_mcast.hpp)
+        const uint64_t dst = get_noc_multicast_addr(gx0, gy0, gx1, gy1, l1);
+        if (last) {
+            sk_mcast_last(l1, dst, bytes, GRID_N - 1);
+        } else {
+            sk_mcast_linked(l1, dst, bytes, GRID_N - 1);
+        }
     };
 
     // the row's stripe first: its reads queue ahead of the weights' (they share the DRAM banks)
@@ -296,9 +303,8 @@ void kernel_main() {
     }
     if (is_hub) {
         noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_XREADY)), X_SENDERS);
-        mcast(x_l1, KT * X_TILE);
-        mcast(info.get_write_ptr(), 64);
-        noc_async_write_barrier();
+        mcast(x_l1, KT * X_TILE, false);
+        mcast(info.get_write_ptr(), 64, true);
         set_go(1);
         stamp();  // 1: the row multicast
         hub_setup();
@@ -379,12 +385,8 @@ void kernel_main() {
         abuf.push_back(3);
         DataflowBuffer rout(cb_rout);
         rout.wait_front(2);
-        noc_async_write_multicast(
-            rout.get_read_ptr(),
-            get_noc_multicast_addr(gx0, gy0, gx1, gy1, rbuf.get_write_ptr()),
-            2 * F_TILE,
-            GRID_N - 1);
-        noc_async_write_barrier();
+        sk_mcast_last(
+            rout.get_read_ptr(), get_noc_multicast_addr(gx0, gy0, gx1, gy1, rbuf.get_write_ptr()), 2 * F_TILE, GRID_N - 1);
         set_go(4);
         stamp();  // 5: r multicast
         rout.pop_front(2);
@@ -400,8 +402,7 @@ void kernel_main() {
     if (is_hub) {
         noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_QR)), NA);
         stamp();  // 6: the QDQ'd qr in
-        mcast(xbb.get_write_ptr(), KB * X_TILE);
-        noc_async_write_barrier();
+        mcast(xbb.get_write_ptr(), KB * X_TILE, true);
         set_go(5);
         stamp();  // 7: wq_b's row multicast
     }

@@ -33,6 +33,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "sk_mcast.hpp"  // multicasts as linked chains
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
@@ -160,9 +161,12 @@ inline void phase_sk_shared_reader(const uint32_t RT0, SegConns* sc = nullptr) {
                 noc_async_read(xq.get_noc_addr(t), sx_l1 + t * X_TILE, X_TILE);
             }
             noc_async_read_barrier();
-            for (uint32_t t = k; t < XQ; t += GXS) {
+            for (uint32_t t = k; t < XQ; t += GXS) {  // the row's share as one linked chain, the last tile closes it
                 const uint32_t a = sx_l1 + t * X_TILE;
-                noc_async_write_multicast(a, get_noc_multicast_addr(rx0, ry, rx1, ry, a), X_TILE, GXS - 1);
+                noc_async_write_multicast(a, get_noc_multicast_addr(rx0, ry, rx1, ry, a), X_TILE, GXS - 1, t + GXS < XQ);
+            }
+            for (uint32_t t = k; t < XQ; t += GXS) {  // then the hub's copy, unicast, after the chain is closed
+                const uint32_t a = sx_l1 + t * X_TILE;
                 noc_async_write(a, get_noc_addr(hx, hy, a), X_TILE);
             }
             noc_async_write_barrier();
@@ -186,9 +190,10 @@ inline void phase_sk_shared_reader(const uint32_t RT0, SegConns* sc = nullptr) {
                 continue;
             }
             const uint32_t y = get_arg_val<uint32_t>(RT0 + H + 2 + q);
-            noc_async_write_multicast(recv_l1 + q * XQ * X_TILE, get_noc_multicast_addr(rx0, y, rx1, y, sx_l1), XQ * X_TILE, GXS);
+            sk_mcast_last(recv_l1 + q * XQ * X_TILE, get_noc_multicast_addr(rx0, y, rx1, y, sx_l1), XQ * X_TILE, GXS);
             noc_async_write_barrier();
             noc_semaphore_set_multicast(get_semaphore(SEMO + SEM_ONE), get_noc_multicast_addr(rx0, y, rx1, y, get_semaphore(SEMO + SEM_SX)), GXS);
+            noc_async_write_barrier();  // the next row is another rectangle
         }
         noc_async_write_barrier();
     }
@@ -275,9 +280,10 @@ inline void phase_sk_shared_reader(const uint32_t RT0, SegConns* sc = nullptr) {
                 continue;
             }
             const uint32_t y = get_arg_val<uint32_t>(RT0 + ROWY + q);
-            noc_async_write_multicast(recv_l1 + q * BYTES, get_noc_multicast_addr(rx0, y, rx1, y, sx_l1), BYTES, GXS);
+            sk_mcast_last(recv_l1 + q * BYTES, get_noc_multicast_addr(rx0, y, rx1, y, sx_l1), BYTES, GXS);
             noc_async_write_barrier();
             noc_semaphore_set_multicast(get_semaphore(SEMO + SEM_ONE), get_noc_multicast_addr(rx0, y, rx1, y, get_semaphore(SEMO + SEM_SX)), GXS);
+            noc_async_write_barrier();  // the next row is another rectangle
         }
         noc_async_write_barrier();
     }
@@ -309,7 +315,8 @@ inline void phase_sk_shared_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     if (is_xhub && !(SKIP & 8)) {  // the collector: the activated row to every phase core, then SEM_ACT = 1
         const uint32_t act = sact.get_write_ptr();
         swait(sem(SEM_ACTC), NI, 5);
-        noc_async_write_multicast(act, get_noc_multicast_addr(ax0, ay0, ax1, ay1, act), NI * X_TILE, 5 * GXS - 1);
+        noc_async_write_barrier();  // no multicast of this core in flight when the path is reserved
+        sk_mcast_last(act, get_noc_multicast_addr(ax0, ay0, ax1, ay1, act), NI * X_TILE, 5 * GXS - 1);
         noc_async_write_barrier();
         *sem(SEM_ACT) = 1;
         noc_semaphore_set_multicast(get_semaphore(SEMO + SEM_ACT), get_noc_multicast_addr(ax0, ay0, ax1, ay1, get_semaphore(SEMO + SEM_ACT)), 5 * GXS - 1);
