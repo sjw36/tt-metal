@@ -201,6 +201,58 @@ def test_sk_budget_bc(mesh_device, device_params):
                        cb_map=TAIL_MAP, sem_base=WINDOWS["tail"], hub_role=True, sparse_sems=True)
     pieces = [po, ps, pt, pf, ptl]
     result = {"mesh": [sp, tp], "windows": WINDOWS, "sem_bar": SEM_BAR, "out_hub": [sko.hub_logical.x, sko.hub_logical.y], "recv_dram": recv_dram, "ffn_x_hub": [ffn.xh_logical.x, ffn.xh_logical.y]}
+    if os.environ.get("V41_SK_BC_TWO", "0") == "1":
+        # the layer's five programs against B and C as two
+        # programs, traced, so the record knows what a per-layer program boundary costs on this tree; the words of the
+        # tail's outputs between the two forms
+        from models.demos.deepseek_v3_d_p.tests.v41.test_sk_chain import _trace_us
+
+        calls, replays = int(os.environ.get("V41_SK_CALLS", 4)), int(os.environ.get("V41_SK_REPLAYS", 20))
+
+        def keep(outs, first):
+            for u in outs:
+                if u is not None and u is not first:
+                    ttnn.deallocate(u)
+            return first
+
+        def five():
+            y, st = sko(o, post=post)
+            sp_ = skn(st, pre)
+            skt.pending_xq = sp_[4]
+            tw = skt(sp_[3], padding_config=pad)
+            out = ffn(x_rm, t["counts"], region, t["gathered"], t["wg"], xg=t["xg"])
+            y2, st2 = tail(out, out, t["gathered"], out, t["shared"], post=(t["res"], t["pst"], t["cmb"]), ep=(out, t["gathered"], E_C))
+            return keep([y, st] + list(sp_) + list(tw[:3]) + list(tw[3]) + [u for u in skt.rm_out if u is not None] + list(skt.out) + [out, st2], y2)
+
+        def seg_b():
+            po2 = sko._pieces(o, post, cb_map=OUT_MAP, sem_base=WINDOWS["out"], links=1)
+            ps2 = skn._pieces(po2.outputs[1], pre, sem_base=WINDOWS["split"])
+            skt.pending_xq = ps2.outputs[4]
+            pt2 = skt._pieces(ps2.outputs[3], pad, cb_map=TOPK_MAP, sem_base=WINDOWS["router"])
+            sk_phase.run_phases([po2, ps2, pt2], "p2", sub, sp, tp, skn._node, hub=ttnn.CoreCoord(0, 0), sem_bar=SEM_BAR)
+            return keep(list(po2.outputs) + list(ps2.outputs) + list(pt2.outputs[1:3]) + list(pt2.outputs[3]) + [u for u in pt2.extra if u is not None], pt2.outputs[0])
+
+        def seg_c():
+            pf2 = ffn._pieces(x_rm, t["counts"], region, t["gathered"], t["wg"], t["xg"], sem_base=WINDOWS["ffn"], hub_role=True, sparse_sems=True)
+            ptl2 = tail._pieces(pf2.outputs[0], pf2.outputs[0], t["gathered"], pf2.outputs[0], t["shared"], post=(t["res"], t["pst"], t["cmb"]), ep=(pf2.outputs[0], t["gathered"], E_C),
+                                cb_map=TAIL_MAP, sem_base=WINDOWS["tail"], hub_role=True, sparse_sems=True)
+            sk_phase.run_phases([pf2, ptl2], "c", sub, sp, tp, tail._node, hub=ttnn.CoreCoord(0, 0), sem_bar=SEM_BAR)
+            return keep([pf2.outputs[0], ptl2.outputs[1]], ptl2.outputs[0])
+
+        def two():
+            b = seg_b()
+            ttnn.deallocate(b)
+            return seg_c()
+
+        chips = lambda u: [ttnn.to_torch(dv).reshape(-1) for dv in ttnn.get_device_tensors(u)]  # noqa: E731
+        y5, y2 = five(), two()
+        words = sum(int((a != b).sum()) for a, b in zip(chips(y5), chips(y2)))
+        ttnn.deallocate(y5)
+        ttnn.deallocate(y2)
+        two_r = {"words_tail_y_two_vs_five": words, "us_five_standalone": _trace_us(sub, five, calls, replays), "us_b": _trace_us(sub, seg_b, calls, replays),
+                 "us_c": _trace_us(sub, seg_c, calls, replays), "us_two_programs": _trace_us(sub, two, calls, replays)}
+        result["two_programs"] = two_r
+        logger.info(f"V41_SK_BC_TWO {json.dumps(two_r)}")
     # --- (1) the indices a core with the probes' maps
     demand = defaultdict(set)
     classes_per_core = defaultdict(lambda: defaultdict(set))
