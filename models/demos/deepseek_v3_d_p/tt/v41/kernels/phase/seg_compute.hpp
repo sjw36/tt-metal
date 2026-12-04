@@ -10,13 +10,13 @@
 #pragma once
 #include <cstdint>
 
-inline void seg_compute_flag_wait(uint32_t flag_cb, uint32_t k) {
+__attribute__((noinline)) void seg_compute_flag_wait(uint32_t flag_cb, uint32_t k) {
     const uint32_t p = reinterpret_cast<uint32_t>(get_cb_tiles_received_ptr(flag_cb));
     while ((reg_read(p) & 0xFFFFu) < k) {
     }
 }
 
-inline void seg_compute_reset_cbs() {
+__attribute__((noinline)) void seg_compute_reset_cbs() {
     for (uint32_t i = 0; i < 64; ++i) {  // Blackhole: 64 CBs
         LocalCBInterface& c = get_local_cb_interface(i);
         const uint32_t base = c.fifo_limit - c.fifo_size;

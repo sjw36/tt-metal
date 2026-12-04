@@ -15,10 +15,12 @@
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "sk_gsem.hpp"
+// the helpers a segment kernel calls once a phase are noinline, one copy a kernel (70,720 B against the
+// 70,656 B kernel config ring with them inlined at every barrier)
 
 // a writer: this core's phase is written out
 template <uint32_t SEM_BAR>
-inline void seg_writer_done(uint32_t hub_x, uint32_t hub_y) {
+__attribute__((noinline)) void seg_writer_done(uint32_t hub_x, uint32_t hub_y) {
     noc_semaphore_inc(get_noc_addr(hub_x, hub_y, SEM_BAR), 1);
     noc_async_atomic_barrier();
 }
@@ -54,7 +56,7 @@ inline void seg_hub_release(uint32_t k, uint32_t nbar, uint32_t xy0, uint32_t nc
 // killed the one still in use (tt-triage: the hubs at TP positions 2 and 3 blocked in the send, 0 and 1
 // waiting for their acknowledgements). The hub waits for 2 * nbar a phase and signals for its own reader first.
 template <uint32_t SEM_BAR, uint32_t SEM_GO>
-inline void seg_hub_release_mcast(uint32_t k, uint32_t nbar, uint32_t r0, uint32_t nrect, uint32_t epoch) {
+__attribute__((noinline)) void seg_hub_release_mcast(uint32_t k, uint32_t nbar, uint32_t r0, uint32_t nrect, uint32_t epoch) {
     volatile tt_l1_ptr uint32_t* bar = gsem_ptr(SEM_BAR);
     noc_semaphore_wait_min(bar, k * 2 * nbar);
     volatile tt_l1_ptr uint32_t* go = gsem_ptr(SEM_GO);
@@ -85,7 +87,7 @@ inline void seg_zero_window(uint32_t sem0, uint32_t n) {
 
 // any other reader before phase k (k >= 1)
 template <uint32_t SEM_GO>
-inline void seg_reader_wait(uint32_t k, uint32_t epoch) {
+__attribute__((noinline)) void seg_reader_wait(uint32_t k, uint32_t epoch) {
     gsem_wait_flag(gsem_ptr(SEM_GO), gsem_flag_value(epoch, k));
 }
 
@@ -101,7 +103,7 @@ inline void seg_reader_wait(uint32_t k, uint32_t epoch) {
 // register: uncached, readable from every RISC, zero at launch like every counter.
 constexpr uint32_t SEG_NUM_CBS = 64;  // Blackhole
 
-inline void seg_reset_cb_pointers() {
+__attribute__((noinline)) void seg_reset_cb_pointers() {
     for (uint32_t i = 0; i < SEG_NUM_CBS; ++i) {
         LocalCBInterface& c = get_local_cb_interface(i);
         const uint32_t base = c.fifo_limit - c.fifo_size;
@@ -112,7 +114,7 @@ inline void seg_reset_cb_pointers() {
     }
 }
 
-inline void seg_zero_cb_counters(uint32_t flag_cb) {
+__attribute__((noinline)) void seg_zero_cb_counters(uint32_t flag_cb) {
     for (uint32_t i = 0; i < SEG_NUM_CBS; ++i) {
         if (i == flag_cb) {
             continue;
@@ -124,7 +126,7 @@ inline void seg_zero_cb_counters(uint32_t flag_cb) {
 
 inline void seg_flag_set(uint32_t flag_cb, uint32_t k) { get_cb_tiles_received_ptr(flag_cb)[0] = k; }
 
-inline void seg_flag_wait(uint32_t flag_cb, uint32_t k) {
+__attribute__((noinline)) void seg_flag_wait(uint32_t flag_cb, uint32_t k) {
     volatile tt_reg_ptr uint32_t* p = get_cb_tiles_received_ptr(flag_cb);
     while ((p[0] & 0xFFFFu) < k) {
     }
