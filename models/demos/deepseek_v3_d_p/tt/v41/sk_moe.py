@@ -179,6 +179,9 @@ class SkMoeTail:
                 ttnn.create_global_semaphore(mesh_device, self.hub, 0),
             )
         self.gsem_ready, self.gsem_rx = _GSEMS[key]
+        # the tail's semaphores as global semaphores on its cores: GO,
+        # PARTS, OWN, COEF, SPS, SPR, SPP (0 .. 6), the SPS and SPR data words (7, 8), the reader's and the writer's epoch (9, 10)
+        self.gsem_tail = [ttnn.create_global_semaphore(mesh_device, self.cores, 0) for _ in range(11)]
         # V41_SK_MOE=ep (tt/v41/sk_ep.py): the SP hub, the first core past the workers
         self.ep = "ep" in SK_MOE
         self.SPI = self.NW + 1
@@ -275,10 +278,13 @@ class SkMoeTail:
         gtl = int(indices.padded_shape[-2]) // _TILE // self.mrows if ep is not None else 1
         ct_reader += [int(ep is not None), spn.x, spn.y, cb_sps, cb_spr, ep[2] if ep is not None else 0, self.mrows, gtl]
         ct_reader += [self.NT, self.NW]
+        GT = [ttnn.get_global_semaphore_address(g) for g in self.gsem_tail]
+        ct_reader += GT[:10]  # GO .. SPP, the SPS / SPR data words, the reader's epoch
         ct_writer = [cb_out, cb_sum, cb_y, cb_info, self.TPC, self.NF, self.tp, X_TILE]
         ct_writer += list(ttnn.TensorAccessorArgs(y).get_compile_time_args())
         ct_writer += [int(post is not None), cb_new, F_TILE]
         ct_writer += list(ttnn.TensorAccessorArgs(streams if streams is not None else y).get_compile_time_args())
+        ct_writer += [GT[0], GT[2], GT[1], GT[10]]  # GO, OWN, PARTS, the writer's epoch
         ct_compute = [self.TPC, K1, cb_act, cb_score, cb_out, cb_sum, cb_t32, cb_y, self.tp]
         ct_compute += [int(post is not None), cb_res, cb_coef, cb_h, cb_new, int(mode == "nomix")]
         fmt_of = {}  # (index, cores) -> (format, page) for the pool
@@ -328,8 +334,8 @@ class SkMoeTail:
         if hub_role:  # the hub core as a role of its own, ``tailh``, so the composer's hub group is that core alone
             roles = {"tail": dict(cores=_cores_but(self.gx, self.gy, hub_xy), **triple), "tailh": dict(cores=self.hub, **triple)}
         nsem = 7 if ep is not None else 4
-        sems = [(sem_base + s, self.cores) for s in range(nsem)]
-        if sparse_sems:
+        sems = []  # no program semaphores (``self.gsem_tail``); the sparse sets below are kept for the record
+        if False and sparse_sems:
             # each id only where a kernel waits on it or a remote write lands (the fabric connections need three
             # free ids on their cores): GO (0) everywhere (the hub's multicast), PARTS (1) on the hub, OWN (2) and COEF (3)
             # on the workers, SPS (4) and SPR (5) everywhere (the SP hub's multicasts), SPP (6) on the SP hub
