@@ -69,9 +69,16 @@ template <uint32_t CTO, uint32_t SEMO, uint32_t MASK>
 inline void phase_sk_topk_dm(const uint32_t RT0, SegConns* sc = nullptr) {
 #define SK_ROLE(r) ((MASK >> (r)) & 1u)  // the roles this kernel's cores take
     const uint32_t role = get_arg_val<uint32_t>(RT0 + 0);
-    if (sc != nullptr) {
-        sc->gate();  // the previous phase's outputs are written and every core has reset (logits = the split's x; every role gated at its start, before the prefetch reorder)
-    }
+    // The cross-phase weight prefetch: the segment gate (the previous
+    // phase's outputs written, every core reset, this phase's fabric connections opened inside it) is passed at each
+    // role's first DEPENDENT action, after its independent reads: the gate weights and the bias (roles 0 and 4, inside
+    // gate_reads before the x tiles), the padding, the zeroing and the route table and mask (role 2, before the fabric
+    // ready and the rows), nothing on the row cores and the gate hub (their first action reads another core or sends)
+    auto gate = [&]() {
+        if (sc != nullptr) {
+            sc->gate();
+        }
+    };
     const uint32_t idx = get_arg_val<uint32_t>(RT0 + 1);
     const uint32_t logits_addr = get_arg_val<uint32_t>(RT0 + 2);
     const uint32_t bias_addr = get_arg_val<uint32_t>(RT0 + 3);
@@ -179,10 +186,12 @@ inline void phase_sk_topk_dm(const uint32_t RT0, SegConns* sc = nullptr) {
             DataflowBuffer gx(cb_gx), gw(cb_gw);
             gx.reserve_back(LQ);
             gw.reserve_back(LQ);
+            for (uint32_t t = 0; t < LQ; ++t) {  // the weights before the gate (independent of the previous phase)
+                noc_async_read(wa.get_noc_addr((q * LQ + t) * NC + n), gw.get_write_ptr() + t * X_TILE, X_TILE);
+            }
+            gate();  // x is the previous phase's output
             for (uint32_t t = 0; t < LQ; ++t) {
-                const uint32_t k = q * LQ + t;
-                noc_async_read(wa.get_noc_addr(k * NC + n), gw.get_write_ptr() + t * X_TILE, X_TILE);
-                noc_async_read(xa.get_noc_addr(k), gx.get_write_ptr() + t * X_TILE, X_TILE);
+                noc_async_read(xa.get_noc_addr(q * LQ + t), gx.get_write_ptr() + t * X_TILE, X_TILE);
             }
             noc_async_read_barrier();
             gx.push_back(LQ);
@@ -222,6 +231,7 @@ inline void phase_sk_topk_dm(const uint32_t RT0, SegConns* sc = nullptr) {
             return;
         }
         if (SK_ROLE(5) && role == 5) {  // the gate hub: the chip partials to the three peers, one line multicast a direction
+            gate();  // its first action is a fabric send (the connection opens inside the gate)
             const uint32_t my_pos = get_arg_val<uint32_t>(RT0 + GA + 1);
             const uint32_t hx = get_arg_val<uint32_t>(RT0 + GA + 2), hy = get_arg_val<uint32_t>(RT0 + GA + 3);
             const uint32_t gready_addr = get_arg_val<uint32_t>(RT0 + GA + 5), grx_addr = get_arg_val<uint32_t>(RT0 + GA + 6);
@@ -310,6 +320,7 @@ inline void phase_sk_topk_dm(const uint32_t RT0, SegConns* sc = nullptr) {
         }
     }
     if (SK_ROLE(0) && role == 0) {  // a column core
+        gate();  // the logits are the previous phase's output
         const auto logits = TensorAccessor(logits_args, logits_addr, X_TILE);
         const auto bias = TensorAccessor(bias_args, bias_addr, X_TILE);
         DataflowBuffer lb(cb_l), bb(cb_bias);
@@ -338,6 +349,7 @@ inline void phase_sk_topk_dm(const uint32_t RT0, SegConns* sc = nullptr) {
     };
 
     if (SK_ROLE(1) && role == 1) {  // row core r
+        gate();  // its first action reads the column cores
         const uint32_t r = idx;
         noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEMO + SEM_COL)), NC);
         DataflowBuffer ub(cb_u), kb(cb_b), tl(cb_tiles);
@@ -414,6 +426,37 @@ inline void phase_sk_topk_dm(const uint32_t RT0, SegConns* sc = nullptr) {
                                 E * 4 + ((E + 63) & ~63u) + 3 * EV * 4;
     const uint32_t wt_l1 = (route_l1 + WT_OFF + 63) & ~63u;
     const uint32_t wtiles = wt_l1 + my_rank * TPC * U16_TILE;
+    // the independent reads before the gate: the slot tiles zeroed, the route table and mask and the zeroed
+    // counts (read "while the peer's tiles travel" before; they are the program's constants), one barrier; then the gate
+    {
+        const uint64_t zeros = get_noc_addr(my_x[noc_index], my_y[noc_index], MEM_ZEROS_BASE);
+        for (uint32_t o = 0; o < 2 * U16_TILE; o += MEM_ZEROS_SIZE) {
+            noc_async_read(zeros, tiles + o, MEM_ZEROS_SIZE < 2 * U16_TILE - o ? MEM_ZEROS_SIZE : 2 * U16_TILE - o);
+        }
+        if constexpr (WGX) {
+            for (uint32_t o = 0; o < TPC * U16_TILE; o += MEM_ZEROS_SIZE) {
+                noc_async_read(zeros, wtiles + o, MEM_ZEROS_SIZE < TPC * U16_TILE - o ? MEM_ZEROS_SIZE : TPC * U16_TILE - o);
+            }
+        }
+        if constexpr (ROUTE) {
+            const auto table = TensorAccessor(table_args, get_arg_val<uint32_t>(RT0 + RA + 4));
+            const auto mask = TensorAccessor(mask_args, get_arg_val<uint32_t>(RT0 + RA + 5));
+            constexpr uint32_t WORDS = EV * 4;
+            constexpr uint32_t TABLE_L1 = (2 * E * 4 + 63) & ~63u;
+            constexpr uint32_t MASK_L1 = (MASK_BYTES + 63) & ~63u;
+            const uint32_t table_l1 = route_l1 + H * TPC * U16_TILE;
+            const uint32_t mask_l1 = table_l1 + TABLE_L1;
+            const uint32_t total_l1 = mask_l1 + MASK_L1 + E * 4 + ((E + 63) & ~63u);
+            noc_async_read(table.get_noc_addr(0, 0), table_l1, 2 * E * 4);
+            noc_async_read(mask.get_noc_addr(0, 0), mask_l1, MASK_BYTES);
+            for (uint32_t off = 0; off < 2 * WORDS; off += MEM_ZEROS_SIZE) {
+                const uint32_t n = 2 * WORDS - off < MEM_ZEROS_SIZE ? 2 * WORDS - off : MEM_ZEROS_SIZE;
+                noc_async_read(zeros, total_l1 + off, n);
+            }
+        }
+        noc_async_read_barrier();
+    }
+    gate();  // the fabric ready to the peer and the rows are the first dependent actions
     // the fabric to the SP peer, opened early (route only)
     FabricConnectionManager fabric;
     FabricConnectionManager* fp = &fabric;  // the segment's once-opened connection (link 0), or this one
@@ -463,16 +506,6 @@ inline void phase_sk_topk_dm(const uint32_t RT0, SegConns* sc = nullptr) {
     if constexpr (ROUTE) {
         send(0, safe_get_noc_addr(me_x, me_y, gready, 0), 0, true);  // ready (the peer's out core is this core)
     }
-    const uint64_t zeros = get_noc_addr(my_x[noc_index], my_y[noc_index], MEM_ZEROS_BASE);
-    for (uint32_t o = 0; o < 2 * U16_TILE; o += MEM_ZEROS_SIZE) {
-        noc_async_read(zeros, tiles + o, MEM_ZEROS_SIZE < 2 * U16_TILE - o ? MEM_ZEROS_SIZE : 2 * U16_TILE - o);
-    }
-    if constexpr (WGX) {
-        for (uint32_t o = 0; o < TPC * U16_TILE; o += MEM_ZEROS_SIZE) {
-            noc_async_read(zeros, wtiles + o, MEM_ZEROS_SIZE < TPC * U16_TILE - o ? MEM_ZEROS_SIZE : TPC * U16_TILE - o);
-        }
-    }
-    noc_async_read_barrier();
     noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEMO + SEM_ROW)), 32);
     stamp();  // 1 the rows in
     const auto weights = TensorAccessor(weights_args, weights_addr);
@@ -521,9 +554,7 @@ inline void phase_sk_topk_dm(const uint32_t RT0, SegConns* sc = nullptr) {
         }
         send(0, safe_get_noc_addr(me_x, me_y, grx, 0), 0, true);
         stamp();  // 4 sent
-        // the tables while the peer's tiles travel
-        const auto table = TensorAccessor(table_args, get_arg_val<uint32_t>(RT0 + RA + 4));
-        const auto mask = TensorAccessor(mask_args, get_arg_val<uint32_t>(RT0 + RA + 5));
+        // the tables (read before the gate; the areas as before)
         constexpr uint32_t WORDS = EV * 4;
         constexpr uint32_t TABLE_L1 = (2 * E * 4 + 63) & ~63u;
         constexpr uint32_t MASK_L1 = (MASK_BYTES + 63) & ~63u;
@@ -534,16 +565,6 @@ inline void phase_sk_topk_dm(const uint32_t RT0, SegConns* sc = nullptr) {
         const uint32_t total_l1 = sel_l1 + ((E + 63) & ~63u);
         const uint32_t local_l1 = total_l1 + WORDS;
         const uint32_t out_l1 = local_l1 + WORDS;
-        noc_async_read(table.get_noc_addr(0, 0), table_l1, 2 * E * 4);
-        noc_async_read(mask.get_noc_addr(0, 0), mask_l1, MASK_BYTES);
-        {
-            const uint64_t z = get_noc_addr(my_x[noc_index], my_y[noc_index], MEM_ZEROS_BASE);
-            for (uint32_t off = 0; off < 2 * WORDS; off += MEM_ZEROS_SIZE) {
-                const uint32_t n = 2 * WORDS - off < MEM_ZEROS_SIZE ? 2 * WORDS - off : MEM_ZEROS_SIZE;
-                noc_async_read(z, total_l1 + off, n);
-            }
-        }
-        noc_async_read_barrier();
         noc_semaphore_wait_min(gx, 1);
         stamp();  // 5 the peer's tiles in
         noc_semaphore_inc(get_noc_addr(me_x, me_y, grx), (uint32_t)(0u - 1u));

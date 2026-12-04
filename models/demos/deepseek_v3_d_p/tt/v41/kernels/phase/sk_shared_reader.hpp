@@ -85,9 +85,6 @@ inline void phase_sk_shared_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     constexpr uint32_t DN = 10;
     const uint32_t n_pairs = get_arg_val<uint32_t>(RT0 + 14);
     const uint32_t is_xhub = get_arg_val<uint32_t>(RT0 + 15);
-    if (sc != nullptr) {
-        sc->gate();  // the previous phase's outputs are written and every core has reset (xq, the split's q)
-    }
     constexpr uint32_t A = 16;
     const auto xq = TensorAccessor(xq_args, get_arg_val<uint32_t>(RT0 + A), X_TILE);
     const auto xg = TensorAccessor(xg_args, get_arg_val<uint32_t>(RT0 + A + 1), X_TILE);
@@ -147,7 +144,10 @@ inline void phase_sk_shared_reader(const uint32_t RT0, SegConns* sc = nullptr) {
         }
     };
     if (!(role == 0 && s == my_pos)) {
-        issue_weights();
+        issue_weights();  // the shared expert's weights before the gate (independent of the previous phase)
+    }
+    if (sc != nullptr) {
+        sc->gate();  // the previous phase's outputs are written and every core has reset (xq, the split's q); after the weights
     }
 
     if (role == 0) {
