@@ -171,14 +171,17 @@ def _rank_region(members, regions, maps, per_core, free_index):
         for k, s, cs in members:
             new_idx = []
             for pos, (old, f, pg) in enumerate(zip(s["idx"], s["fmt"], s["page"])):
-                key = (f, pg, len(s["idx"]), pos)
+                # the class is (format, page, position); a one-index member shares its index with position 0 of a
+                # pair of the same format and page (the pair keeps two distinct indices), since an index means one
+                # (format, page) on a core either way; the arity was in the key before and cost indices
+                key = (f, pg, pos)
                 if key not in classes:
                     classes[key] = free_index(cores)
                 maps[k][old] = classes[key]
                 new_idx.append(classes[key])
                 idx_cores[classes[key]] = idx_cores.get(classes[key], frozenset()) | cs
             mem.setdefault(k, []).append((cs, new_idx))
-        r = {"size": size, "cores": cores, "members": mem, "classes": {idx: (f, pg) for (f, pg, _, _), idx in classes.items()},
+        r = {"size": size, "cores": cores, "members": mem, "classes": {idx: (f, pg) for (f, pg, _), idx in classes.items()},
              "idx_cores": idx_cores, "lcm": lcm}
         regions.append(r)
         for c in cores:
