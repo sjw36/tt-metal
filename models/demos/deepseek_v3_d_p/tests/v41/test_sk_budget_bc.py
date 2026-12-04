@@ -282,6 +282,13 @@ def test_sk_budget_bc(mesh_device, device_params):
     except AssertionError as e:  # noqa: BLE001
         result["pool_rank"] = {"error": str(e)[:400]}
         logger.info(f"V41_SK_BUDGET_BC rank arena refused: {str(e)[:400]}")
+        # the arena without the cap, so the slots and their classes can be read where the indices go
+        rcbs, rregions, rpc, rmaps = sk_phase.pool_rank(pieces, max_indices=10**6)
+        result["pool_rank_uncapped"] = {"indices_chip_wide": max(max(m.values()) for m in rmaps.values()) + 1,
+                                        "max_indices_a_core": max(len(v) for v in rpc.values()),
+                                        "slots": [{"size": r["size"], "cores": len(r["cores"]), "idx": sorted(r["classes"]), "classes": {str(i): [str(r["classes"][i][0]), int(r["classes"][i][1])] for i in sorted(r["classes"])},
+                                                   "members": {str(k): [[len(cs), list(ix)] for cs, ix in v] for k, v in r["members"].items()}} for r in rregions]}
+        logger.info(f"V41_SK_BUDGET_BC rank arena uncapped: {json.dumps({k: v for k, v in result[pool_rank_uncapped].items() if k != slots})}")
     # --- (3) the semaphore ids a core under the windows, plus three a connection core
     ids_per_core = defaultdict(set)
     conn_chip = defaultdict(lambda: defaultdict(set))  # (r, col) -> core -> {(kind, link, direction)}
