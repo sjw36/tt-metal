@@ -42,7 +42,7 @@ struct SegConns {
         return ((ph >> k) & 1u) != 0;
     }
     // before phase k: build and open every connection phase k wants (the handshakes started together, then finished)
-    void open_for(uint32_t k, uint32_t nph) {
+    __attribute__((noinline)) void open_for(uint32_t k, uint32_t nph) {  // called a phase; one copy (the kernel config ring is 70,656 B)
         for (uint32_t i = 0; i < n; ++i) {
             if (!wanted(i, k, false, nph)) {
                 continue;
@@ -60,7 +60,7 @@ struct SegConns {
         }
     }
     // after phase k (before the barrier's done, so the next phase's user of the router finds it free)
-    void close_for(uint32_t k, uint32_t nph) {
+    __attribute__((noinline)) void close_for(uint32_t k, uint32_t nph) {
         for (uint32_t i = 0; i < n; ++i) {
             if (!wanted(i, k, true, nph)) {
                 continue;
