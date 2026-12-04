@@ -7,7 +7,7 @@
 // API's init / reconfig entries read the data format of an operand from per-program JIT arrays indexed by CB id
 // (unpack_src_format[], unpack_dst_format[], pack_src_format[], pack_dst_format[]; chlkc_descriptors.h, genfiles.cpp:
 // 868-948), so one index carries one format a program. Here every CB's four formats come from the phase
-// row (skp_desc.hpp's CB entries, written by tt/v41/sk_persist.py with data_format.cpp's rules) into a 64-entry table
+// row (skp_desc.hpp's CB entries; the stage-kernel composer writes them, tt/v41/sk_phase.py arena_tables, with data_format.cpp's rules) into a 64-entry table
 // in the TRISC's own memory at every boundary (skp_fmt_apply), and each shim calls the raw tt_llk / resolved-scalar
 // entry with the table's values where the API read the arrays:
 //   startup(a, b, o)   compute_kernel_hw_startup(a, b, o): _llk_unpack_hw_configure_, _llk_math_hw_configure_,
