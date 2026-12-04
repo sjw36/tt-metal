@@ -38,6 +38,9 @@ CHECK = int(os.environ.get("V41_SK_SEG_CHECK", "0") or 0)
 CBS = os.environ.get("V41_SK_CBS", "pool")
 assert CBS in ("pool", "arena"), CBS
 ARENA = CBS == "arena"
+# With the arena, the CB tables as COMMON runtime arguments (one copy a kernel group in the
+# kernel config ring instead of one a core; the kernels built with -DSK_ARENA_CRTA)
+CRTA = ARENA and os.environ.get("V41_SK_CRTA", "0") == "1"
 if WITH_OUT:
     # test_sk_p2: SkOut's 24 CBs on 37..57 (its hdr on 25), the split's 0..36 as they are, the router's and
     # the shared rows' named onto SkOut's where the pool joins them (the comment of test_sk_p2 has each join); the

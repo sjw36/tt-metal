@@ -388,6 +388,7 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
     from models.demos.deepseek_v3_d_p.tt.v41 import sk_seg  # ARENA (sk_seg reads the environment; imported here, sk_mhc imports sk_seg)
 
     ARENA = sk_seg.ARENA
+    CRTA = sk_seg.CRTA  # the tables as common runtime arguments
     # --- the cores a role and the groups: a core's group is the tuple of its role (or None) in every phase
     rt0 = [p.rt(0, 0) for p in pieces]  # the core layout (the same on every chip)
     core_roles = {}
@@ -604,7 +605,7 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
                     rta_max = 0
                     for core in cores:
                         blocks = [list(rts[k][role][risc][core]) if role else [] for k, role in enumerate(roles)]
-                        if ARENA:  # a phase's block begins with its CB table (seg_table.hpp)
+                        if ARENA and not CRTA:  # a phase's block begins with its CB table (seg_table.hpp)
                             blocks = [(tables[(core, k)]["cm" if risc == "compute" else "dm"] + b) if roles[k] else b for k, b in enumerate(blocks)]
                         prefix = [nph] + [len(b) for b in blocks]
                         if is_hub_group and risc == "reader" and core == hub_xy and nph > 1:
@@ -630,6 +631,25 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
                     kd = dict(kernel_source=f"{_KERNELS}/seg_{name}_{lab}_{risc}.cpp", core_ranges=core_set, compile_time_args=ct_all, runtime_args=ra, config=config)
                     if ARENA:
                         kd["defines"] = [("SK_ARENA", "1")]  # the kernels' arena form (gen_seg.py's #ifdef SK_ARENA blocks)
+                        if CRTA:  # the group's tables, a phase, as common runtime arguments: [off_k] x NPH then the tables
+                            kd["defines"].append(("SK_ARENA_CRTA", "1"))
+                            W = 3 if risc == "compute" else 2
+                            common, offs = [], []
+                            for k in range(nph):
+                                if not roles[k]:
+                                    offs.append(0)
+                                    continue
+                                ents = {}
+                                for core in cores:
+                                    tab = tables[(core, k)]["cm" if risc == "compute" else "dm"]
+                                    for j in range(tab[0]):
+                                        e = tuple(tab[1 + W * j : 1 + W * (j + 1)])
+                                        assert ents.setdefault(e[0] & 0xFF, e) == e, ("one entry an index across the group's cores", k, e, ents[e[0] & 0xFF])
+                                offs.append(nph + len(common))
+                                common += [len(ents)] + [w for e in sorted(ents.values()) for w in e]
+                            kd["common_runtime_args"] = offs + common
+                            if r == 0 and col == 0:
+                                run_phases.last_pool.setdefault("crta_words", {})[f"{lab}/{risc}"] = len(offs) + len(common)
                         if r == 0 and col == 0:
                             run_phases.last_pool.setdefault("rta_words", {})[f"{lab}/{risc}"] = rta_max  # the ring's RTA share, a group and RISC
                     kernels.append(ttnn.KernelDescriptor(**kd))

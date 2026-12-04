@@ -28,6 +28,11 @@ void kernel_main() {
     constexpr uint32_t SEM_WDONE = get_compile_time_arg_val(8);  // this core's writer-done word (a global semaphore)
     (void)SEM_WDONE;
     uint32_t rt = 1 + NPH;
+#ifdef SK_ARENA_CRTA
+#define SEG_TAB(k) get_common_arg_val<uint32_t>(k)  // phase k's table in the common arguments
+#else
+#define SEG_TAB(k) rt  // at the head of phase k's block
+#endif
     const uint32_t nconn = get_arg_val<uint32_t>(rt), c0 = rt + 1;  // the core's fabric connections
     rt += 1 + 3 * nconn;
     SegConns sc;
@@ -41,7 +46,7 @@ void kernel_main() {
     sc.close_for(0, NPH);  // closed before the done, so the router is free for its next user
     rt += get_arg_val<uint32_t>(1);
 #ifdef SK_ARENA
-    seg_reader_boundary<SEM_WDONE, SEM_BAR>(1, FLAG_CB, 2, 0, 0, hub_x, hub_y, (epoch - 1) * (NPH - 1) + 1, rt, arena);  // this core's writer is done with phase 0; phase 1's table applied; entered phase 1
+    seg_reader_boundary<SEM_WDONE, SEM_BAR>(1, FLAG_CB, 2, 0, 0, hub_x, hub_y, (epoch - 1) * (NPH - 1) + 1, SEG_TAB(1), arena);  // this core's writer is done with phase 0; phase 1's table applied; entered phase 1
 #else
     seg_reader_boundary<SEM_WDONE, SEM_BAR>(1, FLAG_CB, 1, 0, 0, hub_x, hub_y, (epoch - 1) * (NPH - 1) + 1, SEG_NOTAB, 0);  // this core's writer is done with phase 0; its CBs reset; entered phase 1
 #endif
@@ -49,10 +54,10 @@ void kernel_main() {
     if (sc.gate_open) {
         sc.open_for(1, NPH);  // the hub (released) opens here; the others open inside the gate, after the release
     }
-#ifdef SK_ARENA
+#if defined(SK_ARENA) && !defined(SK_ARENA_CRTA)
     const uint32_t rt0_1 = rt + 1 + 2 * get_arg_val<uint32_t>(rt);  // the phase's own list, after its table
 #else
-    const uint32_t rt0_1 = rt;
+    const uint32_t rt0_1 = rt;  // the table is in the common arguments
 #endif
     phase_sk_shared_reader<get_compile_time_arg_val(13), get_compile_time_arg_val(14)>(rt0_1, &sc);  // phase 1
     sc.close_for(1, NPH);  // closed before the done, so the router is free for its next user

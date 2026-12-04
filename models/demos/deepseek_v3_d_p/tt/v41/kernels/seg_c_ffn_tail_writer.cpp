@@ -29,30 +29,35 @@ void kernel_main() {
     constexpr uint32_t SEM_WDONE = get_compile_time_arg_val(8);  // this core's writer-done word (a global semaphore)
     (void)SEM_WDONE;
     uint32_t rt = 1 + NPH;
+#ifdef SK_ARENA_CRTA
+#define SEG_TAB(k) get_common_arg_val<uint32_t>(k)  // phase k's table in the common arguments
+#else
+#define SEG_TAB(k) rt  // at the head of phase k's block
+#endif
 #ifdef SK_ARENA
     const uint32_t arena = seg_arena_base();
     seg_flag_wait(FLAG_CB, 1);
-    seg_cb_apply<2>(rt, arena);
+    seg_cb_apply<2>(SEG_TAB(0), arena);
 #endif
-#ifdef SK_ARENA
+#if defined(SK_ARENA) && !defined(SK_ARENA_CRTA)
     const uint32_t rt0_0 = rt + 1 + 2 * get_arg_val<uint32_t>(rt);  // the phase's own list, after its table
 #else
-    const uint32_t rt0_0 = rt;
+    const uint32_t rt0_0 = rt;  // the table is in the common arguments
 #endif
     phase_sk_ep_writer<get_compile_time_arg_val(9)>(rt0_0);  // phase 0
     rt += get_arg_val<uint32_t>(1);
     seg_writer_done_local<SEM_WDONE>();  // phase 0 written out, this core's word
 #ifdef SK_ARENA
     seg_flag_wait(FLAG_CB, 2);  // the reader has zeroed every CB's counters for phase 1
-    seg_cb_apply<2>(rt, arena);
+    seg_cb_apply<2>(SEG_TAB(1), arena);
 #else
     seg_flag_wait(FLAG_CB, 1);  // the reader has zeroed every CB's counters for phase 1
     seg_reset_cb_pointers();
 #endif
-#ifdef SK_ARENA
+#if defined(SK_ARENA) && !defined(SK_ARENA_CRTA)
     const uint32_t rt0_1 = rt + 1 + 2 * get_arg_val<uint32_t>(rt);  // the phase's own list, after its table
 #else
-    const uint32_t rt0_1 = rt;
+    const uint32_t rt0_1 = rt;  // the table is in the common arguments
 #endif
     phase_sk_tail_writer<get_compile_time_arg_val(13), get_compile_time_arg_val(14)>(rt0_1);  // phase 1
     (void)rt;

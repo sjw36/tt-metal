@@ -27,12 +27,20 @@ inline uint32_t seg_arena_base() {
     return c.fifo_limit - c.fifo_size;
 }
 
+// Under SK_ARENA_CRTA the tables are COMMON runtime arguments (one copy a kernel group in
+// the ring, not one a core), read through get_common_arg_val; a0 is then the table's index in the common arguments
+#ifdef SK_ARENA_CRTA
+#define SEG_TAB_ARG(i) get_common_arg_val<uint32_t>(i)
+#else
+#define SEG_TAB_ARG(i) get_arg_val<uint32_t>(i)
+#endif
+
 // the phase's extents into THIS RISC's cb_interface (one copy a kernel: the ring)
 template <uint32_t W>
 __attribute__((noinline)) void seg_cb_apply(uint32_t a0, uint32_t arena) {
-    const uint32_t n = get_arg_val<uint32_t>(a0);
+    const uint32_t n = SEG_TAB_ARG(a0);
     for (uint32_t j = 0; j < n; ++j) {
-        const uint32_t w0 = get_arg_val<uint32_t>(a0 + 1 + W * j), w1 = get_arg_val<uint32_t>(a0 + 2 + W * j);
+        const uint32_t w0 = SEG_TAB_ARG(a0 + 1 + W * j), w1 = SEG_TAB_ARG(a0 + 2 + W * j);
         const uint32_t idx = w0 & 0xFFu, npages = w0 >> 8;
         const uint32_t base = (w1 & 0x1FFFFu) << 4, page = (w1 >> 17) << 4;
         LocalCBInterface& c = get_local_cb_interface(idx);
@@ -51,9 +59,9 @@ __attribute__((noinline)) void seg_cb_apply(uint32_t a0, uint32_t arena) {
 #if defined(SK_ARENA) && (defined(UCK_CHLKC_UNPACK) || defined(UCK_CHLKC_MATH) || defined(UCK_CHLKC_PACK))
 // the phase's four format bytes a CB into this thread's table (skp_fmt.hpp, included by the phase headers before this)
 __attribute__((noinline)) void seg_fmt_apply(uint32_t a0) {
-    const uint32_t n = get_arg_val<uint32_t>(a0);
+    const uint32_t n = SEG_TAB_ARG(a0);
     for (uint32_t j = 0; j < n; ++j) {
-        skp::g_fmt[get_arg_val<uint32_t>(a0 + 1 + 3 * j) & 0xFFu] = get_arg_val<uint32_t>(a0 + 3 + 3 * j);
+        skp::g_fmt[SEG_TAB_ARG(a0 + 1 + 3 * j) & 0xFFu] = SEG_TAB_ARG(a0 + 3 + 3 * j);
     }
 }
 #endif

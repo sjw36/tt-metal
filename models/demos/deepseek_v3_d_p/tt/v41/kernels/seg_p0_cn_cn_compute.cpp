@@ -24,20 +24,25 @@ void kernel_main() {
     constexpr uint32_t FLAG_CB = get_compile_time_arg_val(6);  // the phase flag's index
     (void)FLAG_CB;
     uint32_t rt = 1 + NPH;
+#ifdef SK_ARENA_CRTA
+#define SEG_TAB(k) get_common_arg_val<uint32_t>(k)  // phase k's table in the common arguments
+#else
+#define SEG_TAB(k) rt  // at the head of phase k's block
+#endif
 #ifdef SK_ARENA
     uint32_t arena = 0;
     UNPACK(arena = seg_arena_base());
     PACK(arena = seg_arena_base());  // the math thread has no cb_interface
     (void)arena;
     seg_compute_flag_wait(FLAG_CB, 1);
-    UNPACK((seg_cb_apply<3>(rt, arena)));
-    PACK((seg_cb_apply<3>(rt, arena)));
-    seg_fmt_apply(rt);  // every thread's format table
+    UNPACK((seg_cb_apply<3>(SEG_TAB(0), arena)));
+    PACK((seg_cb_apply<3>(SEG_TAB(0), arena)));
+    seg_fmt_apply(SEG_TAB(0));  // every thread's format table
 #endif
-#ifdef SK_ARENA
+#if defined(SK_ARENA) && !defined(SK_ARENA_CRTA)
     const uint32_t rt0_0 = rt + 1 + 3 * get_arg_val<uint32_t>(rt);  // the phase's own list, after its table
 #else
-    const uint32_t rt0_0 = rt;
+    const uint32_t rt0_0 = rt;  // the table is in the common arguments
 #endif
     phase_sk_cn_compute<get_compile_time_arg_val(9)>(rt0_0);  // phase 0
     rt += get_arg_val<uint32_t>(1);
@@ -45,18 +50,18 @@ void kernel_main() {
     PACK((TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK)));  // phase 1's packer configuration waits for the packer
 #ifdef SK_ARENA
     seg_compute_flag_wait(FLAG_CB, 2);  // the reader has zeroed every CB's counters for phase 1
-    UNPACK((seg_cb_apply<3>(rt, arena)));  // phase 1's extents and formats (the math thread has no cb_interface)
-    PACK((seg_cb_apply<3>(rt, arena)));
-    seg_fmt_apply(rt);
+    UNPACK((seg_cb_apply<3>(SEG_TAB(1), arena)));  // phase 1's extents and formats (the math thread has no cb_interface)
+    PACK((seg_cb_apply<3>(SEG_TAB(1), arena)));
+    seg_fmt_apply(SEG_TAB(1));
 #else
     seg_compute_flag_wait(FLAG_CB, 1);  // the reader has zeroed every CB's counters for phase 1
     UNPACK((seg_compute_reset_cbs()));  // the unpacker's and the packer's pointers and counts at the CBs' bases (the math thread has no cb_interface)
     PACK((seg_compute_reset_cbs()));
 #endif
-#ifdef SK_ARENA
+#if defined(SK_ARENA) && !defined(SK_ARENA_CRTA)
     const uint32_t rt0_1 = rt + 1 + 3 * get_arg_val<uint32_t>(rt);  // the phase's own list, after its table
 #else
-    const uint32_t rt0_1 = rt;
+    const uint32_t rt0_1 = rt;  // the table is in the common arguments
 #endif
     phase_sk_cn_compute<get_compile_time_arg_val(13)>(rt0_1);  // phase 1
     (void)rt;

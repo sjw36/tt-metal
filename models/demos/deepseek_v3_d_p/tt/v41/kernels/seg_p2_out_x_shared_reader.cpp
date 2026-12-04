@@ -29,6 +29,11 @@ void kernel_main() {
     constexpr uint32_t SEM_WDONE = get_compile_time_arg_val(8);  // this core's writer-done word (a global semaphore)
     (void)SEM_WDONE;
     uint32_t rt = 1 + NPH;
+#ifdef SK_ARENA_CRTA
+#define SEG_TAB(k) get_common_arg_val<uint32_t>(k)  // phase k's table in the common arguments
+#else
+#define SEG_TAB(k) rt  // at the head of phase k's block
+#endif
     const uint32_t nconn = get_arg_val<uint32_t>(rt), c0 = rt + 1;  // the core's fabric connections
     rt += 1 + 3 * nconn;
     SegConns sc;
@@ -36,14 +41,14 @@ void kernel_main() {
     sc.n = nconn;
 #ifdef SK_ARENA
     const uint32_t arena = seg_arena_base();
-    seg_cb_apply<2>(rt, arena);  // phase 0's extents into this RISC's interface
+    seg_cb_apply<2>(SEG_TAB(0), arena);  // phase 0's extents into this RISC's interface
     seg_flag_set(FLAG_CB, 1);  // the writer and the compute threads apply theirs
 #endif
     sc.open_for(0, NPH);  // the connections phase 0 uses (or every persistent one, at phase 0)
-#ifdef SK_ARENA
+#if defined(SK_ARENA) && !defined(SK_ARENA_CRTA)
     const uint32_t rt0_0 = rt + 1 + 2 * get_arg_val<uint32_t>(rt);  // the phase's own list, after its table
 #else
-    const uint32_t rt0_0 = rt;
+    const uint32_t rt0_0 = rt;  // the table is in the common arguments
 #endif
     phase_sk_out_reader<get_compile_time_arg_val(9), get_compile_time_arg_val(10), get_compile_time_arg_val(12)>(rt0_0, &sc);  // phase 0
     sc.close_for(0, NPH);  // closed before the done, so the router is free for its next user
@@ -62,7 +67,7 @@ void kernel_main() {
     rt += get_arg_val<uint32_t>(2);
     sc.gate();  // the release of phase 1 first, so this core's entered count for phase 2 cannot pad an earlier boundary's
 #ifdef SK_ARENA
-    seg_reader_boundary<SEM_WDONE, SEM_BAR>(2, FLAG_CB, 3, 0, 0, hub_x, hub_y, (epoch - 1) * (NPH - 1) + 2, rt, arena);  // this core's writer is done with phase 1; phase 2's table applied; entered phase 2
+    seg_reader_boundary<SEM_WDONE, SEM_BAR>(2, FLAG_CB, 3, 0, 0, hub_x, hub_y, (epoch - 1) * (NPH - 1) + 2, SEG_TAB(2), arena);  // this core's writer is done with phase 1; phase 2's table applied; entered phase 2
 #else
     seg_reader_boundary<SEM_WDONE, SEM_BAR>(2, FLAG_CB, 2, 0, 0, hub_x, hub_y, (epoch - 1) * (NPH - 1) + 2, SEG_NOTAB, 0);  // this core's writer is done with phase 1; its CBs reset; entered phase 2
 #endif
@@ -70,10 +75,10 @@ void kernel_main() {
     if (sc.gate_open) {
         sc.open_for(2, NPH);  // the hub (released) opens here; the others open inside the gate, after the release
     }
-#ifdef SK_ARENA
+#if defined(SK_ARENA) && !defined(SK_ARENA_CRTA)
     const uint32_t rt0_2 = rt + 1 + 2 * get_arg_val<uint32_t>(rt);  // the phase's own list, after its table
 #else
-    const uint32_t rt0_2 = rt;
+    const uint32_t rt0_2 = rt;  // the table is in the common arguments
 #endif
     phase_sk_shared_reader<get_compile_time_arg_val(17), get_compile_time_arg_val(18)>(rt0_2, &sc);  // phase 2
     sc.close_for(2, NPH);  // closed before the done, so the router is free for its next user
