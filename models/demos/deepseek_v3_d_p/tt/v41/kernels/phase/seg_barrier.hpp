@@ -31,6 +31,36 @@ inline void seg_hub_end() {
     *gsem_ptr(SEM_BAR) = 0;
 }
 
+// Per-core hand-offs: the boundary in two parts. A core's writer marks
+// its own phase done in the core's own word (SEM_WDONE, a global semaphore, cumulative: k after phase k - 1); the core's
+// reader waits for it, resets the CBs, raises the flag and tells the hub it has ENTERED phase k (SEM_BAR counts readers
+// only); the hub, once every reader has entered, multicasts the release (SEM_GO = epoch * 256 + k), which the phase's
+// header waits for at its first dependent action (SegConns::gate), after its independent prefetch. A core finished with
+// phase k - 1 receives nothing more of it (every remote write into a core is consumed by that core within its phase), so
+// its CBs may be reset before the others are done; a phase's remote writes come only after the gate, when every target
+// has reset. The reader zeroes its SEM_WDONE after the last phase (every increment counted).
+template <uint32_t SEM_WDONE>
+__attribute__((noinline)) void seg_writer_done_local() {
+    noc_semaphore_inc(get_noc_addr(SEM_WDONE), 1);
+    noc_async_atomic_barrier();
+}
+
+template <uint32_t SEM_WDONE>
+__attribute__((noinline)) void seg_writer_wait(uint32_t k) {
+    noc_semaphore_wait_min(gsem_ptr(SEM_WDONE), k);
+}
+
+template <uint32_t SEM_BAR>
+__attribute__((noinline)) void seg_entered(uint32_t hub_x, uint32_t hub_y) {
+    noc_semaphore_inc(get_noc_addr(hub_x, hub_y, SEM_BAR), 1);
+    noc_async_atomic_barrier();
+}
+
+template <uint32_t SEM_WDONE>
+inline void seg_reader_end() {
+    *gsem_ptr(SEM_WDONE) = 0;
+}
+
 // the hub's reader before phase k (k >= 1): every core's writer has finished phase k - 1; then release every core.
 // The cores' NoC coordinates are runtime arguments [xy0, nb words a pair) ... ].
 template <uint32_t SEM_BAR, uint32_t SEM_GO>
@@ -58,7 +88,7 @@ inline void seg_hub_release(uint32_t k, uint32_t nbar, uint32_t xy0, uint32_t nc
 template <uint32_t SEM_BAR, uint32_t SEM_GO>
 __attribute__((noinline)) void seg_hub_release_mcast(uint32_t k, uint32_t nbar, uint32_t r0, uint32_t nrect, uint32_t epoch) {
     volatile tt_l1_ptr uint32_t* bar = gsem_ptr(SEM_BAR);
-    noc_semaphore_wait_min(bar, k * 2 * nbar);
+    noc_semaphore_wait_min(bar, k * nbar);  // the readers' entered count (the writers signal their own core)
     volatile tt_l1_ptr uint32_t* go = gsem_ptr(SEM_GO);
     *go = gsem_flag_value(epoch, k);  // the flag's value carries the epoch
     for (uint32_t i = 0; i < nrect; ++i) {

@@ -11,7 +11,7 @@ kernels that use any), its runtime arguments at index RT0; the standalone kernel
 (0[, 0], 0). A segment kernel, ``kernels/seg_<segment>_<group>_<risc>.cpp`` (``gen_seg.py``), calls one group's phase
 headers in order with the barrier of ``kernels/phase/seg_barrier.hpp`` between them; a group is the cores that run the
 same header (or none) in every phase. Every segment kernel takes the compile-time prefix ``[NPH, SEM_BAR, SEM_GO, NBAR,
-HUB_X, HUB_Y, FLAG_CB, EPOCH] + [CTO_k, SEMO_k, NSEM_k, MASK_k] a phase`` (SEM_BAR, SEM_GO and EPOCH the barrier's global semaphores' addresses) and the runtime prefix ``[NPH] + [len_k] a phase`` (the reader's then ``[NCONN, (2 * kind + link, index, phases) x NCONN]``) (the hub group's reader:
+HUB_X, HUB_Y, FLAG_CB, EPOCH, WDONE] + [CTO_k, SEMO_k, NSEM_k, MASK_k] a phase`` (SEM_BAR, SEM_GO and EPOCH the barrier's global semaphores' addresses) and the runtime prefix ``[NPH] + [len_k] a phase`` (the reader's then ``[NCONN, (2 * kind + link, index, phases) x NCONN]``) (the hub group's reader:
 then ``[NC, x, y, ...]``, the cores it releases), then the phases' blocks (a skipped phase: len 0, no block).
 
 Fabric connections: a phase whose kernel reads its connection arguments right after its own last argument must be the
@@ -308,7 +308,7 @@ def _bar_gsems(mesh, cores):
     set a (mesh, core set), as addresses."""
     key = (id(mesh), str(cores))
     if key not in _BAR_GSEMS:
-        _BAR_GSEMS[key] = [ttnn.create_global_semaphore(mesh, cores, 0) for _ in range(3)]
+        _BAR_GSEMS[key] = [ttnn.create_global_semaphore(mesh, cores, 0) for _ in range(4)]  # + the writer-done word
     return [ttnn.get_global_semaphore_address(g) for g in _BAR_GSEMS[key]]
 
 
@@ -406,7 +406,7 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
         a, b = set(range(bases[k], bases[k] + nsem[k])), set(range(bases[k + 1], bases[k + 1] + nsem[k + 1]))
         assert not (a & b), (k, sorted(a & b), "adjacent phases share semaphore ids")
     program_cores = _rect_set(all_cores)
-    bar_addr, go_addr, epoch_addr = _bar_gsems(mesh, program_cores)
+    bar_addr, go_addr, epoch_addr, wdone_addr = _bar_gsems(mesh, program_cores)
     # --- the compute config a group: one fidelity, the fp32 unpack modes by index
     def merged_compute(roles, cores):
         cfgs = [pieces[k].roles[role]["compute"][2] for k, role in enumerate(roles) if role]
@@ -505,11 +505,11 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
                 is_hub_group = hub_xy in cores
                 for risc in RISCS:
                     cts = [list(pieces[k].roles[role][risc][1]) if role else [] for k, role in enumerate(roles)]
-                    offs, o = [], 8 + 4 * nph  # the prefix's eighth word is the epoch's address
+                    offs, o = [], 9 + 4 * nph  # the eighth word is the epoch's address; the ninth the writer-done word's
                     for ct in cts:
                         offs.append(o)
                         o += len(ct)
-                    ct_all = [nph, bar_addr, go_addr, nbar, hub_noc.x, hub_noc.y, flag_cb, epoch_addr]  # addresses
+                    ct_all = [nph, bar_addr, go_addr, nbar, hub_noc.x, hub_noc.y, flag_cb, epoch_addr, wdone_addr]  # addresses
                     for k in range(nph):
                         # the role mask: the OR over the group's cores of the piece's role bits (a kernel drops the
                         # paths of roles none of its cores take, the kernel config ring)

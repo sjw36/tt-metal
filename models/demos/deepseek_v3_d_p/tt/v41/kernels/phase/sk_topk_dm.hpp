@@ -69,6 +69,9 @@ template <uint32_t CTO, uint32_t SEMO, uint32_t MASK>
 inline void phase_sk_topk_dm(const uint32_t RT0, SegConns* sc = nullptr) {
 #define SK_ROLE(r) ((MASK >> (r)) & 1u)  // the roles this kernel's cores take
     const uint32_t role = get_arg_val<uint32_t>(RT0 + 0);
+    if (sc != nullptr) {
+        sc->gate();  // the previous phase's outputs are written and every core has reset (logits = the split's x; every role gated at its start, before the prefetch reorder)
+    }
     const uint32_t idx = get_arg_val<uint32_t>(RT0 + 1);
     const uint32_t logits_addr = get_arg_val<uint32_t>(RT0 + 2);
     const uint32_t bias_addr = get_arg_val<uint32_t>(RT0 + 3);

@@ -69,6 +69,9 @@ inline void phase_sk_tail_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     const uint32_t gx1 = get_arg_val<uint32_t>(RT0 + 13), gy1 = get_arg_val<uint32_t>(RT0 + 14);
     const uint32_t gsem_ready_addr = get_arg_val<uint32_t>(RT0 + 15);
     const uint32_t gsem_rx_addr = get_arg_val<uint32_t>(RT0 + 16);
+    if (sc != nullptr) {
+        sc->gate();  // the previous phase's outputs are written and every core has reset (the FFN's out)
+    }
     const uint32_t my_nx = get_arg_val<uint32_t>(RT0 + 17);
     const uint32_t my_ny = get_arg_val<uint32_t>(RT0 + 18);
     constexpr uint32_t PEERS = 19;

@@ -38,6 +38,9 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
     const uint32_t my_pos = get_arg_val<uint32_t>(RT0 + 2);
     const uint32_t gsem_ready_addr = get_arg_val<uint32_t>(RT0 + 3);
     const uint32_t gsem_rx_addr = get_arg_val<uint32_t>(RT0 + 4);
+    if (sc != nullptr) {
+        sc->gate();  // the previous phase's outputs are written and every core has reset (the hub: the releasing core, open at once)
+    }
     const uint32_t my_nx = get_arg_val<uint32_t>(RT0 + 5);
     const uint32_t my_ny = get_arg_val<uint32_t>(RT0 + 6);
     const uint32_t timer_addr = get_arg_val<uint32_t>(RT0 + 7);

@@ -23,6 +23,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
+#include "sk_gsem.hpp"  // the gate
 
 // a segment kernel (gen_seg.py defines SK_IN_SEGMENT before the headers) never builds a connection of its own, so
 // the headers' standalone path (build_from_args, open_finish, close) folds away: four copies of it in P2's hub group
@@ -33,6 +34,11 @@ constexpr bool SK_SEG_OWN_CONN = false;
 constexpr bool SK_SEG_OWN_CONN = true;
 #endif
 
+// Per-core hand-offs: the gate a phase header passes before its first DEPENDENT action (a read of the previous
+// phase's output, a write into another core's L1): the segment's release flag (SEM_GO, a global semaphore the barrier
+// hub multicasts as epoch * 256 + k once every core's reader has entered phase k, which is when every writer has finished
+// phase k - 1 and every CB is reset). Everything before the gate, weight prefetch above all, overlaps the other cores'
+// phase k - 1. The standalone wrapper passes no SegConns, so the gate is open.
 struct SegConns {
     FabricConnectionManager m[2];  // to the TP neighbours, a link
     FabricConnectionManager sp[2];  // to the SP partner, a link
@@ -68,6 +74,19 @@ struct SegConns {
             }
         }
     }
+    // the gate (see above). A phase's per-phase fabric connections open INSIDE the gate, after the release:
+    // another core may still hold the router through phase k - 1 (one worker a router channel), and the
+    // release says every core has finished it.
+    uint32_t gate_addr = 0, gate_value = 0, gate_k = 0, gate_nph = 1;
+    bool gate_open = true;
+    __attribute__((noinline)) void gate() {
+        if (!gate_open) {
+            gsem_wait_flag(gsem_ptr(gate_addr), gate_value);
+            gate_open = true;
+            open_for(gate_k, gate_nph);
+        }
+    }
+
     // after phase k (before the barrier's done, so the next phase's user of the router finds it free)
     __attribute__((noinline)) void close_for(uint32_t k, uint32_t nph) {
         for (uint32_t i = 0; i < n; ++i) {

@@ -24,9 +24,10 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "seg_conn.hpp"  // the segment gate
 
 template <uint32_t CTO>
-inline void phase_mhc_proj_reader(const uint32_t RT0) {
+inline void phase_mhc_proj_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     const uint32_t x_addr = get_arg_val<uint32_t>(RT0 + 0);
     const uint32_t row_start = get_arg_val<uint32_t>(RT0 + 1);
     const uint32_t row_count = get_arg_val<uint32_t>(RT0 + 2);
@@ -69,6 +70,9 @@ inline void phase_mhc_proj_reader(const uint32_t RT0) {
     asm volatile("" ::: "memory");  // the plain stores above complete before the tile is published
     consts.push_back(1);
 
+    if (sc != nullptr) {
+        sc->gate();  // the previous phase's outputs are written and every core has reset (x, the streams)
+    }
     for (uint32_t r = row_start; r < row_start + row_count; ++r) {
         const uint32_t b0 = nb_count == NB ? r % NB : 0;  // rows start at different blocks: spread DRAM reads
         for (uint32_t i = 0; i < nb_count; ++i) {

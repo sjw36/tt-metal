@@ -28,9 +28,10 @@
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "seg_conn.hpp"  // the segment gate
 
 template <uint32_t CTO>
-inline void phase_sk_cn_reader(const uint32_t RT0) {
+inline void phase_sk_cn_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     const uint32_t x_addr = get_arg_val<uint32_t>(RT0 + 0);
     const uint32_t pre_addr = get_arg_val<uint32_t>(RT0 + 1);
     const uint32_t gamma_addr = get_arg_val<uint32_t>(RT0 + 2);
@@ -81,6 +82,9 @@ inline void phase_sk_cn_reader(const uint32_t RT0) {
     // element (r, c) of an fp32 tile: four 16 x 16 faces, row-major within a face
     auto at = [](uint32_t r, uint32_t c) { return ((r / 16) * 2 + c / 16) * 256 + (r % 16) * 16 + (c % 16); };
 
+    if (sc != nullptr) {
+        sc->gate();  // the previous phase's outputs are written and every core has reset (x, the streams)
+    }
     // 2. the streams' tiles and gamma, issued first
     DataflowBuffer in(cb_in), gb(cb_g), cf(cb_coef);
     in.reserve_back(NU * N);
