@@ -20,6 +20,7 @@ from loguru import logger
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41_flash_config import DeepSeekV41FlashConfig as C
 from models.demos.deepseek_v3_d_p.tests.v41.galaxy_meshes import galaxy_meshes
+from models.demos.deepseek_v3_d_p.tt.v41.sk_seg import ARENA
 from models.demos.deepseek_v3_d_p.tests.v41.test_sk_c import EPC, GROWS, INTER, K, NTRIPLE, ROWS_D, TAIL_MAP
 from models.demos.deepseek_v3_d_p.tests.v41.test_sk_c import E as E_C
 from models.demos.deepseek_v3_d_p.tests.v41.test_sk_c import H as H_C
@@ -225,17 +226,17 @@ def test_sk_budget_bc(mesh_device, device_params):
             return keep([y, st] + list(sp_) + list(tw[:3]) + list(tw[3]) + [u for u in skt.rm_out if u is not None] + list(skt.out) + [out, st2], y2)
 
         def seg_b():
-            po2 = sko._pieces(o, post, cb_map=OUT_MAP, sem_base=WINDOWS["out"], links=1)
+            po2 = sko._pieces(o, post, cb_map=None if ARENA else OUT_MAP, sem_base=WINDOWS["out"], links=1)  # the arena takes no map
             ps2 = skn._pieces(po2.outputs[1], pre, sem_base=WINDOWS["split"])
             skt.pending_xq = ps2.outputs[4]
-            pt2 = skt._pieces(ps2.outputs[3], pad, cb_map=TOPK_MAP, sem_base=WINDOWS["router"])
+            pt2 = skt._pieces(ps2.outputs[3], pad, cb_map=None if ARENA else TOPK_MAP, sem_base=WINDOWS["router"])
             sk_phase.run_phases([po2, ps2, pt2], "p2", sub, sp, tp, skn._node, hub=ttnn.CoreCoord(0, 0), sem_bar=SEM_BAR)
             return keep(list(po2.outputs) + list(ps2.outputs) + list(pt2.outputs[1:3]) + list(pt2.outputs[3]) + [u for u in pt2.extra if u is not None], pt2.outputs[0])
 
         def seg_c():
             pf2 = ffn._pieces(x_rm, t["counts"], region, t["gathered"], t["wg"], t["xg"], sem_base=WINDOWS["ffn"], hub_role=True, sparse_sems=True)
             ptl2 = tail._pieces(pf2.outputs[0], pf2.outputs[0], t["gathered"], pf2.outputs[0], t["shared"], post=(t["res"], t["pst"], t["cmb"]), ep=(pf2.outputs[0], t["gathered"], E_C),
-                                cb_map=TAIL_MAP, sem_base=WINDOWS["tail"], hub_role=True, sparse_sems=True)
+                                cb_map=None if ARENA else TAIL_MAP, sem_base=WINDOWS["tail"], hub_role=True, sparse_sems=True)
             sk_phase.run_phases([pf2, ptl2], "c", sub, sp, tp, tail._node, hub=ttnn.CoreCoord(0, 0), sem_bar=SEM_BAR)
             return keep([pf2.outputs[0], ptl2.outputs[1]], ptl2.outputs[0])
 
@@ -243,6 +244,28 @@ def test_sk_budget_bc(mesh_device, device_params):
             b = seg_b()
             ttnn.deallocate(b)
             return seg_c()
+
+        def bst():  # the model's form, segment B then the standalone FFN and tail
+            b = seg_b()
+            ttnn.deallocate(b)
+            out = ffn(x_rm, t["counts"], region, t["gathered"], t["wg"], xg=t["xg"])
+            y2, st2 = tail(out, out, t["gathered"], out, t["shared"], post=(t["res"], t["pst"], t["cmb"]), ep=(out, t["gathered"], E_C))
+            return keep([out, st2], y2)
+
+        if os.environ.get("V41_SK_BC_PROF", "0") == "1":  # the three forms under the device profiler, the log dumped between them
+            prof_r = {"calls": calls, "replays": replays, "blocks": ["five_standalone", "segb_ffn_tail", "two_programs"]}
+            for name, fn in (("us_five_standalone", five), ("us_segb_ffn_tail", bst), ("us_two_programs", two)):
+                ttnn.synchronize_device(sub)
+                ttnn.ReadDeviceProfiler(sub)
+                prof_r[name] = _trace_us(sub, fn, calls, replays)
+            ttnn.synchronize_device(sub)
+            ttnn.ReadDeviceProfiler(sub)
+            result["prof"] = prof_r
+            logger.info(f"V41_SK_BC_PROF {json.dumps(prof_r)}")
+            out_p = os.environ.get("V41_SK_OUT")
+            if out_p:
+                json.dump(result, open(out_p, "w"), indent=1)
+            return
 
         chips = lambda u: [ttnn.to_torch(dv).reshape(-1) for dv in ttnn.get_device_tensors(u)]  # noqa: E731
         y5, y2 = five(), two()
