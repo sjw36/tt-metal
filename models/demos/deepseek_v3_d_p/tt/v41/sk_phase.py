@@ -135,7 +135,32 @@ def pool_rank(pieces: list, max_indices: int = 64):
         raise AssertionError((len(idx_users), f"{max_indices} CB indices chip-wide (a (slot, class) pair an index on the cores its slot reaches)"))
 
     for i in range(depth):
-        members = [(k, v[i][0], v[i][1]) for k, v in by_phase.items() if i < len(v)]
+        members_all = [(k, v[i][0], v[i][1]) for k, v in by_phase.items() if i < len(v)]
+        # a slot's members whose core sets never meet need not share a region: the connected components of the
+        # members under core-set overlap each become a region (a core still pays one region of the slot, the largest of
+        # the members reaching it, so no core's L1 grows), and regions on disjoint cores share indices (the solver)
+        comps = []
+        for m in members_all:
+            joined = [c for c in comps if any(m[2] & o[2] for o in c)]
+            merged = [m]
+            for c in joined:
+                merged += c
+                comps.remove(c)
+            comps.append(merged)
+        for members in comps:
+            _rank_region(members, regions, maps, per_core, free_index)
+    assert len(idx_users) <= max_indices, (len(idx_users), f"{max_indices} CB indices chip-wide")
+    out = []
+    for r in regions:
+        fds = [ttnn.CBFormatDescriptor(buffer_index=i, data_format=r["classes"][i][0], page_size=r["classes"][i][1]) for i in sorted(r["classes"])]
+        out.append(ttnn.CBDescriptor(total_size=r["size"], core_ranges=_rect_set(sorted(r["cores"])), format_descriptors=fds))
+    return out, regions, per_core, maps
+
+
+def _rank_region(members, regions, maps, per_core, free_index):
+    """one region of a slot (pool_rank): the members' largest total rounded to the lcm of their pages over the
+    union of their cores, one index a (format, page, arity, position) class from ``free_index``."""
+    if True:
         lcm = 1
         for _, s, _ in members:
             for pg in s["page"]:
@@ -158,12 +183,6 @@ def pool_rank(pieces: list, max_indices: int = 64):
         regions.append(r)
         for c in cores:
             per_core.setdefault(c, set()).update(r["classes"])
-    assert len(idx_users) <= max_indices, (len(idx_users), f"{max_indices} CB indices chip-wide")
-    out = []
-    for r in regions:
-        fds = [ttnn.CBFormatDescriptor(buffer_index=i, data_format=r["classes"][i][0], page_size=r["classes"][i][1]) for i in sorted(r["classes"])]
-        out.append(ttnn.CBDescriptor(total_size=r["size"], core_ranges=_rect_set(sorted(r["cores"])), format_descriptors=fds))
-    return out, regions, per_core, maps
 
 
 def pool_cbs(pieces: list, max_indices: int = 64):
