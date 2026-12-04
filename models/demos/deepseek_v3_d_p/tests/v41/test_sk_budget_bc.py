@@ -217,6 +217,9 @@ def test_sk_budget_bc(mesh_device, device_params):
     logger.info(f"V41_SK_BUDGET_BC indices with the probes' maps: {json.dumps(result['indices_probe_maps'])}; classes on the worst core {json.dumps(result['classes_worst_core'])}")
     # --- (2) the re-indexing by class and the pool on it
     specs_by_phase = [list(p.cb_specs) for p in pieces]
+    # every CB of every phase as the arena sees it (index list, formats, pages, total bytes, cores)
+    result["cb_specs"] = [[{"idx": [int(i) for i in sp_["idx"]], "fmt": [str(f).split(".")[-1] for f in sp_["fmt"]], "page": [int(pg) for pg in sp_["page"]],
+                            "total": int(sp_["total"]), "cores": len(_cores(sp_["cores"])), "core_list": sorted(_cores(sp_["cores"]))} for sp_ in specs] for specs in specs_by_phase]
     maps, per_core, owners, nidx = _reindex(specs_by_phase)
     result["reindex"] = {"big_a_phase": BIG, "indices_chip_wide": nidx, "max_indices_a_core": max(per_core.values()), "indices_a_class": owners, "maps": [{str(a): b for a, b in m.items()} for m in maps]}
     logger.info(f"V41_SK_BUDGET_BC re-indexed by class, chip-wide (the {BIG} largest CBs of a phase on indices of their own): {nidx} indices in all, max {max(per_core.values())} a core; a class {json.dumps(owners)}; maps {json.dumps(result['reindex']['maps'])}")
