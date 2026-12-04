@@ -7,28 +7,41 @@
 // for every core's increment (cumulative: k * NBAR before phase k) and increments every core's SEM_GO; every other
 // reader waits for SEM_GO >= k before its phase k. The compute kernels need nothing: their phase k reads CBs the
 // reader fills only after the barrier. Only the data-movement kernels include this header.
+// SEM_BAR, SEM_GO and SEM_EPOCH are the ADDRESSES of three global semaphores (kernels/phase/sk_gsem.hpp), not
+// program semaphore ids: the barrier counter (the hub's, zeroed by the hub after the last barrier), the release flag (the
+// hub sets its own word to epoch * 16 + k and multicasts it; every reader waits for that value against its own epoch)
+// and the readers' epoch word (bumped once a program at the reader's start). The program's 16 ids are the fabric's.
 #pragma once
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "sk_gsem.hpp"
 
 // a writer: this core's phase is written out
 template <uint32_t SEM_BAR>
 inline void seg_writer_done(uint32_t hub_x, uint32_t hub_y) {
-    noc_semaphore_inc(get_noc_addr(hub_x, hub_y, get_semaphore(SEM_BAR)), 1);
+    noc_semaphore_inc(get_noc_addr(hub_x, hub_y, SEM_BAR), 1);
     noc_async_atomic_barrier();
+}
+
+// the hub's reader after the last phase: every done of this program has been counted
+template <uint32_t SEM_BAR>
+inline void seg_hub_end() {
+    *gsem_ptr(SEM_BAR) = 0;
 }
 
 // the hub's reader before phase k (k >= 1): every core's writer has finished phase k - 1; then release every core.
 // The cores' NoC coordinates are runtime arguments [xy0, nb words a pair) ... ].
 template <uint32_t SEM_BAR, uint32_t SEM_GO>
-inline void seg_hub_release(uint32_t k, uint32_t nbar, uint32_t xy0, uint32_t ncores) {
-    volatile tt_l1_ptr uint32_t* bar = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_BAR));
+inline void seg_hub_release(uint32_t k, uint32_t nbar, uint32_t xy0, uint32_t ncores, uint32_t epoch) {
+    volatile tt_l1_ptr uint32_t* bar = gsem_ptr(SEM_BAR);
     noc_semaphore_wait_min(bar, k * nbar);
+    *gsem_ptr(SEM_GO) = gsem_flag_value(epoch, k);
     for (uint32_t i = 0; i < ncores; ++i) {
         const uint32_t x = get_arg_val<uint32_t>(xy0 + 2 * i), y = get_arg_val<uint32_t>(xy0 + 2 * i + 1);
-        noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(SEM_GO)), 1);
+        noc_semaphore_set(gsem_ptr(SEM_GO), gsem_flag_value(epoch, k));
+        noc_async_write(SEM_GO, get_noc_addr(x, y, SEM_GO), 4);
     }
-    noc_async_atomic_barrier();
+    noc_async_write_barrier();
 }
 
 // the hub's reader releases every core by multicast, one write a rectangle of the program's cores (the
@@ -41,18 +54,18 @@ inline void seg_hub_release(uint32_t k, uint32_t nbar, uint32_t xy0, uint32_t nc
 // killed the one still in use (tt-triage: the hubs at TP positions 2 and 3 blocked in the send, 0 and 1
 // waiting for their acknowledgements). The hub waits for 2 * nbar a phase and signals for its own reader first.
 template <uint32_t SEM_BAR, uint32_t SEM_GO>
-inline void seg_hub_release_mcast(uint32_t k, uint32_t nbar, uint32_t r0, uint32_t nrect) {
-    volatile tt_l1_ptr uint32_t* bar = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_BAR));
+inline void seg_hub_release_mcast(uint32_t k, uint32_t nbar, uint32_t r0, uint32_t nrect, uint32_t epoch) {
+    volatile tt_l1_ptr uint32_t* bar = gsem_ptr(SEM_BAR);
     noc_semaphore_wait_min(bar, k * 2 * nbar);
-    volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_GO));
-    *go = k;
+    volatile tt_l1_ptr uint32_t* go = gsem_ptr(SEM_GO);
+    *go = gsem_flag_value(epoch, k);  // the flag's value carries the epoch
     for (uint32_t i = 0; i < nrect; ++i) {
         const uint32_t a = r0 + 5 * i;
         const uint32_t x0 = get_arg_val<uint32_t>(a), y0 = get_arg_val<uint32_t>(a + 1);
         const uint32_t x1 = get_arg_val<uint32_t>(a + 2), y1 = get_arg_val<uint32_t>(a + 3);
         const uint32_t nd = get_arg_val<uint32_t>(a + 4);
         if (nd) {
-            noc_semaphore_set_multicast(get_semaphore(SEM_GO), get_noc_multicast_addr(x0, y0, x1, y1, get_semaphore(SEM_GO)), nd);
+            noc_semaphore_set_multicast(SEM_GO, get_noc_multicast_addr(x0, y0, x1, y1, SEM_GO), nd);
         }
     }
     noc_async_write_barrier();
@@ -72,9 +85,8 @@ inline void seg_zero_window(uint32_t sem0, uint32_t n) {
 
 // any other reader before phase k (k >= 1)
 template <uint32_t SEM_GO>
-inline void seg_reader_wait(uint32_t k) {
-    volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_GO));
-    noc_semaphore_wait_min(go, k);
+inline void seg_reader_wait(uint32_t k, uint32_t epoch) {
+    gsem_wait_flag(gsem_ptr(SEM_GO), gsem_flag_value(epoch, k));
 }
 
 // A core's CB state belongs to a program, not to a phase. Every

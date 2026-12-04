@@ -136,12 +136,13 @@ inline void phase_sk_cn_reader(const uint32_t RT0) {
         noc_async_write_barrier();
         for (uint32_t i = 0; i < NCORES; ++i) {
             const uint32_t nx = get_arg_val<uint32_t>(RT0 + 10 + 2 * i), ny = get_arg_val<uint32_t>(RT0 + 11 + 2 * i);
-            noc_semaphore_inc(get_noc_addr(nx, ny, get_semaphore(sem_k_id)), 1);
+            noc_semaphore_inc(get_noc_addr(nx, ny, sem_k_id), 1);  // a global semaphore's address
         }
     }
     {
-        volatile tt_l1_ptr uint32_t* sem_k = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_k_id));
+        volatile tt_l1_ptr uint32_t* sem_k = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_k_id);
         noc_semaphore_wait_min(sem_k, N);
+        *sem_k = 0;  // the counter's waiter resets it
         cf.push_back(N);
     }
 
@@ -149,16 +150,18 @@ inline void phase_sk_cn_reader(const uint32_t RT0) {
     if (is_head) {
         DataflowBuffer pb(cb_np2);
         pb.reserve_back(NCORES);
-        volatile tt_l1_ptr uint32_t* sem_p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_p_id));
+        volatile tt_l1_ptr uint32_t* sem_p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_p_id);
         noc_semaphore_wait_min(sem_p, NCORES);
+        *sem_p = 0;
         pb.push_back(NCORES);
     }
 
     // 5. the full width's sum of squares, from the hub
     {
         DataflowBuffer rb(cb_nr), cb(cb_nc);
-        volatile tt_l1_ptr uint32_t* sem_c = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_c_id));
+        volatile tt_l1_ptr uint32_t* sem_c = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_c_id);
         noc_semaphore_wait_min(sem_c, 1);
+        *sem_c = 0;
         cb.reserve_back(1);
         volatile tt_l1_ptr uint32_t* r = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rb.get_write_ptr());
         volatile tt_l1_ptr uint32_t* k = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb.get_write_ptr());

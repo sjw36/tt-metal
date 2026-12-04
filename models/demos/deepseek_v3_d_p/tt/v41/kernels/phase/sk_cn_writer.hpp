@@ -57,7 +57,7 @@ inline void phase_sk_cn_writer(const uint32_t RT0) {
         const uint32_t dst = get_write_ptr(cb_np2) + slot * F_TILE;
         noc_async_write(np.get_read_ptr(), get_noc_addr(head_x, head_y, dst), F_TILE);
         noc_async_write_barrier();
-        noc_semaphore_inc(get_noc_addr(head_x, head_y, get_semaphore(sem_p_id)), 1);
+        noc_semaphore_inc(get_noc_addr(head_x, head_y, sem_p_id), 1);  // a global semaphore's address
         np.pop_front(1);
     }
 
@@ -67,7 +67,7 @@ inline void phase_sk_cn_writer(const uint32_t RT0) {
         ns.wait_front(1);
         noc_async_write(ns.get_read_ptr(), get_noc_addr(hub_x, hub_y, get_write_ptr(cb_nsb)), B_TILE);
         noc_async_write_barrier();
-        noc_semaphore_inc(get_noc_addr(hub_x, hub_y, get_semaphore(sem_n_id)), 1);
+        noc_semaphore_inc(get_noc_addr(hub_x, hub_y, sem_n_id), 1);
         ns.pop_front(1);
     }
 

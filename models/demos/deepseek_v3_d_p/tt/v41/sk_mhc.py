@@ -92,6 +92,9 @@ class SkSplit:
                 ttnn.create_global_semaphore(self.mesh, self.hub, 0),
             )
         self.gsem_ready, self.gsem_rx = _GSEMS[key]
+        # the split's three semaphores (sem_p, sem_n / sem_c, sem_k) as
+        # global semaphores on its cores, counters their waiters reset; the kernels take the addresses in the id slots
+        self.gsem_split = [ttnn.create_global_semaphore(self.mesh, self.cores, 0) for _ in range(3)]
         # the Sinkhorn on the SFPU (mhc_sinkhorn_sfpu.h; V41_SK_MHC=split,sfpu) or in its matmul form (bit-identical)
         self.sfpu = ("sfpu" in SK_MHC) if sfpu is None else bool(sfpu)
         self.timer = None
@@ -135,7 +138,8 @@ class SkSplit:
         the outputs. :meth:`__call__` builds the standalone program from them; ``sk_phase.SplitSegment`` builds one
         program from several."""
         site = self.site
-        S0 = sem_base
+        S0 = sem_base  # the window is unused; the kernels take the global semaphores' addresses (``GA``)
+        GA = [ttnn.get_global_semaphore_address(g) for g in self.gsem_split]
         assert x.dtype == ttnn.float32 and x.layout == ttnn.TILE_LAYOUT and not x.memory_config().is_sharded()
         assert tuple(int(d) for d in x.padded_shape) == (1, 1, 32, self.K), (tuple(x.padded_shape), self.K)
         n = site.n
@@ -248,7 +252,7 @@ class SkSplit:
         rd_ct += [int(self.sfpu), cb_comb, cb_log, cb_skin, cb_skout] + acc(consts)
         SCOL = 31
         assert site.mix_hc < SCOL
-        rd_ct += [int(NORM), cb_nsb, cb_hi, SCOL, S0 + 1, self.NCN]
+        rd_ct += [int(NORM), cb_nsb, cb_hi, SCOL, GA[1], self.NCN]
         cn_noc = [self.mesh.worker_core_from_logical_core(c) for c in self.cn_coords]
         cn_xy = [v for c in cn_noc for v in (c.x, c.y)]
         if NORM:
@@ -297,9 +301,9 @@ class SkSplit:
                 nb_start = s * (nb // S_) + min(s, nb % S_)
                 nb_count = nb // S_ + (s < nb % S_)
                 pr[(c.x, c.y)] = [x.buffer_address(), 0, 1, nb_start, nb_count]
-                pw[(c.x, c.y)] = [fn_T.buffer_address(), nb_start, nb_count, s, hubxy.x, hubxy.y, S0 + 0]
+                pw[(c.x, c.y)] = [fn_T.buffer_address(), nb_start, nb_count, s, hubxy.x, hubxy.y, GA[0]]
                 pc_args[(c.x, c.y)] = [1, nb_count]
-            hr = [consts.buffer_address(), S0 + 0, col, gready, grx, hubxy.x, hubxy.y, timer] + cn_xy + peers
+            hr = [consts.buffer_address(), GA[0], col, gready, grx, hubxy.x, hubxy.y, timer] + cn_xy + peers
             out = {
                 "proj": {"reader": pr, "writer": pw, "compute": pc_args},
                 "hub": {"reader": {(0, 0): hr}, "writer": {(0, 0): [pre.buffer_address(), post.buffer_address(), comb.buffer_address(), 1, 0]},
@@ -309,9 +313,9 @@ class SkSplit:
                 cr, cw, cc = {}, {}, {}
                 for j, c in enumerate(cn_coords):
                     col0 = j * this.NU
-                    cr[(c.x, c.y)] = [x.buffer_address(), pre_prev.buffer_address(), gamma.buffer_address(), col0, int(j == 0), S0 + 0, S0 + 1,
-                                      this.E.buffer_address(), j, S0 + 2] + cn_xy
-                    cw[(c.x, c.y)] = [h_out.buffer_address(), col0, j, head.x, head.y, hubxy.x, hubxy.y, int(j == 0), S0 + 0, S0 + 1]
+                    cr[(c.x, c.y)] = [x.buffer_address(), pre_prev.buffer_address(), gamma.buffer_address(), col0, int(j == 0), GA[0], GA[1],
+                                      this.E.buffer_address(), j, GA[2]] + cn_xy
+                    cw[(c.x, c.y)] = [h_out.buffer_address(), col0, j, head.x, head.y, hubxy.x, hubxy.y, int(j == 0), GA[0], GA[1]]
                     cw[(c.x, c.y)] = cw[(c.x, c.y)] + ([q_out.buffer_address()] if q_out is not None else [])
                     cc[(c.x, c.y)] = [int(j == 0)]
                 out["cn"] = {"reader": cr, "writer": cw, "compute": cc}
@@ -332,7 +336,7 @@ class SkSplit:
                            "reader": ("sk_cn_reader", cn_rd_ct, ttnn.ReaderConfigDescriptor()),
                            "writer": ("sk_cn_writer", cn_wr_ct, ttnn.WriterConfigDescriptor()),
                            "compute": ("sk_cn_compute", cn_cp_ct, cn_compute)}
-        sems = [S0 + 0] + ([S0 + 1, S0 + 2] if NORM else [])
+        sems = []  # no program semaphores (the window S0 is only the word the segment kernels are told)
         pieces = SplitPieces(self, roles, rt, cbs, sems, split_io, outputs, norm_t)
         pieces.cb_specs = cb_specs_of(cbs, fmt_of)
         pieces.sem_base = sem_base  # the window the segment kernels are told (unused by these headers)
@@ -404,17 +408,9 @@ class SplitPieces:
         return [r for r in ("proj", "hub", "cn") if r in self.roles]
 
     def sem_descs(self):
-        """The program semaphores as (id, cores); sparse declarations: each id only where a kernel waits
-        on it or a remote write lands: S0 + 0 (sem_p) the hub (the projections' writers' increments) and the collapse
-        head (the collapse writers'); S0 + 1 (sem_n at the hub, the head's increment; sem_c at every collapse core, the
-        hub's increments) the hub and the collapse cores; S0 + 2 (sem_k) the collapse cores (their own increments)"""
-        from models.demos.deepseek_v3_d_p.tt.v41.sk_phase import _rect_set
-
-        sk = self.split
-        hub = [(0, 0)]
-        cn = [(c.x, c.y) for c in sk.cn_coords] if sk.NCN else []
-        sets = [hub + cn[:1], hub + cn, cn]
-        return [(s, _rect_set(sorted(set(sets[i])))) for i, s in enumerate(self.sems)]
+        """The program semaphores as (id, cores): none, the split's three (sem_p, sem_n / sem_c, sem_k)
+        are global semaphores (``SkSplit.gsem_split``), counters their waiters reset."""
+        return []
 
     def connections(self, r, col):
         """The hub reader's fabric connections to the TP peers (link 0), read through the index word at the end of

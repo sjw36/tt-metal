@@ -20,7 +20,7 @@
 //
 // compile_time_args = [cb_p, cb_s, cb_t, cb_r, cb_coef, cb_consts, cb_hdr, S, TP, MIX_COL, SFPU, cb_comb, cb_log,
 //                      cb_skin, cb_skout, TensorAccessorArgs(consts)]
-// runtime args      = [consts_addr, sem_p_id, my_pos, gsem_ready_addr, gsem_rx_addr, my_noc_x, my_noc_y, timer_addr,
+// runtime args      = [consts_addr, sem_p_id (a global semaphore's address), my_pos, gsem_ready_addr, gsem_rx_addr, my_noc_x, my_noc_y, timer_addr,
 //                      (chip, mesh, fwd) for each of the TP - 1 peers, then the fabric connections]
 
 #include <cstdint>
@@ -157,8 +157,9 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
     {
         DataflowBuffer pb(cb_p);
         pb.reserve_back(S);
-        volatile tt_l1_ptr uint32_t* sem_p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_p_id));
+        volatile tt_l1_ptr uint32_t* sem_p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_p_id);  // a global semaphore's address
         noc_semaphore_wait_min(sem_p, S);
+        *sem_p = 0;  // the counter's waiter resets it
         pb.push_back(S);
     }
     stamp(0);
@@ -178,8 +179,9 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
         if constexpr (NORM) {
             // the chip's norm statistic (bf16, column 0 of the head collapse core's tile) into the projection's
             // spare column SCOL, so the TP exchange and sum carry it; the projection's columns are untouched
-            volatile tt_l1_ptr uint32_t* sem_n = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_n_id));
+            volatile tt_l1_ptr uint32_t* sem_n = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_n_id);
             noc_semaphore_wait_min(sem_n, 1);
+            *sem_n = 0;
             volatile tt_l1_ptr uint16_t* st = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_nsb));
             volatile tt_l1_ptr uint32_t* m = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mine);
             for (uint32_t row = 0; row < 32; ++row) {
@@ -230,7 +232,7 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
             noc_async_write_barrier();
             for (uint32_t i = 0; i < NCN; ++i) {
                 const uint32_t x = get_arg_val<uint32_t>(RT0 + 8 + 2 * i), y = get_arg_val<uint32_t>(RT0 + 9 + 2 * i);
-                noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(sem_n_id)), 1);
+                noc_semaphore_inc(get_noc_addr(x, y, sem_n_id), 1);
             }
         }
         rb.pop_front(1);

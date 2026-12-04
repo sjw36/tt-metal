@@ -62,7 +62,7 @@ inline void phase_sk_split_writer(const uint32_t RT0) {
     const uint64_t dst = get_noc_addr(hub_x, hub_y, get_write_ptr(cb_p) + split * page);
     noc_async_write(src, dst, page);
     noc_async_write_barrier();
-    noc_semaphore_inc(get_noc_addr(hub_x, hub_y, get_semaphore(sem_p_id)), 1);
+    noc_semaphore_inc(get_noc_addr(hub_x, hub_y, sem_p_id), 1);  // a global semaphore's address
     noc_async_atomic_barrier();
     dfb.pop_front(1);
 }

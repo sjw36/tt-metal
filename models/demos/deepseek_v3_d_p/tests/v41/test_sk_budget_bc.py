@@ -298,8 +298,7 @@ def test_sk_budget_bc(mesh_device, device_params):
                     for d, (has, nb) in enumerate(dirs):
                         if has:
                             conn_chip[(r, col)][(core.x, core.y)].add((int(str(nb) == spn), link, d))
-    for c in ids_per_core:
-        ids_per_core[c].update({SEM_BAR, SEM_BAR + 1})
+    # the barrier's words are global semaphores, no ids
     # the worst chip's directions a core (a middle column has both TP directions; the SP partner is one direction a chip)
     conn_cores = defaultdict(set)
     for chip, per_core_c in conn_chip.items():
