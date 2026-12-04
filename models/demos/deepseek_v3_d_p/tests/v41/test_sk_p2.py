@@ -170,6 +170,12 @@ def test_sk_p2(mesh_device, device_params):
         return list(po.outputs) + list(ps.outputs) + list(pt.outputs[:3]) + list(pt.outputs[3]) + [u for u in pt.extra if u is not None]
 
     compare = lambda a, b: [words(p, q, f_of(n)) for n, p, q in zip(NAMES, a, b)]
+
+    def keep_first_(outs):  # the timed callable returns one tensor (test_sk_chain._trace_us deallocates it)
+        for t_ in outs[1:]:
+            ttnn.deallocate(t_)
+        return outs[0]
+
     only = os.environ.get("V41_SK_P2_ONLY")  # the hang's bisection: "out" (SkOut alone through the composer, hub 58), "outsplit"
     if only:
         o, post = out_inputs(0)
@@ -194,6 +200,9 @@ def test_sk_p2(mesh_device, device_params):
         logger.info(f"V41_SK_P2_ONLY {only}: words differing {w}; pool {getattr(run_phases, 'last_pool', {}).get('bytes_total')}")
         assert all(v == 0 for v in w.values()), w
         return
+    prof = os.environ.get("V41_SK_P2_PROF", "0") == "1"  # the device profiler's blocks, no trials
+    if prof:
+        trials = 0
     for trial in range(trials):
         o, post = out_inputs(trial)
         pre = pres(100 + trial)
@@ -216,6 +225,22 @@ def test_sk_p2(mesh_device, device_params):
             ttnn.deallocate(t)
     logger.info(f"V41_SK_P2_POOL {json.dumps(getattr(run_phases, 'last_pool', None))}")
     ins = [(out_inputs(500 + c), pres(600 + c)) for c in range(calls)]
+    if prof:  # the two timed blocks under the device profiler, the log dumped between them
+        (o0, p0), pre0 = ins[0]
+        ttnn.synchronize_device(sub)
+        ttnn.ReadDeviceProfiler(sub)
+        result["us_standalone_three"] = _trace_us(sub, lambda: keep_first_(standalone(o0, p0, pre0)), calls, replays)
+        ttnn.synchronize_device(sub)
+        ttnn.ReadDeviceProfiler(sub)
+        result["us_segment"] = _trace_us(sub, lambda: keep_first_(segment(o0, p0, pre0)), calls, replays)
+        ttnn.synchronize_device(sub)
+        ttnn.ReadDeviceProfiler(sub)
+        result["prof"] = {"calls": calls, "replays": replays, "blocks": ["standalone_three", "segment"], "arena": ARENA}
+        logger.info(f"V41_SK_P2_PROF {json.dumps({k: v for k, v in result.items() if k.startswith('us_') or k == 'prof'})}")
+        out_path = os.environ.get("V41_SK_OUT")
+        if out_path:
+            json.dump(result, open(out_path, "w"), indent=1)
+        return
     eager = [[f_of(n)(t) for n, t in zip(NAMES, segment(o, p, pre))] for (o, p), pre in ins]
     ttnn.synchronize_device(sub)
     tid = ttnn.begin_trace_capture(sub, cq_id=0)
