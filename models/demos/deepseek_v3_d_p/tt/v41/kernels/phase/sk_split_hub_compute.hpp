@@ -68,8 +68,10 @@ static constexpr uint32_t BASE_PRE = 3, BASE_POST = 4, BASE_COMB = 5;
 static constexpr uint32_t RB = 6, CB_COL = 7;
 static constexpr uint32_t TWO_BITS = 0x40000000u;  // 2.0f
 
-// --- mhc_split_sinkhorn_compute.cpp's helpers, unchanged ---
-static FORCE_INLINE void mm(uint32_t a, uint32_t b_tile, uint32_t out) {
+// --- mhc_split_sinkhorn_compute.cpp's helpers; noinline, one copy a kernel instead of one a call site: the hub
+// core's three-phase program was 48 B over the 70,656 B kernel config ring with them inlined ---
+static __attribute__((noinline)) void mm(  // one copy (the kernel config ring)
+uint32_t a, uint32_t b_tile, uint32_t out) {
     CircularBuffer cb_a(a), cb_out(out);
     cb_a.wait_front(1);
     reconfig_data_format(a, CB_CONSTS);
@@ -84,7 +86,8 @@ static FORCE_INLINE void mm(uint32_t a, uint32_t b_tile, uint32_t out) {
     tile_regs_release();
 }
 
-static FORCE_INLINE void add_bias(uint32_t a, uint32_t b_tile, uint32_t out) {
+static __attribute__((noinline)) void add_bias(  // one copy (the kernel config ring)
+uint32_t a, uint32_t b_tile, uint32_t out) {
     CircularBuffer cb_a(a), cb_out(out);
     cb_a.wait_front(1);
     reconfig_data_format(a, CB_CONSTS);
@@ -100,7 +103,8 @@ static FORCE_INLINE void add_bias(uint32_t a, uint32_t b_tile, uint32_t out) {
     cb_a.pop_front(1);
 }
 
-static FORCE_INLINE void mul(uint32_t a, uint32_t b, uint32_t out) {
+static __attribute__((noinline)) void mul(  // one copy (the kernel config ring)
+uint32_t a, uint32_t b, uint32_t out) {
     CircularBuffer cb_a(a), cb_b(b), cb_out(out);
     cb_a.wait_front(1);
     cb_b.wait_front(1);
@@ -120,7 +124,8 @@ static FORCE_INLINE void mul(uint32_t a, uint32_t b, uint32_t out) {
 
 static constexpr uint32_t OP_EXP = 0, OP_SIGMOID = 1, OP_RECIP = 2, OP_ADD_EPS = 3, OP_MUL2 = 4, OP_RECIP_EPS = 5, OP_COPY = 6;
 
-static FORCE_INLINE void unary(uint32_t a, uint32_t op, uint32_t scalar_bits, uint32_t out) {
+static __attribute__((noinline)) void unary(  // one copy (the kernel config ring)
+uint32_t a, uint32_t op, uint32_t scalar_bits, uint32_t out) {
     CircularBuffer cb_a(a), cb_out(out);
     cb_a.wait_front(1);
     reconfig_data_format_srca(a);
@@ -166,7 +171,8 @@ static FORCE_INLINE void normalize(uint32_t m_in, uint32_t k_tile, bool use_eps,
 }
 
 // sum `n` tiles of `cb` (exact fp32 copies, SFPU adds in order) into one tile packed to `out` (and `out2` if set)
-static FORCE_INLINE void sum_tiles(uint32_t cb, uint32_t n, uint32_t out, uint32_t out2) {
+static __attribute__((noinline)) void sum_tiles(  // one copy (the kernel config ring)
+uint32_t cb, uint32_t n, uint32_t out, uint32_t out2) {
     CircularBuffer in(cb), o(out);
     in.wait_front(n);
     reconfig_data_format_srca(cb);
