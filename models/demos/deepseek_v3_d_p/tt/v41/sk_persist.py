@@ -49,8 +49,10 @@ def unpack_formats(fmt: int, to_dest: bool, fp32_dest_acc: bool = True) -> tuple
         if to_dest:
             return F32, F32
         return F32, TF32 if fp32_dest_acc else BF16
-    if fmt in _EXP_B:
-        return fmt, BF16
+    if fmt == BF16:
+        return BF16, BF16
+    if fmt in (BFP8_B, BFP4_B):  # to itself (sk_out_compute's bfp8_b w: 6, 6; sk_ep_compute's bfp4_b: 7, 7), not bf16
+        return fmt, fmt
     if fmt in (U32, U16, I32):
         return fmt, fmt
     raise ValueError(f"format {fmt} is not one these programs use")
@@ -67,8 +69,8 @@ def pack_formats(fmt: int, fp32_dest_acc: bool = True, bfp8_pack_precise: bool =
         return F32, F32
     if fmt == BF16:
         return BF16, BF16
-    if fmt in (BFP8_B, BFP4_B):
-        return (F32 if bfp8_pack_precise else BF16), fmt
+    if fmt in (BFP8_B, BFP4_B):  # the JIT arrays of this family's programs: bfp8_b packs from bfp8_b, bfp4_b from bfp8_b
+        return BFP8_B, fmt
     if fmt in (U32, U16, I32):
         return fmt, fmt
     raise ValueError(f"format {fmt} is not one these programs use")
