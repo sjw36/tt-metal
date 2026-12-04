@@ -227,7 +227,7 @@ inline void phase_sk_topk_dm(const uint32_t RT0, SegConns* sc = nullptr) {
             volatile tt_l1_ptr uint32_t* grx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(grx_addr);
             size_t arg_idx = RT0 + PEERS + 14;
             FabricConnectionManager fabric_own;  // the segment's once-opened connection (link 0), or this one
-            const bool own_c = !(sc != nullptr && sc->open[0]);
+            const bool own_c = SK_SEG_OWN_CONN && !(sc != nullptr && sc->open[0]);
             if (own_c) {
                 fabric_own = FabricConnectionManager::build_from_args<
                     FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
@@ -414,7 +414,7 @@ inline void phase_sk_topk_dm(const uint32_t RT0, SegConns* sc = nullptr) {
     // the fabric to the SP peer, opened early (route only)
     FabricConnectionManager fabric;
     FabricConnectionManager* fp = &fabric;  // the segment's once-opened connection (link 0), or this one
-    bool own_c = true;
+    bool own_c = SK_SEG_OWN_CONN;
     volatile PACKET_HEADER_TYPE* hdr = nullptr;
     volatile PACKET_HEADER_TYPE* hdr_sem = nullptr;
     uint32_t peer_chip = 0, peer_mesh = 0, peer_fwd = 0, gready = 0, grx = 0, me_x = 0, me_y = 0;
@@ -429,7 +429,7 @@ inline void phase_sk_topk_dm(const uint32_t RT0, SegConns* sc = nullptr) {
         if (sc != nullptr && sc->sp_open[0]) {  // the SP partner's
             fp = &sc->sp[0];
             own_c = false;
-        } else {
+        } else if (SK_SEG_OWN_CONN) {
             size_t arg_idx = RT0 + RA + 14 + (RMOUT ? 2 : 0) + (WGX ? 1 : 0);
             fabric = FabricConnectionManager::build_from_args<
                 FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);

@@ -24,6 +24,15 @@
 #include "api/dataflow/dataflow_api.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 
+// a segment kernel (gen_seg.py defines SK_IN_SEGMENT before the headers) never builds a connection of its own, so
+// the headers' standalone path (build_from_args, open_finish, close) folds away: four copies of it in P2's hub group
+// reader were 1.4 KB over the 70,656 B kernel config ring
+#ifdef SK_IN_SEGMENT
+constexpr bool SK_SEG_OWN_CONN = false;
+#else
+constexpr bool SK_SEG_OWN_CONN = true;
+#endif
+
 struct SegConns {
     FabricConnectionManager m[2];  // to the TP neighbours, a link
     FabricConnectionManager sp[2];  // to the SP partner, a link

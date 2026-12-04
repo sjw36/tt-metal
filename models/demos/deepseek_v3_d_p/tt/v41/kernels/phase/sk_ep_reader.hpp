@@ -314,7 +314,7 @@ inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
             const bool pfwd = get_arg_val<uint32_t>(RT0 + WADDR + 3 * EPC + 9) != 0;
             size_t arg_idx = get_arg_val<uint32_t>(RT0 + WADDR + 3 * EPC + 10);  // the index word (the words may sit at the list's end)
             FabricConnectionManager fabric_own;  // the segment's once-opened connection to the SP partner (link 0), or this one
-            const bool own_c = !(sc != nullptr && sc->sp_open[0]);
+            const bool own_c = SK_SEG_OWN_CONN && !(sc != nullptr && sc->sp_open[0]);
             if (own_c) {
                 fabric_own = FabricConnectionManager::build_from_args<
                     FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);

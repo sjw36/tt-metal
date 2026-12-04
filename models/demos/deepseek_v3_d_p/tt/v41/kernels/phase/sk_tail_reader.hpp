@@ -140,7 +140,7 @@ inline void phase_sk_tail_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     if (is_hub) {
         FabricConnectionManager fabric;
         FabricConnectionManager* fp = &fabric;  // the segment's once-opened connection (link 0), or this one
-        bool own_c = true;
+        bool own_c = SK_SEG_OWN_CONN;
         volatile PACKET_HEADER_TYPE* hdr[2] = {nullptr, nullptr};  // [fwd ? 0 : 1]
         volatile PACKET_HEADER_TYPE* hdr_sem = nullptr;
         volatile tt_l1_ptr uint32_t* gsem_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gsem_ready_addr);
@@ -176,7 +176,7 @@ inline void phase_sk_tail_reader(const uint32_t RT0, SegConns* sc = nullptr) {
         if (sc != nullptr && sc->open[0]) {
             fp = &sc->m[0];
             own_c = false;
-        } else {
+        } else if (SK_SEG_OWN_CONN) {
             size_t arg_idx = RT0 + PEERS + 3 * TP;
             fabric = FabricConnectionManager::build_from_args<
                 FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
@@ -263,7 +263,7 @@ inline void phase_sk_tail_reader(const uint32_t RT0, SegConns* sc = nullptr) {
             const uint32_t total = NT * 2 * L * 32;
             size_t arg_idx = RT0 + SPA + 5;
             FabricConnectionManager fabric_own;  // the segment's once-opened connection to the SP partner (link 0), or this one
-            const bool own_c = !(sc != nullptr && sc->sp_open[0]);
+            const bool own_c = SK_SEG_OWN_CONN && !(sc != nullptr && sc->sp_open[0]);
             if (own_c) {
                 fabric_own = FabricConnectionManager::build_from_args<
                     FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);

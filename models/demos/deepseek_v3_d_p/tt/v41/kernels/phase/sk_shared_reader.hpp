@@ -197,7 +197,7 @@ inline void phase_sk_shared_reader(const uint32_t RT0, SegConns* sc = nullptr) {
         volatile tt_l1_ptr uint32_t* grx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(grx_addr);
         size_t arg_idx = RT0 + PEERS + 14;
         FabricConnectionManager fabric_own;  // the segment's once-opened connection (link 1), or this one
-        const bool own_c = !(sc != nullptr && sc->open[1]);
+        const bool own_c = SK_SEG_OWN_CONN && !(sc != nullptr && sc->open[1]);
         if (own_c) {
             fabric_own = FabricConnectionManager::build_from_args<
                 FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);

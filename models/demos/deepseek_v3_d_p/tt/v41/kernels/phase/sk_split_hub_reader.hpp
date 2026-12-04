@@ -85,7 +85,7 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
 
     FabricConnectionManager fabric;
     FabricConnectionManager* fp = &fabric;  // the segment's once-opened connection, or this one
-    bool own_c = true;
+    bool own_c = SK_SEG_OWN_CONN;
     volatile PACKET_HEADER_TYPE* hdr[2] = {nullptr, nullptr};
     volatile PACKET_HEADER_TYPE* hdr_sem = nullptr;
     volatile tt_l1_ptr uint32_t* gsem_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gsem_ready_addr);
@@ -117,7 +117,7 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
         if (sc != nullptr && sc->open[0]) {
             fp = &sc->m[0];
             own_c = false;
-        } else {
+        } else if (SK_SEG_OWN_CONN) {
             size_t arg_idx = get_arg_val<uint32_t>(RT0 + ARGS_END);  // the index word
             fabric = FabricConnectionManager::build_from_args<
                 FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);

@@ -10,6 +10,7 @@
 // compile_time_args = [NPH, SEM_BAR, SEM_GO, NBAR, HUB_X, HUB_Y, FLAG_CB, EPOCH] + [CTO_k, SEMO_k, NSEM_k, MASK_k] a phase + the phases' blocks
 //                     (SEM_BAR, SEM_GO and EPOCH are the barrier's global semaphores' ADDRESSES, kernels/phase/sk_gsem.hpp)
 // runtime args      = [NPH] + [len_k] a phase, NRECT, (x0, y0, x1, y1, ndests) x NRECT, NCONN, (2 * kind + link, index, phases) x NCONN + the phases' blocks
+#define SK_IN_SEGMENT 1  // the headers' standalone connection path folds away (phase/seg_conn.hpp)
 #include "phase/sk_topk_dm.hpp"
 #include "phase/seg_barrier.hpp"
 
