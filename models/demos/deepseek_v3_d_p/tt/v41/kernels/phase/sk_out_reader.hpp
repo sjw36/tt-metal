@@ -140,6 +140,10 @@ inline void phase_sk_out_reader(const uint32_t RT0, SegConns* sc = nullptr) {
                                    get_compile_time_arg_val(GSO + 3), get_compile_time_arg_val(GSO + 4)};
     constexpr uint32_t G_EPOCH = get_compile_time_arg_val(GSO + 5);
     const uint32_t gE = gsem_epoch(G_EPOCH);
+    // the weights resident (WRES): the previous program's wpf phase (kernels/phase/sk_wpf_reader.hpp) read this
+    // core's weight blocks into this cb_w's place and wrote that address into the tag (a global semaphore, G_TAG); when
+    // the tag equals this call's cb_w write pointer no weight read is issued, else the reads as before; zeroed either way
+    constexpr uint32_t WRES = get_compile_time_arg_val(GSO + 6), G_TAG = get_compile_time_arg_val(GSO + 7);
     constexpr uint32_t NBA = KA / BLK, NBB = KB / BLK;
     constexpr uint32_t GROUP_N = GRID_N / G;
     static_assert(KA % BLK == 0 && KB % BLK == 0, "the blocks must tile K");
@@ -182,7 +186,17 @@ inline void phase_sk_out_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     // once their column is in). Ring slots are fixed: wo_a's blocks first, then wo_b's, whatever the issue order.
     wbuf.reserve_back(RING * BLK);
     const uint32_t w_l1 = wbuf.get_write_ptr();
+    bool w_res = false;
+    if constexpr (WRES != 0) {
+        volatile tt_l1_ptr uint32_t* tag = gsem_ptr(G_TAG);
+        invalidate_l1_cache();
+        w_res = *tag == w_l1;
+        *tag = 0;
+    }
     auto issue_wa = [&]() {
+        if (w_res) {
+            return;  // resident
+        }
         noc_async_read_set_trid(1);
         for (uint32_t b = 0; b < NBA; ++b) {
             if constexpr (COL_A) {
@@ -195,6 +209,9 @@ inline void phase_sk_out_reader(const uint32_t RT0, SegConns* sc = nullptr) {
         }
     };
     auto issue_wob = [&]() {
+        if (w_res) {
+            return;  // resident
+        }
         noc_async_read_set_trid(2);
         uint32_t slot = a_col != SK_NO_COL ? NBA : 0;
         for (uint32_t u = 0; u < n_b; ++u) {

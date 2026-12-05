@@ -266,6 +266,132 @@ def test_sk_budget_bc(mesh_device, device_params):
             return keep(list(po3.outputs) + list(ps3.outputs) + list(pt3.outputs[1:3]) + list(pt3.outputs[3]) + [u for u in pt3.extra if u is not None]
                         + [pf3.outputs[0], ptl3.outputs[1]], ptl3.outputs[0])
 
+        if os.environ.get("V41_SK_BC_WPF", "0") == "1":  # the wo_a overlap probe (tt/v41/sk_wpf.py)
+            import statistics
+            import time
+
+            from models.demos.deepseek_v3_d_p.tt.v41.sk_wpf import WpfPlan
+
+            assert ARENA, "the overlap needs the arena (V41_SK_CBS=arena): one CB base in both programs"
+            prof = os.environ.get("V41_SK_BC_PROF", "0") == "1"
+
+            def keep2(outs, kept):
+                for u in outs:
+                    if u is not None and not any(u is k for k in kept):
+                        ttnn.deallocate(u)
+                return kept
+
+            tag = ttnn.create_global_semaphore(sub, sko.cores, 0)
+            tag_addr = ttnn.get_global_semaphore_address(tag)
+            po_l = sko._pieces(o, post, cb_map=None, sem_base=WINDOWS["out"], links=1, wres_tag=tag_addr)
+            pf_l = ffn._pieces(x_rm, t["counts"], region, t["gathered"], t["wg"], t["xg"], sem_base=WINDOWS["ffn"], hub_role=True, sparse_sems=True)
+            ptl_l = tail._pieces(pf_l.outputs[0], pf_l.outputs[0], t["gathered"], pf_l.outputs[0], t["shared"], post=(t["res"], t["pst"], t["cmb"]), ep=(pf_l.outputs[0], t["gathered"], E_C),
+                                 cb_map=None, sem_base=WINDOWS["tail"], hub_role=True, sparse_sems=True)
+            wplan = WpfPlan(sko, po_l, ptl_l, tail, tag_addr)
+            keep2(list(po_l.outputs) + [pf_l.outputs[0]] + list(ptl_l.outputs), [])
+            wr = {"calls": calls, "replays": replays, "tag": tag_addr, "plan": wplan.summary}
+            logger.info(f"V41_SK_WPF plan {json.dumps({k: v for k, v in wplan.summary.items() if k != 'tail_extents'})}")
+            logger.info(f"V41_SK_WPF tail extents {json.dumps(wplan.summary['tail_extents'])}")
+
+            def seg_b_k(wres):
+                po2 = sko._pieces(o, post, cb_map=None, sem_base=WINDOWS["out"], links=1, wres_tag=tag_addr if wres else 0)
+                ps2 = skn._pieces(po2.outputs[1], pre, sem_base=WINDOWS["split"])
+                skt.pending_xq = ps2.outputs[4]
+                pt2 = skt._pieces(ps2.outputs[3], pad, cb_map=None, sem_base=WINDOWS["router"])
+                sk_phase.run_phases([po2, ps2, pt2], "p2", sub, sp, tp, skn._node, hub=ttnn.CoreCoord(0, 0), sem_bar=SEM_BAR)
+                kept = [po2.outputs[0], po2.outputs[1], pt2.outputs[0]]
+                return keep2(list(ps2.outputs) + list(pt2.outputs[1:3]) + list(pt2.outputs[3]) + [u for u in pt2.extra if u is not None], kept)
+
+            def seg_c_k(wpf):
+                pf2 = ffn._pieces(x_rm, t["counts"], region, t["gathered"], t["wg"], t["xg"], sem_base=WINDOWS["ffn"], hub_role=True, sparse_sems=True)
+                ptl2 = tail._pieces(pf2.outputs[0], pf2.outputs[0], t["gathered"], pf2.outputs[0], t["shared"], post=(t["res"], t["pst"], t["cmb"]), ep=(pf2.outputs[0], t["gathered"], E_C),
+                                    cb_map=None, sem_base=WINDOWS["tail"], hub_role=True, sparse_sems=True)
+                sk_phase.run_phases([pf2, ptl2] + ([wplan.pieces()] if wpf else []), "cw" if wpf else "c", sub, sp, tp, tail._node, hub=ttnn.CoreCoord(0, 0), sem_bar=SEM_BAR)
+                return keep2([pf2.outputs[0], ptl2.outputs[1]], [ptl2.outputs[0]])
+
+            def two_k(wpf):  # [SkOut y, SkOut streams, the router's first output, the tail's y]
+                return seg_b_k(wpf) + seg_c_k(wpf)
+
+            def five_k():
+                y, st = sko(o, post=post)
+                sp_ = skn(st, pre)
+                skt.pending_xq = sp_[4]
+                tw = skt(sp_[3], padding_config=pad)
+                out = ffn(x_rm, t["counts"], region, t["gathered"], t["wg"], xg=t["xg"])
+                y2, st2 = tail(out, out, t["gathered"], out, t["shared"], post=(t["res"], t["pst"], t["cmb"]), ep=(out, t["gathered"], E_C))
+                return keep2(list(sp_) + list(tw[:3]) + list(tw[3]) + [u for u in skt.rm_out if u is not None] + list(skt.out) + [out, st2], [y, st, None, y2])
+
+            def bits(x):
+                x = x.contiguous()
+                if x.dtype in (torch.bfloat16, torch.float16):
+                    return x.view(torch.int16)
+                if x.dtype == torch.float32:
+                    return x.view(torch.int32)
+                return x
+
+            def words(a, b):  # bit for bit (a NaN equal to itself)
+                return sum(int((bits(ttnn.to_torch(x).reshape(-1)) != bits(ttnn.to_torch(y).reshape(-1))).sum()) for x, y in zip(ttnn.get_device_tensors(a), ttnn.get_device_tensors(b)))
+
+            def read(o4, ref, ctl):
+                return {"skout_y_vs_five": words(o4[0], ref[0]), "skout_streams_vs_five": words(o4[1], ref[1]), "tail_y_vs_five": words(o4[3], ref[3]),
+                        "router_out0_vs_two": words(o4[2], ctl[2])}
+
+            # the words, eagerly: the five, the unmodified two programs, then three calls of the overlap form after a tag reset
+            # (the first finds no tag and reads its weights itself; the second and third find the previous C's)
+            ttnn.reset_global_semaphore_value(tag, 0)
+            ref = five_k()
+            ctl = two_k(False)
+            ex = {"two_vs_five": read(ctl, ref, ctl)}
+            logger.info(f"V41_SK_WPF words two_vs_five {json.dumps(ex['two_vs_five'])}")
+            ttnn.reset_global_semaphore_value(tag, 0)
+            for c in range(3):
+                w = two_k(True)
+                ttnn.synchronize_device(sub)
+                ex[f"wpf_call{c + 1}"] = read(w, ref, ctl)
+                logger.info(f"V41_SK_WPF words wpf_call{c + 1} {json.dumps(ex[f'wpf_call{c + 1}'])}")
+                keep2(w, [])
+            wr["eager"] = ex
+
+            def trace_keep(fn):  # test_sk_chain._trace_us, the outputs of the last replay kept for the words
+                for _ in range(2):
+                    keep2(fn(), [])
+                ttnn.synchronize_device(sub)
+                tid = ttnn.begin_trace_capture(sub, cq_id=0)
+                outs = [fn() for _ in range(calls)]
+                ttnn.end_trace_capture(sub, tid, cq_id=0)
+                ttnn.synchronize_device(sub)
+                times = []
+                for _ in range(replays):
+                    t0 = time.perf_counter()
+                    ttnn.execute_trace(sub, tid, cq_id=0, blocking=False)
+                    ttnn.synchronize_device(sub)
+                    times.append((time.perf_counter() - t0) / calls * 1e6)
+                ttnn.release_trace(sub, tid)
+                return {"best": round(min(times), 1), "median": round(statistics.median(times), 1), "max": round(max(times), 1)}, outs
+
+            for name, wpf in (("us_two_programs", False), ("us_two_wpf", True)):
+                if prof:
+                    ttnn.synchronize_device(sub)
+                    ttnn.ReadDeviceProfiler(sub)
+                ttnn.reset_global_semaphore_value(tag, 0)
+                tm, outs = trace_keep(lambda wpf=wpf: two_k(wpf))
+                wr[name] = tm
+                wr[f"words_{name}"] = {}
+                for c, o4 in enumerate(outs):
+                    wr[f"words_{name}"][f"call{c + 1}"] = read(o4, ref, ctl)
+                    keep2(o4, [])
+                logger.info(f"V41_SK_WPF {name} {json.dumps(tm)} words {json.dumps(wr[f'words_{name}'])}")
+            if prof:
+                ttnn.synchronize_device(sub)
+                ttnn.ReadDeviceProfiler(sub)
+            keep2(ref + ctl, [])
+            result["wpf"] = wr
+            logger.info(f"V41_SK_WPF {json.dumps({k: v for k, v in wr.items() if k != 'plan'})}")
+            out_p = os.environ.get("V41_SK_OUT")
+            if out_p:
+                json.dump(result, open(out_p, "w"), indent=1)
+            return
+
         if os.environ.get("V41_SK_BC_PROF", "0") == "1":  # the three forms under the device profiler, the log dumped between them
             prof_r = {"calls": calls, "replays": replays, "blocks": ["five_standalone", "segb_ffn_tail", "two_programs"] + (["one_program"] if ONE else [])}
             if ONE:  # the words of the tail's y, one program against the five, before the timed blocks

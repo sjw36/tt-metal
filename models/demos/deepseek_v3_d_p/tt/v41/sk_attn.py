@@ -480,7 +480,7 @@ class SkOut:
         n = self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
         return n, int(n.chip_id), int(n.mesh_id)
 
-    def _pieces(self, o, post=None, cb_map=None, sem_base: int = 0, links=None):
+    def _pieces(self, o, post=None, cb_map=None, sem_base: int = 0, links=None, wres_tag: int = 0):
         """The program's pieces (the phase framework; ``SkTopk._pieces`` is the pattern): the one
         role ``out`` on the grid with its three (header, compile-time list, config), ``rt(r, col)``, ``connections(r,
         col)`` (the hub's, one a link, read through an index word), the CBs through ``cb_map`` with their specs, the
@@ -534,6 +534,9 @@ class SkOut:
         ct_reader += list(ttnn.TensorAccessorArgs(self.recv_buf if self.recv_dram else o).get_compile_time_args())
         GO_ = [ttnn.get_global_semaphore_address(g) for g in self.gsem_out]
         ct_reader += GO_  # GO, XREADY, GGO, QR, PARTS, the reader's epoch
+        # WRES and the tag's address (a global semaphore): the weights left resident by the previous program's
+        # wpf phase (sk_wpf.py); [0, 0] reads them as before
+        ct_reader += [int(bool(wres_tag)), int(wres_tag)]
         ct_writer = [cb_a8, cb_bo, cb_y, cb_xb, cb_sum, cb_info, X_TILE, self.NA, self.NF, self.tp]
         ct_writer += list(ttnn.TensorAccessorArgs(y).get_compile_time_args())
         ct_writer += [int(post is not None), cb_new, F_TILE]
