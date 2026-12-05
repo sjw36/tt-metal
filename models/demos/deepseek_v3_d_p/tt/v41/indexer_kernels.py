@@ -35,8 +35,13 @@ _SEGMAX_SPLIT_SEEN: set = set()  # said once a shape
 # layers' levers, default off. ``gather``: a decode gather_runs (at most 32 rows) writes its output from many cores
 # (gather_runs_grid), bit for bit gather_runs' output. ``V41_IXL_CHECK=<n>``: the first n
 # such calls (eager steps, before any capture) also run gather_runs and compare the two outputs word for word.
+# ``idmap``: the candidate selection's rank -> id maps of at most 32 rows as one program (id_map).
+# ``cand``: the candidate index sources' batched scoring addresses each user's rows in place (q_rows,
+# candidate_scores_users; indexer.py select_users_rows). ``row``: the decode's bounded scores write row u
+# only, into row u of one score (ska_index.score_rr ``row``). Read through this module (``indexer_kernels.IXL``) at
+# call time: V41_IXL_CHECK runs each switched _index once with it emptied as the reference.
 IXL = frozenset(p for p in os.environ.get("V41_IXL", "").split(",") if p)
-assert IXL <= {"gather"}, IXL
+assert IXL <= {"gather", "idmap", "cand", "row"}, IXL
 IXL_CHECK = int(os.environ.get("V41_IXL_CHECK", "0") or 0)
 _IXL_SEEN: set = set()  # said once a shape
 _ixl_checked = [0]
@@ -291,6 +296,89 @@ def gather_runs_grid(x, ids, run: int, pin=None, pin_base: int = 0):
     return ttnn.generic_op(inputs, ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
 
 
+def id_map(pos, table, shift: int, rows_out: int | None = None, fill: int = SENTINEL):
+    """``V41_IXL=idmap``: uint32 row-major ``pos`` [1, 1, R, N] (a top-k's
+    positions into rank-ordered runs of 2^shift) and ``table`` [1, 1, >= R, L] (each rank's id) -> uint32 row-major
+    [1, 1, rows_out (default R), N]: row i < R is ``pos >> 31 ? SENTINEL : table[i, min(pos >> shift, L - 1)] <<
+    shift | (pos & (2^shift - 1))`` (uint32), rows past R ``fill`` (kernels/ixl_idmap.cpp). The integers of
+    indexer.py's chain (tilize, shift, minimum, untilize, gather, tilize, multiply, add, and, keep-sentinel,
+    untilize): bit-identical by construction where that chain's uint32 arithmetic is exact (the probe checks it)."""
+    _check_row_major(pos, ttnn.uint32, "id_map positions")
+    _check_row_major(table, ttnn.uint32, "id_map table")
+    rows, n, length = pos.shape[2], pos.shape[3], table.shape[3]
+    rows_out = rows if rows_out is None else rows_out
+    assert table.shape[2] >= rows and rows_out >= rows and rows_out <= 32, (tuple(pos.shape), tuple(table.shape))
+    device = pos.device()
+    grid = device.compute_with_storage_grid_size()
+    chunk = 16
+    while rows_out * -(-n // chunk) > 2 * grid.x * grid.y or chunk < n // 8:
+        chunk += 16
+    units = [(r, a, min(a + chunk, n)) for r in range(rows_out) for a in range(0, n, chunk)]
+    coords, cores = _cores(device, -(-len(units) // 2))
+    units += [(0, 0, 0)] * (2 * len(coords) - len(units))
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, rows_out, n]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+    )
+    accessors = (
+        ttnn.TensorAccessorArgs(pos).get_compile_time_args()
+        + ttnn.TensorAccessorArgs(table).get_compile_time_args()
+        + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+    )
+    scratch = 64 + _round_up(length * 4, 64) + 2 * _round_up(chunk * 4, 64)
+    kernels = []
+    for risc, config in enumerate((ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())):
+        args = ttnn.RuntimeArgs()
+        for c, (cx, cy) in enumerate(coords):
+            row, a, b = units[2 * c + risc]
+            args[cx][cy] = [pos.buffer_address(), table.buffer_address(), out.buffer_address(), row, a, b, rows, fill]
+        kernels.append(
+            ttnn.KernelDescriptor(
+                kernel_source=f"{_KERNEL_DIR}/ixl_idmap.cpp",
+                core_ranges=cores,
+                compile_time_args=[risc, n, length, shift, chunk] + accessors,
+                runtime_args=args,
+                config=config,
+            )
+        )
+    cbs = [_cb(risc, scratch, cores, page=scratch) for risc in (0, 1)]
+    return ttnn.generic_op([pos, table, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+
+
+def q_rows(q, users: int):
+    """``V41_IXL=cand``: the indexer query's tiles bf16 [1, H, 32, D] ->
+    bf16 row-major [1, 1, users, H * D], rows 0 .. users - 1 of ``to_layout(nlp_concat_heads(q), ROW_MAJOR)``
+    (kernels/ixl_qrows.cpp: a head a RISC-V, each user's row taken out of the faces). Data movement only."""
+    assert q.layout == ttnn.TILE_LAYOUT and q.dtype == ttnn.bfloat16 and not q.memory_config().is_sharded()
+    heads, rows, d = q.shape[1], q.shape[2], q.shape[3]
+    assert q.shape[0] == 1 and rows == 32 and d % 32 == 0 and 0 < users <= rows, tuple(q.shape)
+    device = q.device()
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, users, heads * d]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+    )
+    units = _split(heads, min(heads, 2 * 16))  # 16 cores, a head a RISC-V at 32 heads
+    coords, cores = _cores(device, -(-len(units) // 2))
+    units += [(0, 0)] * (2 * len(coords) - len(units))
+    accessors = ttnn.TensorAccessorArgs(q).get_compile_time_args() + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+    scratch = 64 + (d // 32) * _TILE_BYTES + users * d * 2
+    kernels = []
+    for risc, config in enumerate((ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())):
+        args = ttnn.RuntimeArgs()
+        for c, (cx, cy) in enumerate(coords):
+            first, count = units[2 * c + risc]
+            args[cx][cy] = [q.buffer_address(), out.buffer_address(), first, first + count]
+        kernels.append(
+            ttnn.KernelDescriptor(
+                kernel_source=f"{_KERNEL_DIR}/ixl_qrows.cpp",
+                core_ranges=cores,
+                compile_time_args=[risc, users, d // 32] + accessors,
+                runtime_args=args,
+                config=config,
+            )
+        )
+    cbs = [_cb(risc, scratch, cores, page=scratch) for risc in (0, 1)]
+    return ttnn.generic_op([q, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+
+
 def _gather_runs_rows(x, ids, run: int, pin=None, pin_base: int = 0):
     """``gather_runs`` as it was before ``V41_IXL``: a row a RISC-V (kernels/gather_runs.cpp)."""
     rows, width, k = x.shape[2], x.shape[3], ids.shape[3]
@@ -501,6 +589,108 @@ def candidate_scores(q, w, k, ids, pin, start: int, rows_visible: int, block_bas
         _cb(8, writer_scratch, cores, page=writer_scratch),  # writer: pin | ids | two output rows
     ]
     inputs = [q, w, k, ids, pin] + ([base_page] if dyn else []) + [out]
+    return ttnn.generic_op(inputs, ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+
+
+def candidate_scores_users(q, w, k, ids, newest, users: int, nper: int, slot: int):
+    """``V41_IXL=cand``: indexer.py ``select_users_in_blocks``' one
+    ``candidate_scores`` call with its inputs addressed in place. ``q`` [1, 1, >= users, 32 * 128] and ``w`` [1, 1, >=
+    users, 32] bf16 row-major (row u user u's), ``k`` the pool's block pages (bf16 [1, 1, P, 8 * 128] or bfp8 tiles),
+    ``ids`` [1, 1, >= users, nper * K] uint32 row-major (row u the candidate blocks the source published for user u),
+    ``newest`` the tile's pin page [1, 1, 1, P <= 32], ``slot`` the rows of a user's slot -> bf16 row-major [1, 1,
+    users, nper * K * 8]: row u is the batched call's rows u * nper .. (u + 1) * nper - 1 laid end to end (its
+    reshape), each of them program row r = u * nper + j scoring user u's query against part j of its ids moved by u *
+    slot / 8, pinned at its newest row moved by u * slot (the sentinel kept), as the batched call's concats, tilize,
+    adds and keep-sentinel built them (kernels/candscore_users_*.cpp; compute is candscore_compute.cpp): the same
+    values reach the same arithmetic, bit-identical by construction."""
+    bfp8_pages = k.dtype == ttnn.bfloat8_b
+    if not bfp8_pages:
+        _check_row_major(k, ttnn.bfloat16, "candidate_scores_users index-K")
+        assert k.shape[3] == CANDSCORE_BLOCK * 128, tuple(k.shape)
+    for t, dtype, what in ((q, ttnn.bfloat16, "query"), (w, ttnn.bfloat16, "weights")):
+        _check_row_major(t, dtype, f"candidate_scores_users {what}")
+    _check_row_major(ids, ttnn.uint32, "candidate_scores_users ids")
+    pin_rows = _pin_rows(newest, users)
+    assert pin_rows and newest.shape[3] <= 32, tuple(newest.shape)
+    pin_slot = _round_up(max(32, pin_rows * 4), 64)
+    nk = ids.shape[3] // nper
+    rows = users * nper
+    assert nk * nper == ids.shape[3] and ids.shape[2] >= users and q.shape[2] >= users and w.shape[2] >= users
+    assert q.shape[3] == 32 * 128 and w.shape[3] == 32 and slot % CANDSCORE_BLOCK == 0
+    tile_rows = nk * CANDSCORE_BLOCK // 32
+    assert tile_rows * 32 == nk * CANDSCORE_BLOCK, f"{nk} candidate blocks do not fill whole tiles"
+    batch = _largest_divisor(tile_rows)
+    per_read = _largest_divisor(tile_rows, (8, 4, 2, 1))
+    nblocks = users * slot // CANDSCORE_BLOCK
+    device = q.device()
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, users, nper * nk * CANDSCORE_BLOCK]),
+        ttnn.bfloat16,
+        ttnn.ROW_MAJOR_LAYOUT,
+        device,
+        ttnn.DRAM_MEMORY_CONFIG,
+    )
+    coords, cores = _cores(device, rows)
+    reader_args, writer_args, compute_args = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for (cx, cy), (first, count) in zip(coords, _split(rows, len(coords))):
+        reader_args[cx][cy] = [
+            q.buffer_address(), w.buffer_address(), ids.buffer_address(), k.buffer_address(), first, count, nblocks,
+            0, 0, nper, slot // CANDSCORE_BLOCK,
+        ]
+        writer_args[cx][cy] = [ids.buffer_address(), out.buffer_address(), newest.buffer_address(), first, count, 0,
+                               nblocks, nper, slot]
+        compute_args[cx][cy] = [count]
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=f"{_KERNEL_DIR}/candscore_users_reader.cpp",
+            core_ranges=cores,
+            compile_time_args=[0, 1, 2, 3, nk, per_read, 0, int(bfp8_pages), 6]
+            + ttnn.TensorAccessorArgs(q).get_compile_time_args()
+            + ttnn.TensorAccessorArgs(w).get_compile_time_args()
+            + ttnn.TensorAccessorArgs(ids).get_compile_time_args()
+            + ttnn.TensorAccessorArgs(k).get_compile_time_args()
+            + ttnn.TensorAccessorArgs(ids).get_compile_time_args(),
+            runtime_args=reader_args,
+            config=ttnn.ReaderConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=f"{_KERNEL_DIR}/candscore_users_writer.cpp",
+            core_ranges=cores,
+            compile_time_args=[16, 8, nk, pin_rows]
+            + ttnn.TensorAccessorArgs(ids).get_compile_time_args()
+            + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+            + ttnn.TensorAccessorArgs(newest).get_compile_time_args(),
+            runtime_args=writer_args,
+            config=ttnn.WriterConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=f"{_KERNEL_DIR}/candscore_compute.cpp",
+            core_ranges=cores,
+            compile_time_args=[nk, batch, int(bfp8_pages)],
+            runtime_args=compute_args,
+            config=ttnn.ComputeConfigDescriptor(
+                math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+            ),
+        ),
+    ]
+    writer_scratch = 64 + pin_slot + nk * 4 + 2 * nk * CANDSCORE_BLOCK * 2
+    cbs = [
+        _cb(0, 2 * 4 * _TILE_BYTES, cores),
+        _cb(1, 2 * _TILE_BYTES, cores),
+        _cb(2, 4 * per_read * _BFP8_TILE_BYTES, cores, ttnn.bfloat8_b, _BFP8_TILE_BYTES)
+        if bfp8_pages
+        else _cb(2, 2 * 4 * per_read * _TILE_BYTES, cores),
+        _cb(3, nk * 4, cores, dtype=ttnn.uint32, page=nk * 4),
+        _cb(4, 4 * _TILE_BYTES, cores),
+        _cb(5, _TILE_BYTES, cores),
+        _cb(6, 2 * 4 * batch * _BFP8_TILE_BYTES, cores, ttnn.bfloat8_b, _BFP8_TILE_BYTES)
+        if bfp8_pages
+        else _cb(6, 4 * batch * _TILE_BYTES, cores),
+        _cb(7, batch * _TILE_BYTES, cores),
+        _cb(16, 2 * batch * _TILE_BYTES, cores),
+        _cb(8, writer_scratch, cores, page=writer_scratch),
+    ]
+    inputs = [q, w, k, ids, newest, out]
     return ttnn.generic_op(inputs, ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
 
 

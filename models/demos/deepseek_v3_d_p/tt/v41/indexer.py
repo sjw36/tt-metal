@@ -40,6 +40,7 @@ import torch
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.demos.deepseek_v3_d_p.tt.mla.rope import get_rot_transformation_mat
+from models.demos.deepseek_v3_d_p.tt.v41 import indexer_kernels as _ik  # V41_IXL, read at call time
 from models.demos.deepseek_v3_d_p.tt.v41.ccl import V41Collectives
 from models.demos.deepseek_v3_d_p.tt.v41.indexer_kernels import (
     PIN_PAGE,
@@ -447,6 +448,10 @@ class TtV41Indexer(LightweightModule):
         # and gathered (gather_runs keeps its unbounded form: its pin is the per-chip query_first page)
         sb = _topk(segment_max(score, SUPERBLOCK, pin, pin_base, every, bound=bounded or seg_bound), k)  # sentinels
         rows = gather_runs(score, sb, SUPERBLOCK, *((pin, pin_base) if bounded else ()))
+        if "idmap" in _ik.IXL and score.shape[2] <= 32:
+            # V41_IXL=idmap: the rank -> block id map below as one program
+            pos = _topk(segment_max(rows, block, pin, pin_base, SUPERBLOCK - 1), k)
+            return CandidateBlocks(_ik.id_map(pos, sb, per.bit_length() - 1))
         pos = ttnn.to_layout(_topk(segment_max(rows, block, pin, pin_base, SUPERBLOCK - 1), k), ttnn.TILE_LAYOUT)
         rank = _min(ttnn.bitwise_right_shift(pos, per.bit_length() - 1), k - 1)  # pos = rank * per + sub-block
         c = ttnn.to_layout(_gather_cols(sb, ttnn.to_layout(rank, ttnn.ROW_MAJOR_LAYOUT)), ttnn.TILE_LAYOUT)
@@ -555,6 +560,30 @@ class TtV41Indexer(LightweightModule):
         picks = self._topk_in_rows(rows_u, ids_u, k)  # [1, 1, users + pad, k]
         return [ttnn.slice(picks, [0, 0, u, 0], [1, 1, u + 1, k]) for u in range(users)]
 
+    def select_users_rows(self, q, w, blocks, newest, ids, users: int, slot: int, k: int, rows_out: int):
+        """``V41_IXL=cand``: ``select_users_in_blocks`` for users 0 ..
+        users - 1 from the step's own tensors, no per-user copies: ``q`` the query tiles [1, 32, 32, 128] (rows taken
+        out by ``q_rows``), ``w`` the head weights [1, 1, 32, 32] tiled, ``ids`` the published ids [1, 1, >= users,
+        K] (row u user u's), ``newest`` the tile's pin page -> the tile's top-k [1, 1, rows_out, k] uint32 row-major,
+        row u < users user u's selection, the rest the sentinel (the decode's pad rows). The scorer reads each user's
+        rows in place (``candidate_scores_users``), the top-k ranks the users' rows alone (a row a core: each row's
+        picks are the padded call's), and the map writes the rows (``id_map``): row u is the batched call's
+        selection of user u bit for bit by construction."""
+        assert self.uses_candidates and self.ratio == 1
+        block = self.config.CANDIDATE_BLOCK_SIZE
+        n = q.shape[2]
+        q_rm = _ik.q_rows(q, users)
+        w_rm = ttnn.to_layout(w, ttnn.ROW_MAJOR_LAYOUT)
+        scores = _ik.candidate_scores_users(q_rm, w_rm, blocks, ids, newest, users, n, slot)
+        ttnn.deallocate(q_rm)
+        ttnn.deallocate(w_rm)
+        assert scores.shape[3] >= k, tuple(scores.shape)
+        pos = _topk(scores, k)
+        ttnn.deallocate(scores)
+        out = _ik.id_map(pos, ids, block.bit_length() - 1, rows_out=rows_out)
+        ttnn.deallocate(pos)
+        return out
+
     def select_live_in_blocks(self, q_n, w_n, blocks, pin_n, ids_u, base_page, rows: int, k: int):
         """``select_user_in_blocks`` for the one-live-row capture: the live user's query and
         head weights already repeated over the ROWS rows (``q_n`` [1, 1, ROWS, 32 * 128], ``w_n`` [1, 1, ROWS, 32]
@@ -597,6 +626,9 @@ class TtV41Indexer(LightweightModule):
         block = self.config.CANDIDATE_BLOCK_SIZE
         if rows.shape[3] < k:  # fewer candidate rows than picks (small candidate counts): the rest are sentinels
             rows = ttnn.pad(rows, [(0, 0), (0, 0), (0, 0), (0, k - rows.shape[3])], float("-inf"))
+        if "idmap" in _ik.IXL and rows.shape[2] <= 32:
+            # V41_IXL=idmap: the pick -> row id map below as one program
+            return _ik.id_map(_topk(rows, k), ids, block.bit_length() - 1)
         pos = ttnn.to_layout(_topk(rows, k), ttnn.TILE_LAYOUT)
         rank = _min(ttnn.bitwise_right_shift(pos, block.bit_length() - 1), ids.shape[3] - 1)
         chosen = ttnn.to_layout(_gather_cols(ids, ttnn.to_layout(rank, ttnn.ROW_MAJOR_LAYOUT)), ttnn.TILE_LAYOUT)

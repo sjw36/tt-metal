@@ -124,7 +124,10 @@ _RR = "models/demos/deepseek_v3_d_p/tt/v41/kernels/ska_score_rr_"
 _Q_RDR_COUNT = 14  # indexer_common::reader::Count
 
 
-def score_rr(q, k, w, chunk_start_idx: int, cache_batch_idx: int, kv_len_tensor, kv_len_offset: int, k_chunk_size: int):
+def score_rr(
+    q, k, w, chunk_start_idx: int, cache_batch_idx: int, kv_len_tensor, kv_len_offset: int, k_chunk_size: int,
+    out=None, row=None,
+):
     """``ttnn.experimental.indexer_score_dsa(q, k, w, chunk_start_idx=..., seq_shard_axes=[], program_config=
     IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=..., head_group_size=0), cache_batch_idx=...,
     kv_len_tensor=..., kv_len_offset=...)`` as the decode calls it (``V41_SK_ATTN=...,iscore``),
@@ -133,7 +136,11 @@ def score_rr(q, k, w, chunk_start_idx: int, cache_batch_idx: int, kv_len_tensor,
     library factory's (``indexer_score_program_factory.cpp`` ``create_at``) for this case, argument for argument:
     q bf16 ``[1, H, 32, D]``, k bf16 or bfloat8_b ``[B, 1, T, D]``, w bf16 tiled, one group, all heads in one head
     block, ReLU, no pooling; HiFi2, bf16 accumulation (the op's defaults for a bf16 q). Every written score is the op's
-    bit for bit; the columns past the bound are not written, as the op leaves them."""
+    bit for bit; the columns past the bound are not written, as the op leaves them.
+
+    ``row`` (``V41_IXL=row``): only row ``row`` of the 32 is written, to row
+    ``row`` of ``out`` ([1, 1, U, T] bf16 row-major, allocated by the caller and shared by the users' calls;
+    ``kernels/ska_score_rr_writer_row.cpp``): the same words where written, the other rows never."""
     hi, sq, d = int(q.shape[1]), int(q.shape[2]), int(q.shape[3])
     t = int(k.shape[2])
     assert q.dtype == ttnn.bfloat16 and w.dtype == ttnn.bfloat16, (q.dtype, w.dtype)
@@ -202,9 +209,13 @@ def score_rr(q, k, w, chunk_start_idx: int, cache_batch_idx: int, kv_len_tensor,
         + [0, 0, 0, 0] + ta(q)
         + [0] + ta(q)
     )
-    out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape([1, g, sq, t]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, q.memory_config()
-    )
+    if row is None:
+        out = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, g, sq, t]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, q.memory_config()
+        )
+    else:
+        assert out is not None and tuple(out.shape)[3] == t and 0 <= row < int(out.shape[2]) and row < sq, (row, tuple(out.shape))
+        assert out.dtype == ttnn.bfloat16 and out.layout == ttnn.ROW_MAJOR_LAYOUT
     writer_ct = common + [0, t * 2, 0, 1, 1, 1] + ta(out) + [1, cb_mw]
     compute_ct = common + [8, qk_batch_heads, qk_col_batch, 1, 0, 0, 0, 0, 1, 1, 1, 1, cb_md]
     named = [
@@ -235,9 +246,9 @@ def score_rr(q, k, w, chunk_start_idx: int, cache_batch_idx: int, kv_len_tensor,
                     config=ttnn.ReaderConfigDescriptor(),
                 ),
                 ttnn.KernelDescriptor(
-                    kernel_source=_RR + "writer.cpp", core_ranges=cores, compile_time_args=writer_ct,
-                    named_compile_time_args=named, runtime_args=ident,
-                    common_runtime_args=[out.buffer_address(), tt_, chunk_t, 0, 0],
+                    kernel_source=_RR + ("writer.cpp" if row is None else "writer_row.cpp"), core_ranges=cores,
+                    compile_time_args=writer_ct, named_compile_time_args=named, runtime_args=ident,
+                    common_runtime_args=[out.buffer_address(), tt_, chunk_t, 0, 0] + ([] if row is None else [row, row]),
                     config=ttnn.WriterConfigDescriptor(),
                 ),
                 ttnn.KernelDescriptor(

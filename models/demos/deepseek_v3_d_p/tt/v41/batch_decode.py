@@ -55,6 +55,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.indexer import (
     DecodePins,
     TtV41Indexer,
 )
+from models.demos.deepseek_v3_d_p.tt.v41 import indexer_kernels as _ik  # V41_IXL
 from models.demos.deepseek_v3_d_p.tt.v41.indexer_kernels import range_scores
 from models.demos.deepseek_v3_d_p.tt.v41.layout import TP_AXIS
 from models.demos.deepseek_v3_d_p.tt.v41.moe import TtV41Moe
@@ -138,15 +139,20 @@ def select_source_users(
     users = len(scores)
     width = scores[0].shape[3]
     assert not live_only or bounded, "irows: the unmasked (imask) selection only; the mask is 32 rows"
-    rows = [ttnn.slice(score, [0, 0, u, 0], [1, 1, u + 1, width]) for u, score in enumerate(scores)]
-    if users < ROWS and not live_only:
-        rows.append(ttnn.slice(scores[-1], [0, 0, users, 0], [1, 1, ROWS, width]))
-    for score in scores:
-        ttnn.deallocate(score)
-    score = ttnn.concat(rows, dim=2) if len(rows) > 1 else rows[0]
-    if len(rows) > 1:
-        for r in rows:
-            ttnn.deallocate(r)
+    if all(s is scores[0] for s in scores) and int(scores[0].shape[2]) == users and live_only:
+        # V41_IXL=row: score_rr wrote row u of one [users, W] score for
+        # every user, which is the score the slices and the concat below build
+        score = scores[0]
+    else:
+        rows = [ttnn.slice(score, [0, 0, u, 0], [1, 1, u + 1, width]) for u, score in enumerate(scores)]
+        if users < ROWS and not live_only:
+            rows.append(ttnn.slice(scores[-1], [0, 0, users, 0], [1, 1, ROWS, width]))
+        for score in scores:
+            ttnn.deallocate(score)
+        score = ttnn.concat(rows, dim=2) if len(rows) > 1 else rows[0]
+        if len(rows) > 1:
+            for r in rows:
+                ttnn.deallocate(r)
     if bounded:
         # V41_SK_ATTN=...,imask: no additive mask; the selection's
         # kernels bound each row at its pin instead (segment_max's bound, gather_runs' per-row pins), the masked
@@ -173,9 +179,16 @@ _SKA_ISCORE_SEEN: set = set()  # V41_SK_ATTN=...,iscore: said once a source
 _SKA_IMASK_SEEN: set = set()  # V41_SK_ATTN=...,imask: said once a source
 _SKA_IROWS_SEEN: set = set()  # V41_SK_ATTN=...,irows: said once a source
 _SKA_KVW_SEEN: set = set()  # V41_SK_ATTN=...,kvw: said once a layer
+_IXL_CAND_SEEN: set = set()  # V41_IXL=cand: said once a source
+_ixl_index_checked = [0]  # V41_IXL_CHECK: _index calls checked
 
 
-def _ska_score(q, k, w, cap: int, u: int, config, bounded_score: dict, source: int):
+def _ska_rr_ok(q, k, bounded_score: dict) -> bool:
+    """Whether ``_ska_score`` takes ``score_rr`` (``iscore`` with a bound on bf16 / bfp8 keys)."""
+    return "iscore" in SK_ATTN and bool(bounded_score) and q.dtype == ttnn.bfloat16 and k.dtype in (ttnn.bfloat16, ttnn.bfloat8_b)
+
+
+def _ska_score(q, k, w, cap: int, u: int, config, bounded_score: dict, source: int, out=None, row=None):
     """``indexer_score_dsa`` as ``_index`` calls it; with ``V41_SK_ATTN=...,iscore`` and a bound
     the same program with its k units dealt round-robin over the cores
     (``ska_index.score_rr``), every written score bit-identical."""
@@ -184,7 +197,10 @@ def _ska_score(q, k, w, cap: int, u: int, config, bounded_score: dict, source: i
             _SKA_ISCORE_SEEN.add(source)
             print(f"V41_SK_ATTN iscore source {source}: the bounded score dealt round-robin")
         kc = min(256, cap + 32)
-        return score_rr(q, k, w, cap, u, bounded_score["kv_len_tensor"], bounded_score["kv_len_offset"], kc)
+        return score_rr(
+            q, k, w, cap, u, bounded_score["kv_len_tensor"], bounded_score["kv_len_offset"], kc, out=out, row=row
+        )
+    assert row is None, "V41_IXL=row needs score_rr"
     return ttnn.experimental.indexer_score_dsa(
         q, k, w, chunk_start_idx=cap, seq_shard_axes=[], program_config=config, cache_batch_idx=u, **bounded_score
     )
@@ -1543,6 +1559,42 @@ class TtV41BatchDecoder(TtV41Decoder):
         return ttnn.rms_norm(ttnn.typecast(pooled, ttnn.bfloat16), weight=compressor.norm, epsilon=compressor.eps)
 
     def _index(self, indexer: TtV41Indexer, x, qr, source: int, masks, candidates: dict | None):
+        """``_index_body``; with ``V41_IXL`` words beyond ``gather`` and ``V41_IXL_CHECK=<n>``, the first n calls
+        (eager steps, before any capture) also run it with ``V41_IXL`` emptied and compare the two selections and
+        published ids word for word."""
+        out = self._index_body(indexer, x, qr, source, masks, candidates)
+        if _ixl_index_checked[0] >= _ik.IXL_CHECK or not (_ik.IXL - {"gather"}):
+            return out
+        _ixl_index_checked[0] += 1
+        from loguru import logger
+
+        words = lambda a, b: [  # noqa: E731
+            int((ttnn.to_torch(da).contiguous().view(-1) != ttnn.to_torch(db).contiguous().view(-1)).sum())
+            for da, db in zip(ttnn.get_device_tensors(a), ttnn.get_device_tensors(b))
+        ]
+        saved = _ik.IXL
+        _ik.IXL = frozenset()
+        try:
+            ref = self._index_body(indexer, x, qr, source, masks, candidates)
+        finally:
+            _ik.IXL = saved
+        topk_w = words(out[0], ref[0])
+        pub_w = []
+        if out[1] is not None and ref[1] is not None:
+            seen = set()
+            for u in sorted(out[1]):
+                a, b = out[1][u].ids, ref[1][u].ids
+                if a is None or b is None or id(a) in seen:
+                    continue
+                seen.add(id(a))
+                pub_w.append(words(a, b))
+        logger.info(
+            f"V41_IXL index check {_ixl_index_checked[0]} source {source} (V41_IXL {sorted(saved)}): top-k "
+            f"{tuple(out[0].shape)} words differing per chip {topk_w}; published ids words differing {pub_w}"
+        )
+        return out
+
+    def _index_body(self, indexer: TtV41Indexer, x, qr, source: int, masks, candidates: dict | None):
         """The indexer of every slot's user over its index keys -> (top-k rows ``[1, 1, ROWS, INDEX_TOPK]`` uint32
         row-major, row u slot u's selection (the pad rows all sentinels); the candidate source's published
         ``CandidateBlocks`` per user, else None). The selection is the prefill's (``TtV41Indexer.select``) with the
@@ -1568,6 +1620,26 @@ class TtV41BatchDecoder(TtV41Decoder):
             blocks_of is not None and candidates is not None and any(c.ids is not None for c in candidates.values())
         )
         single = self.single_query
+        if (
+            "cand" in _ik.IXL
+            and CANDIDATE_BATCH
+            and in_blocks
+            and not single
+            and all(candidates[u] is candidates[0] and candidates[u].ids is not None for u in range(self.users))
+            and int(candidates[0].ids.shape[2]) >= self.users
+            and q.layout == ttnn.TILE_LAYOUT
+            and q.dtype == ttnn.bfloat16
+            and not q.memory_config().is_sharded()
+        ):
+            # V41_IXL=cand: the batched candidate selection below with each
+            # user's rows addressed in place (no per-user copies), the tile's pad rows written by the id map
+            if source not in _IXL_CAND_SEEN:
+                _IXL_CAND_SEEN.add(source)
+                print(f"V41_IXL cand source {source}: {self.users} users' candidate rows in place")
+            topk = indexer.select_users_rows(
+                q, w, blocks_of, pins.newest, candidates[0].ids, self.users, cap + 32, cfg.INDEX_TOPK, ROWS
+            )
+            return topk, published
         q_rm, w_rm = indexer.decode_query(q, w) if in_blocks or single else (None, None)
         batched = None
         if (
@@ -1604,12 +1676,21 @@ class TtV41BatchDecoder(TtV41Decoder):
             # shapes as a per-user call, every one of them row by row: row u of the selection and of the published
             # ids is the per-user call's row u, bit for bit
             scores = []
+            # V41_IXL=row: every user's row into one [users, W] score
+            shared = None
+            if (
+                "row" in _ik.IXL and bound and score_bound and "imask" in SK_ATTN and "irows" in SK_ATTN
+                and _ska_rr_ok(q, k, {"b": 1})
+            ):
+                shared = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape([1, 1, self.users, cap + 32]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, q.device(),
+                    q.memory_config(),
+                )
             for u in range(self.users):
                 length = ttnn.slice(pins.newest, [0, 0, 0, u], [1, 1, 1, u + 1]) if bound else None
                 bounded_score = {"kv_len_tensor": length, "kv_len_offset": 1} if score_bound else {}
-                scores.append(
-                    _ska_score(q, k, w, cap, u, config, bounded_score, source)
-                )
+                sc = _ska_score(q, k, w, cap, u, config, bounded_score, source, out=shared, row=None if shared is None else u)
+                scores.append(sc if shared is None else shared)
             imask = "imask" in SK_ATTN and score_bound
             if imask and source not in _SKA_IMASK_SEEN:
                 _SKA_IMASK_SEEN.add(source)
@@ -1634,6 +1715,25 @@ class TtV41BatchDecoder(TtV41Decoder):
         # selections in ONE top-k program (tt/v41/ska_index.py topk_rows): row u of user u's score under user u's
         # bound, each row the per-user call's row u bit for bit by construction
         row_scores, row_lengths = [], []
+        # V41_IXL=row: a dense source's itopk scores write row u of one
+        # [users, W] score (score_rr ``row``), which topk_rows reads at row u as it reads row u of user u's own score
+        row_shared = None
+        if (
+            "row" in _ik.IXL
+            and "itopk" in SK_ATTN
+            and self.index_bound == "all"
+            and self.index_mask == "drop"
+            and not single
+            and not in_blocks
+            and batched is None
+            and not indexer.is_candidate_source
+            and not indexer.uses_candidates
+            and _ska_rr_ok(q, k, {"b": 1})
+        ):
+            row_shared = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, self.users, cap + 32]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, q.device(),
+                q.memory_config(),
+            )
         for u in range(self.users):
             if batched is not None:
                 parts.append(batched[u])
@@ -1680,7 +1780,12 @@ class TtV41BatchDecoder(TtV41Decoder):
             unmasked = score_bound and not in_superblocks and self.index_mask == "drop"
             # every row sees every key (the causal window starts past the slot's rows); the mask then hides the
             # rows past each user's visible count, and the pad tile
-            score = _ska_score(q, k, w, cap, u, config, bounded_score, source)
+            if row_shared is not None:
+                assert unmasked and length is not None, (unmasked, length)
+                _ska_score(q, k, w, cap, u, config, bounded_score, source, out=row_shared, row=u)
+                score = row_shared
+            else:
+                score = _ska_score(q, k, w, cap, u, config, bounded_score, source)
             if not unmasked:
                 mask = masks[cfg.compress_ratio(source)]
                 score = ttnn.to_layout(ttnn.add(ttnn.to_layout(score, ttnn.TILE_LAYOUT), mask), ttnn.ROW_MAJOR_LAYOUT)
@@ -1704,8 +1809,9 @@ class TtV41BatchDecoder(TtV41Decoder):
                 _SKA_ITOPK_SEEN.add(source)
                 print(f"V41_SK_ATTN itopk source {source}: {self.users} users in one top-k program")
             parts.append(topk_rows(row_scores, row_lengths, cfg.INDEX_TOPK, _SKA_INDEX_ORDER))
-            for s in row_scores:
-                ttnn.deallocate(s)
+            for i, s in enumerate(row_scores):
+                if all(s is not t for t in row_scores[:i]):
+                    ttnn.deallocate(s)
         if self.users < ROWS:
             parts.append(self.pad_topk)
         return ttnn.concat(parts, dim=2), published
