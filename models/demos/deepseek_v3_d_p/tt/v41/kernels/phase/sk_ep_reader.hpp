@@ -170,6 +170,9 @@ inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     constexpr uint32_t GS6 = get_compile_time_arg_val(xg_args.next_compile_time_args_offset() + 1);
     constexpr uint32_t GS_EPOCH = get_compile_time_arg_val(xg_args.next_compile_time_args_offset() + 2);
     const uint32_t gE = gsem_epoch(GS_EPOCH);
+    if (sc != nullptr) {
+        sc->gate();  // in a segment every input of this phase is the previous phase's output (the router's counts, indices, region, gathered weights, x), so the release of phase k - 1 first; the connections of phase k open inside the gate. Phase 0 (segment C): the gate is open already
+    }
     constexpr uint32_t GTPC = GROWS / 32;  // index tiles a chip
     static_assert(GROWS % 32 == 0 && GH * 16 <= 32, "the column's live tokens fit one 32-row tile: 16 a chip");
     const uint32_t gidx_addr = get_arg_val<uint32_t>(RT0 + WADDR + 3 * EPC);
