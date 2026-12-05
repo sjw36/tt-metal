@@ -63,6 +63,7 @@ from models.demos.deepseek_v3_d_p.tt.v41 import spec_verify as sv
 from models.demos.deepseek_v3_d_p.tt.v41.batch_decode import TtV41BatchDecoder
 from models.demos.deepseek_v3_d_p.tt.v41.decode import ROWS
 from models.demos.deepseek_v3_d_p.tt.v41.indexer import CandidateBlocks
+from models.demos.deepseek_v3_d_p.tt.v41 import indexer_kernels as _ik  # V41_IXL
 from models.demos.deepseek_v3_d_p.tt.v41.pool import from_bfp8_rows, is_bfp8_rows, to_bfp8_rows
 
 # the source rows a step writes, copied out for the next stage: id(pool.kv[src]) -> (decoder, comp key, buffer)
@@ -556,9 +557,16 @@ class StageDecoder(TtV41BatchDecoder):
             if "cand" in self.inb:
                 # every user's carried list, row u of the in-buffer (slices inside the step: trace-safe)
                 k, ids = C.CANDIDATE_TOPK_BLOCKS, self.inb["cand"]
-                selection["candidates"] = {
-                    u: CandidateBlocks(ttnn.slice(ids, [0, 0, u, 0], [1, 1, u + 1, k])) for u in range(self.users)
-                }
+                if "cand" in _ik.IXL:
+                    # V41_IXL=cand: one list for the tile, row u user u's,
+                    # so the candidate layers here take select_users_rows as stage 2's do (each consumer that reads a
+                    # user's list alone slices row u itself)
+                    shared = CandidateBlocks(ids)
+                    selection["candidates"] = {u: shared for u in range(self.users)}
+                else:
+                    selection["candidates"] = {
+                        u: CandidateBlocks(ttnn.slice(ids, [0, 0, u, 0], [1, 1, u + 1, k])) for u in range(self.users)
+                    }
             elif self.candidates_in is not None:
                 selection["candidates"] = self.candidates_in
         self.stepping = True
