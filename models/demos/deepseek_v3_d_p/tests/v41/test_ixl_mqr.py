@@ -77,8 +77,8 @@ def _chain(pos, table, shift):
     return ttnn.to_layout(_keep_sentinel(ids, pos_t), ttnn.ROW_MAJOR_LAYOUT)
 
 
-class _Ix:
-    """The few TtV41Indexer attributes the two batched selections read."""
+class _Ix(TtV41Indexer):
+    """A TtV41Indexer with only the attributes the two batched selections read (no weights)."""
 
     def __init__(self, sub):
         self.mesh_device, self.config, self.ratio, self.uses_candidates, self._split_consts = sub, C, 1, True, {}
