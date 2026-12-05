@@ -19,6 +19,7 @@ import ttnn
 from models.demos.deepseek_v3_d_p.tests.v41.galaxy_meshes import galaxy_meshes
 from models.demos.deepseek_v3_d_p.tests.v41.test_sk_chain import _trace_us
 from models.demos.deepseek_v3_d_p.tt.v41.expert_replica import ReplicaPlan, replica_route
+from models.demos.deepseek_v3_d_p.tt.v41 import expert_replica as R
 from models.demos.deepseek_v3_d_p.tt.v41.sk_moe import SkTopk, compare_topk
 
 
@@ -108,7 +109,8 @@ def test_sk_topk(mesh_device, device_params):
         result[f"reference_us_{rep}"] = _trace_us(sub, run(lambda: sk.reference(x, pad)), calls, 20)
     # the route (V41_SK_MOE=route): SkTopk with the replica route against moe_grouped_topk, the SP all-gather and
     # replica_route, every output word for word
-    plan = ReplicaPlan(3, "partner12")
+    # the arm from the environment (V41_SKM_REPLICAS names a set file; default partner12)
+    plan = ReplicaPlan(3, R.ARM if R.ARM != "0" else "partner12")
     gm = torch.Generator().manual_seed(11)
     mask_rows = torch.where(torch.rand(tp, plan.EV, generator=gm) < 0.25, torch.arange(plan.EV).repeat(tp, 1), -1)
     dev = lambda t, dt, mapper: ttnn.from_torch(

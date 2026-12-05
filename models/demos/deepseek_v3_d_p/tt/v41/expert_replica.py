@@ -63,6 +63,20 @@ PROFILE_PATH = Path(__file__).with_name("expert_replica_profile.json")
 ARM = os.environ.get("V41_EP_REPLICAS", "0")
 assert ARM in ("0", "any", "partner12"), f"V41_EP_REPLICAS={ARM!r}: 0, any or partner12"
 CACHE_ROOT = Path(os.environ.get("V41_EP_REPLICA_CACHE", "/data2/v41-ttnn-cache-pp4-em"))
+# V41_SKM_REPLICAS=<json>: a replica set from a file in
+# place of the catalog's partner12 (the arm keeps naming partner12; changing the arm is outside models). The file:
+# {"arm": <name>, "cache_root": <dir>, "experts_per_chip": 48, "layers": {layer: {"replicated": [slots], "homes":
+# [second-home chips]}}}, 12 replicas a chip a layer. The arm is then the file's name, the cache root the file's unless
+# V41_EP_REPLICA_CACHE is set. Default off: without it nothing here changes.
+SET_FILE = os.environ.get("V41_SKM_REPLICAS", "")
+SET_ARM = None
+if SET_FILE:
+    _doc = json.loads(Path(SET_FILE).read_text())
+    assert ARM == "partner12", f"V41_SKM_REPLICAS replaces the arm's partner12, not V41_EP_REPLICAS={ARM!r}"
+    SET_ARM = str(_doc["arm"])
+    assert SET_ARM not in ("0", "any", "partner12"), SET_ARM
+    ARM = SET_ARM
+    CACHE_ROOT = Path(os.environ.get("V41_EP_REPLICA_CACHE", _doc["cache_root"]))
 ORDER_SEED = 20261121 + 1000  # replica_plan.py: the permutation of a layer
 NONE = 0xFFFFFFFF
 REPLICAS_PER_CHIP = 12
@@ -90,18 +104,33 @@ def _profile() -> dict:
     return json.loads(PROFILE_PATH.read_text())
 
 
+@lru_cache(maxsize=None)
+def _set_file() -> tuple[dict, str]:
+    """V41_SKM_REPLICAS: the set file and its sha256."""
+    import hashlib
+
+    raw = Path(SET_FILE).read_bytes()
+    return json.loads(raw), hashlib.sha256(raw).hexdigest()
+
+
 class ReplicaPlan:
     """One layer's replicas under an arm: the second home of each replicated slot, the virtual ids and the choice
     program's table. ``chips``, ``epc``: the stage's chips and slots a chip (8, 48)."""
 
     def __init__(self, layer: int, arm: str, chips: int = 8, epc: int = 48):
-        prof = _profile()
-        assert prof["experts_per_chip"] == epc, (prof["experts_per_chip"], epc)
-        entry = prof["layers"][str(layer)]
-        slots, homes = {
-            "any": (entry["replicated"], entry["any"]),
-            "partner12": (entry["replicated12"], entry["partner12"]),
-        }[arm]
+        if SET_ARM is not None and arm == SET_ARM:  # V41_SKM_REPLICAS
+            doc = _set_file()[0]
+            assert doc["experts_per_chip"] == epc, (doc["experts_per_chip"], epc)
+            entry = doc["layers"][str(layer)]
+            slots, homes = entry["replicated"], entry["homes"]
+        else:
+            prof = _profile()
+            assert prof["experts_per_chip"] == epc, (prof["experts_per_chip"], epc)
+            entry = prof["layers"][str(layer)]
+            slots, homes = {
+                "any": (entry["replicated"], entry["any"]),
+                "partner12": (entry["replicated12"], entry["partner12"]),
+            }[arm]
         self.layer, self.arm, self.chips, self.epc = layer, arm, chips, epc
         self.E = chips * epc
         self.epcv = epc + REPLICAS_PER_CHIP
@@ -365,6 +394,19 @@ def replica_weights(mesh_device, plan: ReplicaPlan, src_root: Path, dtype=ttnn.b
     its weights: replica i's shard on chip d is the source cache's shard of slot ``plan.on_chip[d][i]``, copied (no
     conversion). Kept in, and read back from, :func:`_cache_dir`."""
     rows, cols = tuple(mesh_device.shape)
+    out: tuple[list, list, list] = ([], [], [])
+    for _, w, host in replica_host_tensors(plan, src_root, rows, cols, dtype):
+        host = ttnn.squeeze(ttnn.squeeze(host, dim=0), dim=0)
+        mc = routed_expert_weight_memory_config(mesh_device, int(host.shape[-1]), dram_nd_sharded=True)
+        out[("gate", "up", "down").index(w)].append(ttnn.to_device(host, mesh_device, memory_config=mc))
+    return out
+
+
+def replica_host_tensors(plan: ReplicaPlan, src_root: Path, rows: int, cols: int, dtype=ttnn.bfloat4_b):
+    """Yield ``(i, weight, host tensor)`` for replica i = 0..11 of ``plan``'s layer, gate / up / down in that order:
+    read from :func:`_cache_dir`, or built from the source cache's shards (copied, no conversion) and written there
+    first. Host only, but ``ttnn.load_tensor`` opens the cluster, so it runs through the queue. The code that was
+    inline in :func:`replica_weights`, unchanged (shared with :func:`build_cache`)."""
     assert rows * cols == plan.chips, (rows, cols, plan.chips)
     dname = {ttnn.bfloat4_b: "BFLOAT4_B", ttnn.bfloat8_b: "BFLOAT8_B"}[dtype]
     dst = _cache_dir(src_root, plan.arm)
@@ -373,10 +415,9 @@ def replica_weights(mesh_device, plan: ReplicaPlan, src_root: Path, dtype=ttnn.b
     def mesh_index(d: int) -> int:  # the row-major shard index of stage chip d = column * rows + SP row
         return (d % rows) * cols + d // rows
 
-    out: tuple[list, list, list] = ([], [], [])
     loaded: dict[tuple[int, str], list] = {}
     for i in range(REPLICAS_PER_CHIP):
-        for w, lst in zip(("gate", "up", "down"), out, strict=True):
+        for w in ("gate", "up", "down"):
             name = dst / f"layer_{plan.layer}.replica_{plan.epc + i}_{w}_dtype_{dname}_layout_TILE.tensorbin"
             if name.exists():
                 host = ttnn.load_tensor(str(name))
@@ -394,10 +435,19 @@ def replica_weights(mesh_device, plan: ReplicaPlan, src_root: Path, dtype=ttnn.b
                     parts[mesh_index(d)] = loaded[key][mesh_index(s // plan.epc)]
                 host = ttnn.from_host_shards(parts, ttnn.MeshShape(rows, cols))
                 ttnn.dump_tensor(str(name), host)
-            host = ttnn.squeeze(ttnn.squeeze(host, dim=0), dim=0)
-            mc = routed_expert_weight_memory_config(mesh_device, int(host.shape[-1]), dram_nd_sharded=True)
-            lst.append(ttnn.to_device(host, mesh_device, memory_config=mc))
-    return out
+            yield i, w, host
+
+
+def build_cache(arm: str, src_root: Path, layers, rows: int = 2, cols: int = 4, dtype=ttnn.bfloat4_b) -> int:
+    """Write ``arm``'s replica files for ``layers`` to :func:`_cache_dir` without a device:
+    the files :func:`replica_weights` would write on first use, the same bytes. Returns the files present."""
+    n = 0
+    for layer in layers:
+        plan = ReplicaPlan(layer, arm, chips=rows * cols)
+        for _ in replica_host_tensors(plan, src_root, rows, cols, dtype):
+            n += 1
+        logger.info(f"build_cache {arm}: layer {layer} done, {n} files")
+    return n
 
 
 def install_replication(
@@ -476,6 +526,8 @@ def install_replication(
                 ttnn.deallocate(t)
         ttnn.deallocate(warm)
     v41_moe.moe = new
+    if SET_ARM is not None and arm == SET_ARM:
+        logger.info(f"V41_SKM_REPLICAS: layer {layer}, set {SET_FILE} (sha256 {_set_file()[1]}), arm {arm}")
     logger.info(
         f"V41_EP_REPLICAS={arm}: layer {layer}, {plan.E} slots -> {EV} virtual experts ({epcv} a chip), dispatch "
         f"buffer {disp.max_dispatch_buffer_token_size} -> {buf_v} rows, cache {_cache_dir(src_root, arm)}, "
