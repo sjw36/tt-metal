@@ -41,7 +41,10 @@ _SEGMAX_SPLIT_SEEN: set = set()  # said once a shape
 # only, into row u of one score (ska_index.score_rr ``row``). Read through this module (``indexer_kernels.IXL``) at
 # call time: V41_IXL_CHECK runs each switched _index once with it emptied as the reference.
 IXL = frozenset(p for p in os.environ.get("V41_IXL", "").split(",") if p)
-assert IXL <= {"gather", "idmap", "cand", "row"}, IXL
+# ``wred``: the index query's head weights' all-reduce (a 32 x 32 tile, which reduce_scatter_minimal_async
+# takes through its 20-program composite) as the composite's own native collectives around two layout programs
+# (w_tiles; indexer.py w_all_reduce).
+assert IXL <= {"gather", "idmap", "cand", "row", "wred"}, IXL
 IXL_CHECK = int(os.environ.get("V41_IXL_CHECK", "0") or 0)
 _IXL_SEEN: set = set()  # said once a shape
 _ixl_checked = [0]
@@ -342,6 +345,36 @@ def id_map(pos, table, shift: int, rows_out: int | None = None, fill: int = SENT
         )
     cbs = [_cb(risc, scratch, cores, page=scratch) for risc in (0, 1)]
     return ttnn.generic_op([pos, table, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+
+
+def w_tiles(t, mode: int, parts: int = 4):
+    """``V41_IXL=wred``: bf16 TILE, DRAM. ``mode`` 0: [1, 1, 32, 32] ->
+    [1, 1, 32, 32 * parts], tile k holding columns 8k .. 8k + 7 at its columns 0 .. 7, zeros elsewhere (the reduce-
+    scatter composite's split, pad and concat); ``mode`` 1: [1, 1, 32, 32 * parts] -> [1, 1, 32, 32], columns 8k ..
+    8k + 7 from tile k's columns 0 .. 7 (its slice and all-gather). One core (kernels/ixl_wtiles.cpp)."""
+    assert t.layout == ttnn.TILE_LAYOUT and t.dtype == ttnn.bfloat16 and not t.memory_config().is_sharded(), t
+    width = 32 * parts if mode == 0 else 32
+    assert tuple(t.shape)[2:] == (32, 32 if mode == 0 else 32 * parts), tuple(t.shape)
+    device = t.device()
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, 32, width]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+    )
+    coords, cores = _cores(device, 1)
+    args = ttnn.RuntimeArgs()
+    args[coords[0][0]][coords[0][1]] = [t.buffer_address(), out.buffer_address()]
+    kernel = ttnn.KernelDescriptor(
+        kernel_source=f"{_KERNEL_DIR}/ixl_wtiles.cpp",
+        core_ranges=cores,
+        compile_time_args=[0, mode, parts]
+        + ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        + ttnn.TensorAccessorArgs(out).get_compile_time_args(),
+        runtime_args=args,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    scratch = 64 + 2 * parts * _TILE_BYTES
+    return ttnn.generic_op(
+        [t, out], ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=[_cb(0, scratch, cores, page=scratch)])
+    )
 
 
 def q_rows(q, users: int):

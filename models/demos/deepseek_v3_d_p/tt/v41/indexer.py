@@ -321,6 +321,33 @@ class TtV41Indexer(LightweightModule):
             ), "candidates are ratio-1 rows"
             assert SUPERBLOCK % config.CANDIDATE_BLOCK_SIZE == 0
 
+    def w_all_reduce(self, w):
+        """``V41_IXL=wred``: ``self.ccl.tp_all_reduce(w)`` for the decode
+        tile's head weights ([1, 1, 32, 32] bf16 TILE partial sums over TP), whose reduce-scatter takes ttnn's
+        composite path (``composite_common::composite_reduce_scatter``: the 8-column blocks padded to tiles, the native
+        ``reduce_scatter``, a slice; then the all-gather's composite). Here the same native ``reduce_scatter`` (the
+        composite's arguments: the scatter dim, TP's cluster axis, its links and usable 1-D topology, the default
+        compute config) between ``w_tiles``' pad and pick, and the native all-gather of the padded tiles: the sums
+        are the composite's, the rest data movement, so bit-identical by construction (the probe checks it)."""
+        tp = self.ccl.tp
+        if tp == 1:
+            return w
+        padded = _ik.w_tiles(w, 0, tp)
+        rs = ttnn.reduce_scatter(
+            padded,
+            3,
+            cluster_axis=1,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            num_links=self.ccl.num_links,
+            topology=self.ccl.tp_topology,
+        )
+        ttnn.deallocate(padded)
+        gathered = self.ccl.tp_all_gather(rs, dim=3)
+        ttnn.deallocate(rs)
+        out = _ik.w_tiles(gathered, 1, tp)
+        ttnn.deallocate(gathered)
+        return out
+
     def _query_shard(self, t):
         """[1, *, S/sp, W] replicated across TP -> this chip's contiguous quarter of the SP shard."""
         return ttnn.mesh_partition(t, dim=2, cluster_axis=1) if self.tp > 1 else t

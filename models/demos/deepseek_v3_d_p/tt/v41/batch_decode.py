@@ -1611,7 +1611,10 @@ class TtV41BatchDecoder(TtV41Decoder):
             q, num_heads=indexer.heads, num_kv_heads=0, transpose_k_heads=False
         )
         q = indexer.qdq(indexer.rope(q, cos, sin))
-        w = indexer.ccl.tp_all_reduce(ttnn.linear(x, indexer.weights_proj))
+        if "wred" in _ik.IXL:
+            w = indexer.w_all_reduce(ttnn.linear(x, indexer.weights_proj))
+        else:
+            w = indexer.ccl.tp_all_reduce(ttnn.linear(x, indexer.weights_proj))
         k = pool.index_k[source]  # [users, 1, cap + 32, idim], tiled by every write: no conversion of the history
         config = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=min(256, cap + 32), head_group_size=0)
         parts, published = [], {} if indexer.is_candidate_source else None
