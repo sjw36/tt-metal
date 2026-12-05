@@ -46,7 +46,10 @@ IXL = frozenset(p for p in os.environ.get("V41_IXL", "").split(",") if p)
 # (w_tiles; indexer.py w_all_reduce).
 # ``sq`` (the regrouped-sums class): the dense sources' bounded score of user
 # u computed for user u's query alone, its 32 heads as the Q tile's rows (sq_scores), in place of score_rr's 32 rows.
-assert IXL <= {"gather", "idmap", "cand", "row", "wred", "sq"}, IXL
+# ``topk`` (with ``sq``; the reordered class): the dense sources' bounded top-512 in two stages over the grid
+# (sq_topk) in place of itopk's one top-k program, a row a core.
+assert IXL <= {"gather", "idmap", "cand", "row", "wred", "sq", "topk"}, IXL
+assert "topk" not in IXL or "sq" in IXL, "V41_IXL=topk needs sq (it splits sq's score)"
 IXL_CHECK = int(os.environ.get("V41_IXL_CHECK", "0") or 0)
 _IXL_SEEN: set = set()  # said once a shape
 _ixl_checked = [0]
@@ -379,7 +382,7 @@ def w_tiles(t, mode: int, parts: int = 4):
     )
 
 
-def sq_scores(q_rm, w_rm, k, newest, users: int, parts: int | None = None):
+def sq_scores(q_rm, w_rm, k, newest, users: int, parts: int | None = None, split: tuple | None = None):
     """``V41_IXL=sq``: each user's bounded dense index score of its own
     query -> bf16 row-major [1, 1, users, T]: row u is ``score_rr(q, k, w, ..., cache_batch_idx=u, kv_len = newest[u]
     + 1)``'s row u in candscore_compute.cpp's arithmetic (per head relu(q . k) rounded to bf16, the heads summed by
@@ -401,9 +404,16 @@ def sq_scores(q_rm, w_rm, k, newest, users: int, parts: int | None = None):
     parts = parts or (grid.x * grid.y) // users
     units = [(u, j) for u in range(users) for j in range(parts)]
     coords, cores = _cores(device, len(units))
-    out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape([1, 1, users, t_len]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
-    )
+    if split is None:
+        out = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, users, t_len]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+        )
+    else:  # V41_IXL=topk: (sub-rows a user, key tiles a sub-row): the split layout, -inf past the bound
+        sp, wpt = split
+        out = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, users * sp, wpt * 32]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, device,
+            ttnn.DRAM_MEMORY_CONFIG,
+        )
     r_args, w_args, c_args = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for (cx, cy), (u, j) in zip(coords, units):
         r_args[cx][cy] = [q_rm.buffer_address(), w_rm.buffer_address(), k.buffer_address(), newest.buffer_address(),
@@ -424,9 +434,10 @@ def sq_scores(q_rm, w_rm, k, newest, users: int, parts: int | None = None):
             config=ttnn.ReaderConfigDescriptor(),
         ),
         ttnn.KernelDescriptor(
-            kernel_source=f"{_KERNEL_DIR}/ixl_sq_writer.cpp",
+            kernel_source=f"{_KERNEL_DIR}/{'ixl_sq_writer.cpp' if split is None else 'ixl_sqt_writer.cpp'}",
             core_ranges=cores,
             compile_time_args=[16, 8, tt_, pin_rows]
+            + ([] if split is None else list(split))
             + ttnn.TensorAccessorArgs(out).get_compile_time_args()
             + ttnn.TensorAccessorArgs(newest).get_compile_time_args(),
             runtime_args=w_args,
@@ -457,6 +468,74 @@ def sq_scores(q_rm, w_rm, k, newest, users: int, parts: int | None = None):
     return ttnn.generic_op(
         [q_rm, w_rm, k, newest, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     )
+
+
+def _sqt_merge(mode: int, a, b, out, newest, rows: int, users: int, sp: int, k: int, wp: int):
+    device = a.device()
+    if mode == 0:
+        units = [(r, 0, k) for r in range(rows)]
+    else:
+        chunk = 64
+        units = [(r, c, min(c + chunk, k)) for r in range(rows) for c in range(0, k, chunk)]
+    coords, cores = _cores(device, -(-len(units) // 2))
+    units += [(0, 0, 0)] * (2 * len(coords) - len(units))
+    accessors = (
+        ttnn.TensorAccessorArgs(a).get_compile_time_args()
+        + ttnn.TensorAccessorArgs(b).get_compile_time_args()
+        + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+        + ttnn.TensorAccessorArgs(newest).get_compile_time_args()
+    )
+    scratch = 64 + (_round_up(wp * 2, 64) + k * 4 + k * 2 if mode == 0 else 128 + k * 4 + sp * k * 4 + k * 4)
+    kernels = []
+    for risc, config in enumerate((ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())):
+        args = ttnn.RuntimeArgs()
+        for c, (cx, cy) in enumerate(coords):
+            row, c0, c1 = units[2 * c + risc]
+            args[cx][cy] = [a.buffer_address(), b.buffer_address(), out.buffer_address(), newest.buffer_address(),
+                            row, c0, c1, users]
+        kernels.append(
+            ttnn.KernelDescriptor(
+                kernel_source=f"{_KERNEL_DIR}/ixl_sqt_merge.cpp",
+                core_ranges=cores,
+                compile_time_args=[risc, mode, sp, k, wp] + accessors,
+                runtime_args=args,
+                config=config,
+            )
+        )
+    cbs = [_cb(risc, scratch, cores, page=scratch) for risc in (0, 1)]
+    return ttnn.generic_op([a, b, newest, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+
+
+def sq_topk(q_rm, w_rm, k, newest, users: int, k_top: int, rows_out: int, sub_rows: int = 30):
+    """``V41_IXL=topk`` (with ``sq``): each user's bounded top-``k_top`` of
+    its one-row score (``sq_scores``) in two stages over the grid, in place of itopk's ``topk_rows`` (a row a core,
+    ~265 us at 64K): the score is written as ``sub_rows`` sub-rows a user with -inf past the bound
+    (kernels/ixl_sqt_writer.cpp); each sub-row's unbounded top-``k_top`` (one top-k program, a sub-row a core); the
+    picks' scores gathered into one row of ``sub_rows * k_top`` candidates a user (kernels/ixl_sqt_merge.cpp, mode 0);
+    their top-``k_top``; and the picks mapped back to the user's key ids, past-the-bound picks the sentinel, the rows
+    past the users the sentinel (mode 1) -> uint32 row-major [1, 1, rows_out, k_top]. The same set as the bounded
+    top-k but for ties at its last place; another order (the second stage's): the reordered class."""
+    tt_ = int(k.shape[2]) // 32
+    wpt = -(-tt_ // sub_rows)
+    wp = wpt * 32
+    assert wp >= k_top, (wp, k_top)
+    split = sq_scores(q_rm, w_rm, k, newest, users, split=(sub_rows, wpt))
+    idx1 = ttnn.experimental.topk_large_indices(split, k=k_top)
+    device = split.device()
+    vals = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, users, sub_rows * k_top]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+    )
+    _sqt_merge(0, split, idx1, vals, newest, users * sub_rows, users, sub_rows, k_top, wp)
+    ttnn.deallocate(split)
+    pos2 = ttnn.experimental.topk_large_indices(vals, k=k_top)
+    ttnn.deallocate(vals)
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, rows_out, k_top]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+    )
+    _sqt_merge(1, pos2, idx1, out, newest, rows_out, users, sub_rows, k_top, wp)
+    ttnn.deallocate(pos2)
+    ttnn.deallocate(idx1)
+    return out
 
 
 def q_rows(q, users: int):

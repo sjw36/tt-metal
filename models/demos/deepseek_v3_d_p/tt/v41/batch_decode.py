@@ -1741,6 +1741,13 @@ class TtV41BatchDecoder(TtV41Decoder):
                 print(f"V41_IXL sq source {source}: {self.users} users' one-row scores")
             q_rm = _ik.q_rows(q, self.users)
             w_rm = ttnn.to_layout(w, ttnn.ROW_MAJOR_LAYOUT)
+            if "topk" in _ik.IXL:
+                # V41_IXL=topk (the reordered class): the bounded top-512 in
+                # two stages over the grid, the tile's pad rows written as the sentinel
+                topk = _ik.sq_topk(q_rm, w_rm, k, pins.newest, self.users, cfg.INDEX_TOPK, ROWS)
+                ttnn.deallocate(q_rm)
+                ttnn.deallocate(w_rm)
+                return topk, published
             sc = _ik.sq_scores(q_rm, w_rm, k, pins.newest, self.users)
             ttnn.deallocate(q_rm)
             ttnn.deallocate(w_rm)
