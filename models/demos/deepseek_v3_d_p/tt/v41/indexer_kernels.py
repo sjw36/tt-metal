@@ -31,6 +31,15 @@ GATHER_MAX_SEGMENTS = 64  # gather_runs.cpp MAX_SEGS
 # grid splits each row's chunks over several cores (each output from its own chunk, as before: bit for bit)
 SEGMAX_SPLIT = "isplit" in os.environ.get("V41_SK_ATTN", "").split(",")
 _SEGMAX_SPLIT_SEEN: set = set()  # said once a shape
+# V41_IXL: the index
+# layers' levers, default off. ``gather``: a decode gather_runs (at most 32 rows) writes its output from many cores
+# (gather_runs_grid), bit for bit gather_runs' output. ``V41_IXL_CHECK=<n>``: the first n
+# such calls (eager steps, before any capture) also run gather_runs and compare the two outputs word for word.
+IXL = frozenset(p for p in os.environ.get("V41_IXL", "").split(",") if p)
+assert IXL <= {"gather"}, IXL
+IXL_CHECK = int(os.environ.get("V41_IXL_CHECK", "0") or 0)
+_IXL_SEEN: set = set()  # said once a shape
+_ixl_checked = [0]
 
 
 def _round_up(x: int, m: int) -> int:
@@ -187,6 +196,103 @@ def gather_runs(x, ids, run: int, pin=None, pin_base: int = 0):
     assert run in (8, 32)
     _check_row_major(x, ttnn.bfloat16, "gather_runs input")
     _check_row_major(ids, ttnn.uint32, "gather_runs ids")
+    rows, width, k = x.shape[2], x.shape[3], ids.shape[3]
+    if "gather" in IXL and rows <= 32:
+        out = gather_runs_grid(x, ids, run, pin, pin_base)
+        if _ixl_checked[0] < IXL_CHECK:
+            _ixl_checked[0] += 1
+            _ixl_check(out, _gather_runs_rows(x, ids, run, pin, pin_base), (rows, width, k, run))
+        return out
+    return _gather_runs_rows(x, ids, run, pin, pin_base)
+
+
+def _ixl_check(out, ref, what) -> None:
+    """V41_IXL_CHECK: ``out`` against ``ref`` word for word on every chip (eager), said in the log."""
+    import torch
+    from loguru import logger
+
+    differ, chips = 0, []
+    for a, b in zip(ttnn.get_device_tensors(out), ttnn.get_device_tensors(ref)):
+        ta = ttnn.to_torch(a).contiguous().view(-1).view(torch.int16)
+        tb = ttnn.to_torch(b).contiguous().view(-1).view(torch.int16)
+        n = int((ta != tb).sum())
+        differ += n
+        chips.append(n)
+    ttnn.deallocate(ref)
+    logger.info(
+        f"V41_IXL gather check {_ixl_checked[0]} (rows, width, k, run) {what}: words differing from gather_runs "
+        f"{differ} (per chip {chips})"
+    )
+
+
+def gather_runs_grid(x, ids, run: int, pin=None, pin_base: int = 0):
+    """``gather_runs``' output from many cores (``V41_IXL=gather``): a
+    RISC-V owns a range of one row's runs, reads each named run straight from DRAM into its output slot and writes the
+    range once (``kernels/gather_runs_grid.cpp``), with gather_runs' -inf and bound rules; every output word is
+    gather_runs' (data movement only: bit-identical by construction). gather_runs gives a whole row to one RISC-V,
+    ~400 us a row at the candidate source's K = 2048 superblock runs."""
+    rows, width, k = x.shape[2], x.shape[3], ids.shape[3]
+    assert ids.shape[2] == rows and width % 32 == 0
+    per_row = pin is not None and _pin_rows(pin, rows) != 0
+    assert not per_row or (pin_base == 0 and pin.shape[3] <= 32), (tuple(pin.shape), pin_base)
+    mode = 0 if pin is None else (2 if per_row else 1)
+    run_bytes = run * 2
+    device = x.device()
+    grid = device.compute_with_storage_grid_size()
+    risc_units = 2 * grid.x * grid.y
+    # ranges of 16 runs' multiples (64-byte aligned ids and output), as many as the RISC-Vs allow
+    chunk = 16
+    while rows * -(-k // chunk) > risc_units:
+        chunk += 16
+    units = [(r, a, min(a + chunk, k)) for r in range(rows) for a in range(0, k, chunk)]
+    coords, cores = _cores(device, -(-len(units) // 2))
+    units += [(0, 0, 0)] * (2 * len(coords) - len(units))  # idle RISC-Vs
+    if (rows, width, k, run) not in _IXL_SEEN:
+        _IXL_SEEN.add((rows, width, k, run))
+        print(f"V41_IXL gather {rows} x {k} runs of {run} from {rows} x {width}: {len(coords)} cores, {chunk} runs a RISC-V")
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, rows, k * run]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+    )
+    accessors = (
+        ttnn.TensorAccessorArgs(x).get_compile_time_args()
+        + ttnn.TensorAccessorArgs(ids).get_compile_time_args()
+        + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+        + ttnn.TensorAccessorArgs(ids if pin is None else pin).get_compile_time_args()  # unbounded: a placeholder
+    )
+    r64 = lambda b: _round_up(b, 64)  # noqa: E731
+    scratch = 64 + 128 + r64(chunk * 4) + r64(chunk * run_bytes) + (chunk * 64 if run_bytes < 64 else 0)
+    kernels = []
+    for risc, config in enumerate((ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())):
+        args = ttnn.RuntimeArgs()
+        for c, (cx, cy) in enumerate(coords):
+            row, a, b = units[2 * c + risc]
+            args[cx][cy] = [
+                x.buffer_address(),
+                ids.buffer_address(),
+                out.buffer_address(),
+                row,
+                a,
+                b,
+                width // run,
+                0 if pin is None else pin.buffer_address(),
+                pin_base,
+            ]
+        kernels.append(
+            ttnn.KernelDescriptor(
+                kernel_source=f"{_KERNEL_DIR}/gather_runs_grid.cpp",
+                core_ranges=cores,
+                compile_time_args=[risc, run_bytes, k, mode, chunk] + accessors,
+                runtime_args=args,
+                config=config,
+            )
+        )
+    cbs = [_cb(risc, scratch, cores, page=scratch) for risc in (0, 1)]
+    inputs = [x, ids, out] if pin is None else [x, ids, pin, out]  # the output last
+    return ttnn.generic_op(inputs, ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+
+
+def _gather_runs_rows(x, ids, run: int, pin=None, pin_base: int = 0):
+    """``gather_runs`` as it was before ``V41_IXL``: a row a RISC-V (kernels/gather_runs.cpp)."""
     rows, width, k = x.shape[2], x.shape[3], ids.shape[3]
     assert ids.shape[2] == rows and width % 32 == 0
     # V41_SK_ATTN=...,imask: a per-row pin page (the decode tile's
