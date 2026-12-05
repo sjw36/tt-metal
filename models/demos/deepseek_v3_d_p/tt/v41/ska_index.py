@@ -141,6 +141,7 @@ def score_rr(
     ``row`` (``V41_IXL=row``): only row ``row`` of the 32 is written, to row
     ``row`` of ``out`` ([1, 1, U, T] bf16 row-major, allocated by the caller and shared by the users' calls;
     ``kernels/ska_score_rr_writer_row.cpp``): the same words where written, the other rows never."""
+    row_sel = row  # the grid loop below reuses the name ``row``
     hi, sq, d = int(q.shape[1]), int(q.shape[2]), int(q.shape[3])
     t = int(k.shape[2])
     assert q.dtype == ttnn.bfloat16 and w.dtype == ttnn.bfloat16, (q.dtype, w.dtype)
@@ -246,9 +247,9 @@ def score_rr(
                     config=ttnn.ReaderConfigDescriptor(),
                 ),
                 ttnn.KernelDescriptor(
-                    kernel_source=_RR + ("writer.cpp" if row is None else "writer_row.cpp"), core_ranges=cores,
+                    kernel_source=_RR + ("writer.cpp" if row_sel is None else "writer_row.cpp"), core_ranges=cores,
                     compile_time_args=writer_ct, named_compile_time_args=named, runtime_args=ident,
-                    common_runtime_args=[out.buffer_address(), tt_, chunk_t, 0, 0] + ([] if row is None else [row, row]),
+                    common_runtime_args=[out.buffer_address(), tt_, chunk_t, 0, 0] + ([] if row_sel is None else [row_sel, row_sel]),
                     config=ttnn.WriterConfigDescriptor(),
                 ),
                 ttnn.KernelDescriptor(
