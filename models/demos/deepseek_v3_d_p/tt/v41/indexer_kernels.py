@@ -44,7 +44,9 @@ IXL = frozenset(p for p in os.environ.get("V41_IXL", "").split(",") if p)
 # ``wred``: the index query's head weights' all-reduce (a 32 x 32 tile, which reduce_scatter_minimal_async
 # takes through its 20-program composite) as the composite's own native collectives around two layout programs
 # (w_tiles; indexer.py w_all_reduce).
-assert IXL <= {"gather", "idmap", "cand", "row", "wred"}, IXL
+# ``sq`` (the regrouped-sums class): the dense sources' bounded score of user
+# u computed for user u's query alone, its 32 heads as the Q tile's rows (sq_scores), in place of score_rr's 32 rows.
+assert IXL <= {"gather", "idmap", "cand", "row", "wred", "sq"}, IXL
 IXL_CHECK = int(os.environ.get("V41_IXL_CHECK", "0") or 0)
 _IXL_SEEN: set = set()  # said once a shape
 _ixl_checked = [0]
@@ -374,6 +376,86 @@ def w_tiles(t, mode: int, parts: int = 4):
     scratch = 64 + 2 * parts * _TILE_BYTES
     return ttnn.generic_op(
         [t, out], ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=[_cb(0, scratch, cores, page=scratch)])
+    )
+
+
+def sq_scores(q_rm, w_rm, k, newest, users: int, parts: int | None = None):
+    """``V41_IXL=sq``: each user's bounded dense index score of its own
+    query -> bf16 row-major [1, 1, users, T]: row u is ``score_rr(q, k, w, ..., cache_batch_idx=u, kv_len = newest[u]
+    + 1)``'s row u in candscore_compute.cpp's arithmetic (per head relu(q . k) rounded to bf16, the heads summed by
+    W @ S in fp32), the columns of key tiles past the bound not written (kernels/ixl_sq_*.cpp). ``q_rm`` [>= users,
+    32 * 128] and ``w_rm`` [>= users, 32] bf16 row-major (``q_rows``, the untilized head weights), ``k`` the source's
+    index keys bf16 TILE [users, 1, T, 128], ``newest`` the tile's pin page [1, 1, 1, <= 32]. Each user's key tiles
+    are dealt round-robin over ``parts`` cores (default: the grid split evenly over the users). Not bit-identical to
+    score_rr (another accumulation order): the regrouped-sums class."""
+    _check_row_major(q_rm, ttnn.bfloat16, "sq query")
+    _check_row_major(w_rm, ttnn.bfloat16, "sq weights")
+    pin_rows = _pin_rows(newest, users)
+    assert pin_rows and newest.shape[3] <= 32, tuple(newest.shape)
+    assert k.layout == ttnn.TILE_LAYOUT and k.dtype == ttnn.bfloat16 and k.shape[0] >= users and k.shape[3] == 128
+    assert q_rm.shape[3] == 32 * 128 and w_rm.shape[3] == 32 and q_rm.shape[2] >= users and w_rm.shape[2] >= users
+    t_len = int(k.shape[2])
+    assert t_len % 32 == 0
+    device = q_rm.device()
+    grid = device.compute_with_storage_grid_size()
+    parts = parts or (grid.x * grid.y) // users
+    units = [(u, j) for u in range(users) for j in range(parts)]
+    coords, cores = _cores(device, len(units))
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, users, t_len]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+    )
+    r_args, w_args, c_args = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for (cx, cy), (u, j) in zip(coords, units):
+        r_args[cx][cy] = [q_rm.buffer_address(), w_rm.buffer_address(), k.buffer_address(), newest.buffer_address(),
+                          u, j, parts]
+        w_args[cx][cy] = [out.buffer_address(), newest.buffer_address(), u, j, parts]
+        c_args[cx][cy] = []
+    tt_ = t_len // 32
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=f"{_KERNEL_DIR}/ixl_sq_reader.cpp",
+            core_ranges=cores,
+            compile_time_args=[0, 1, 6, 3, tt_, pin_rows]
+            + ttnn.TensorAccessorArgs(q_rm).get_compile_time_args()
+            + ttnn.TensorAccessorArgs(w_rm).get_compile_time_args()
+            + ttnn.TensorAccessorArgs(k).get_compile_time_args()
+            + ttnn.TensorAccessorArgs(newest).get_compile_time_args(),
+            runtime_args=r_args,
+            config=ttnn.ReaderConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=f"{_KERNEL_DIR}/ixl_sq_writer.cpp",
+            core_ranges=cores,
+            compile_time_args=[16, 8, tt_, pin_rows]
+            + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+            + ttnn.TensorAccessorArgs(newest).get_compile_time_args(),
+            runtime_args=w_args,
+            config=ttnn.WriterConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=f"{_KERNEL_DIR}/ixl_sq_compute.cpp",
+            core_ranges=cores,
+            compile_time_args=[],
+            runtime_args=c_args,
+            config=ttnn.ComputeConfigDescriptor(
+                math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+            ),
+        ),
+    ]
+    writer_scratch = 64 + 128 + 8 * 64
+    cbs = [
+        _cb(0, 4 * _TILE_BYTES, cores),  # the user's query rows
+        _cb(1, 2 * _TILE_BYTES, cores),  # head-weight row page (row 0; rows 1-31 zero)
+        _cb(3, 128, cores, dtype=ttnn.uint32, page=128),  # the count mailbox (and the reader's pin page)
+        _cb(4, 4 * _TILE_BYTES, cores),  # Q tiles [heads, dims]
+        _cb(5, _TILE_BYTES, cores),  # W tile
+        _cb(6, 2 * 4 * _TILE_BYTES, cores),  # K tiles [keys, dims], double-buffered
+        _cb(7, 2 * _TILE_BYTES, cores),  # S = relu(Q K^T)
+        _cb(16, 2 * _TILE_BYTES, cores),  # O = W S (row 0)
+        _cb(8, writer_scratch, cores, page=writer_scratch),
+    ]
+    return ttnn.generic_op(
+        [q_rm, w_rm, k, newest, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     )
 
 

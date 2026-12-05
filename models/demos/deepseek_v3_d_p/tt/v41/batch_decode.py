@@ -180,6 +180,7 @@ _SKA_IMASK_SEEN: set = set()  # V41_SK_ATTN=...,imask: said once a source
 _SKA_IROWS_SEEN: set = set()  # V41_SK_ATTN=...,irows: said once a source
 _SKA_KVW_SEEN: set = set()  # V41_SK_ATTN=...,kvw: said once a layer
 _IXL_CAND_SEEN: set = set()  # V41_IXL=cand: said once a source
+_IXL_SQ_SEEN: set = set()  # V41_IXL=sq: said once a source
 _ixl_index_checked = [0]  # V41_IXL_CHECK: _index calls checked
 
 
@@ -1718,6 +1719,37 @@ class TtV41BatchDecoder(TtV41Decoder):
         # selections in ONE top-k program (tt/v41/ska_index.py topk_rows): row u of user u's score under user u's
         # bound, each row the per-user call's row u bit for bit by construction
         row_scores, row_lengths = [], []
+        if (
+            "sq" in _ik.IXL
+            and "itopk" in SK_ATTN
+            and self.index_bound == "all"
+            and self.index_mask == "drop"
+            and not single
+            and not in_blocks
+            and batched is None
+            and not indexer.is_candidate_source
+            and not indexer.uses_candidates
+            and q.layout == ttnn.TILE_LAYOUT
+            and q.dtype == ttnn.bfloat16
+            and k.layout == ttnn.TILE_LAYOUT
+            and k.dtype == ttnn.bfloat16
+        ):
+            # V41_IXL=sq (the regrouped-sums class):
+            # each user's bounded score of its own query alone (sq_scores), then itopk's one top-k program
+            if source not in _IXL_SQ_SEEN:
+                _IXL_SQ_SEEN.add(source)
+                print(f"V41_IXL sq source {source}: {self.users} users' one-row scores")
+            q_rm = _ik.q_rows(q, self.users)
+            w_rm = ttnn.to_layout(w, ttnn.ROW_MAJOR_LAYOUT)
+            sc = _ik.sq_scores(q_rm, w_rm, k, pins.newest, self.users)
+            ttnn.deallocate(q_rm)
+            ttnn.deallocate(w_rm)
+            lengths = [ttnn.slice(pins.newest, [0, 0, 0, u], [1, 1, 1, u + 1]) for u in range(self.users)]
+            parts.append(topk_rows([sc] * self.users, lengths, cfg.INDEX_TOPK, _SKA_INDEX_ORDER))
+            ttnn.deallocate(sc)
+            if self.users < ROWS:
+                parts.append(self.pad_topk)
+            return ttnn.concat(parts, dim=2), published
         # V41_IXL=row: a dense source's itopk scores write row u of one
         # [users, W] score (score_rr ``row``), which topk_rows reads at row u as it reads row u of user u's own score
         row_shared = None
