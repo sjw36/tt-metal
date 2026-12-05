@@ -20,7 +20,7 @@ from models.demos.deepseek_v3_d_p.tests.v41.galaxy_meshes import galaxy_meshes
 from models.demos.deepseek_v3_d_p.tests.v41.test_sk_chain import _trace_us
 from models.demos.deepseek_v3_d_p.tt.v41.expert_replica import ReplicaPlan, replica_route
 from models.demos.deepseek_v3_d_p.tt.v41 import expert_replica as R
-from models.demos.deepseek_v3_d_p.tt.v41.sk_moe import SkTopk, compare_topk
+from models.demos.deepseek_v3_d_p.tt.v41.sk_moe import SK_MOE, SkTopk, compare_topk
 
 
 @pytest.mark.timeout(1800)
@@ -124,6 +124,11 @@ def test_sk_topk(mesh_device, device_params):
     route = SimpleNamespace(fused=True, _mask=mask, _table=table, _plan=plan)
     skr = SkTopk(gate, route=route)
     result["route"] = []
+    # every chip's virtual tiles and pages also against the host's copy of the route
+    # (ReplicaPlan.route_host: the greedy, and with V41_SK_MOE=...,repair the one-move repair), word for word
+    repair = "repair" in SK_MOE
+    result["rankroute"] = int(skr.rankroute)
+    host_bad = 0
     for trial in range(3):
         x = logits(300 + trial)
         w, i, v, pages = skr(x, padding_config=pad)
@@ -133,11 +138,37 @@ def test_sk_topk(mesh_device, device_params):
         )
         rv, *rpages = replica_route(gathered, table, mask, pin, plan.E, plan.EV, plan.epcv, plan.chips, 6, rows)
         words = lambda a, b: sum(int((p != q).sum()) for p, q in zip(chips(a), chips(b)))
+        ic, vc, pc = chips(i), chips(v), [chips(p) for p in pages]
+        rvc, rpc = chips(rv), [chips(p) for p in rpages]
+        hv = hp = gs = 0  # gs: the host's greedy (no repair) against the stock replica_route, the host model's own check
+        for h in range(sp):
+            for c in range(tp):
+                d = h * tp + c
+                ranks = [[[int(e) for e in row] for row in ic[q * tp + c].reshape(rows, 6).tolist()] for q in range(sp)]
+                mrow = [int(m) for m in mask_rows[c].tolist()]
+                mine, *hpages = plan.route_host(ranks, h, mrow, repair=repair)
+                got = [[int(e) & 0xFFFF for e in row] for row in vc[d].reshape(rows, 6).tolist()]
+                hv += sum(int(a != b) for ra, rb in zip(got, mine) for a, b in zip(ra, rb))
+                for pg, hpg in zip(pc, hpages):
+                    gp = [int(e) & 0xFFFFFFFF for e in pg[d].reshape(-1).tolist()][: plan.EV]
+                    hp += sum(int(a != b) for a, b in zip(gp, hpg))
+                moves = plan.moves
+                gmine, *gpages = plan.route_host(ranks, h, mrow, repair=False)
+                sgot = [[int(e) & 0xFFFF for e in row] for row in rvc[d].reshape(rows, 6).tolist()]
+                gs += sum(int(a != b) for ra, rb in zip(sgot, gmine) for a, b in zip(ra, rb))
+                for pg, hpg in zip(rpc, gpages):
+                    gp = [int(e) & 0xFFFFFFFF for e in pg[d].reshape(-1).tolist()][: plan.EV]
+                    gs += sum(int(a != b) for a, b in zip(gp, hpg))
+        host_bad += hv + hp
         entry = {
             "trial": trial,
             "slot_indices_words_differ": words(i, ri),
             "virtual_words_differ": words(v, rv),
             "pages_words_differ": [words(a, b) for a, b in zip(pages, rpages)],
+            "host_virtual_words_differ": hv,
+            "host_pages_words_differ": hp,
+            "host_repair_moves": moves,
+            "host_greedy_vs_stock_words_differ": gs,
             "weights": compare_topk(w, i, rw, ri, real=real),
         }
         result["route"].append(entry)
@@ -173,8 +204,10 @@ def test_sk_topk(mesh_device, device_params):
     for rep in range(2):
         result[f"sk_route_us_{rep}"] = _trace_us(sub, run_route, calls, 20)
         result[f"reference_route_us_{rep}"] = _trace_us(sub, run_ref, calls, 20)
+    result["host_route_words_differ"] = host_bad
     logger.info(f"V41_SK_RESULT {json.dumps(result)}")
     out = os.environ.get("V41_SK_OUT")
     if out:
         json.dump(result, open(out, "w"), indent=1)
     assert bad == 0, bad
+    assert host_bad == 0, host_bad

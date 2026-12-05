@@ -52,7 +52,8 @@ import ttnn
 
 SK_MOE = frozenset(p for p in os.environ.get("V41_SK_MOE", "").split(",") if p)
 assert SK_MOE <= {
-    "tail", "topk", "route", "gate", "shared", "rmout", "ep", "epx", "rank", "fixed", "wgx", "pre", "xs", "homes"
+    "tail", "topk", "route", "gate", "shared", "rmout", "ep", "epx", "rank", "fixed", "wgx", "pre", "xs", "homes",
+    "repair",
 }, SK_MOE
 # V41_SK_MOE=...,homes: fixed's static homes read from V41_SKM_HOMES, a JSON
 # {layer: {slot: 0 | 1}} (1: the second home) fitted on recorded selections, in place of the order's parity
@@ -61,6 +62,11 @@ assert "homes" not in SK_MOE or "fixed" in SK_MOE, "V41_SK_MOE=homes: fixed's ho
 assert ("homes" in SK_MOE) == bool(HOMES), "V41_SK_MOE=homes and V41_SKM_HOMES=<json> go together"
 assert not ({"rank", "fixed"} & SK_MOE) or "route" in SK_MOE, "V41_SK_MOE=rank / fixed is the route's choice"
 assert not {"rank", "fixed"} <= SK_MOE, "V41_SK_MOE: rank or fixed, not both"
+# V41_SK_MOE=...,repair: after the step's greedy choice the
+# out core runs the one-move repair (RANKROUTE 3; expert_replica.ReplicaPlan.choose(repair=True) is its host copy). The
+# per-step choice's refinement: not with rank or fixed, which replace the choice
+assert "repair" not in SK_MOE or ("route" in SK_MOE and not {"rank", "fixed"} & SK_MOE), (
+    "V41_SK_MOE=repair refines the route's per-step choice: with route, without rank / fixed")
 assert "xs" not in SK_MOE or "epx" in SK_MOE, "V41_SK_MOE=xs: the x senders build the epx x row"
 assert "pre" not in SK_MOE or "epx" in SK_MOE, "V41_SK_MOE=pre: the FFN prologue without the placement (epx)"
 assert "wgx" not in SK_MOE or {"rmout", "ep"} <= SK_MOE, "V41_SK_MOE=wgx: the out core's gathered tiles for ep's FFN"
@@ -700,8 +706,13 @@ class SkTopk:
         self.gx = grid.x
         self.fold = fold
         self.rmout = "rmout" in SK_MOE if route is not None else False
-        # 1 the token's own SP rank's home (rank), 2 a home fixed per expert (fixed), 0 the step's choice
-        self.rankroute = (1 if "rank" in SK_MOE else 2 if "fixed" in SK_MOE else 0) if route is not None else 0
+        # 1 the token's own SP rank's home (rank), 2 a home fixed per expert (fixed), 0 the step's choice;
+        # 3 the step's choice and the one-move repair (repair)
+        self.rankroute = (
+            (1 if "rank" in SK_MOE else 2 if "fixed" in SK_MOE else 3 if "repair" in SK_MOE else 0)
+            if route is not None
+            else 0
+        )
         self.wgx = self.rmout and "wgx" in SK_MOE  # the weights' gathered tiles out
         self.rm_out = None
         self.n = self.NC + 32 + 1

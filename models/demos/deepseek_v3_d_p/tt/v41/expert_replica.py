@@ -80,6 +80,7 @@ if SET_FILE:
 ORDER_SEED = 20261121 + 1000  # replica_plan.py: the permutation of a layer
 NONE = 0xFFFFFFFF
 REPLICAS_PER_CHIP = 12
+REPAIR_CAP = 64  # the one-move repair's bound on moves (kernels/phase/sk_topk_dm.hpp's REPAIR_CAP)
 # ``V41_EP_ROUTE_OFFSETS=1`` fuses the routing setup. With replication,
 # :func:`replica_route` (kernels/replica_route.cpp) does the choice, ``masked_bincount`` and ``offset_cumsum`` in one
 # program on the one all-gather of the index tiles, and the MoE's routing setup hands its pages on
@@ -154,8 +155,13 @@ class ReplicaPlan:
         words = self.first_v + self.second_v + self.order
         return torch.tensor([[w if w < 2**31 else w - 2**32 for w in words]], dtype=torch.int32)
 
-    def choose(self, selected: list[int]) -> dict[int, int]:
-        """The device program's choice on the host: slot -> virtual id for the distinct ``selected`` slots."""
+    def choose(self, selected: list[int], repair: bool = False) -> dict[int, int]:
+        """The device program's choice on the host: slot -> virtual id for the distinct ``selected`` slots.
+
+        ``repair`` (V41_SK_MOE=...,repair, RANKROUTE 3): then the one-move
+        repair, as kernels/phase/sk_topk_dm.hpp does it: up to REPAIR_CAP times, m = the largest load over the chips;
+        the first two-homed pick in the order whose chip has load m and whose other home has at most m - 2 moves
+        there; stop when none does. ``self.moves`` is the number of moves made."""
         load = [0] * self.chips
         out = {}
         sel = set(selected)
@@ -163,6 +169,7 @@ class ReplicaPlan:
             if s in sel and self.second_v[s] == NONE:
                 load[s // self.epc] += 1
                 out[s] = self.first_v[s]
+        two = []
         for s in self.order:
             if s in sel and self.second_v[s] != NONE:
                 a, b = self.first_v[s] // self.epcv, self.second_v[s] // self.epcv
@@ -172,7 +179,75 @@ class ReplicaPlan:
                 else:
                     load[a] += 1
                     out[s] = self.first_v[s]
+                two.append(s)
+        self.moves = 0
+        if repair:
+            for _ in range(REPAIR_CAP):
+                m = max(load)
+                for s in two:
+                    a, b = self.first_v[s] // self.epcv, self.second_v[s] // self.epcv
+                    on_b = out[s] == self.second_v[s]
+                    cur, oth = (b, a) if on_b else (a, b)
+                    if load[cur] == m and load[oth] + 2 <= m:
+                        load[cur] -= 1
+                        load[oth] += 1
+                        out[s] = self.first_v[s] if on_b else self.second_v[s]
+                        self.moves += 1
+                        break
+                else:
+                    break
         return out
+
+    def route_host(
+        self, ranks: list[list[list[int]]], my_rank: int, mask: list[int], repair: bool = False
+    ) -> tuple[list[list[int]], list[int], list[int], list[int]]:
+        """SkTopk's route on the host (the router's out core, kernels/phase/sk_topk_dm.hpp): ``ranks[h]``
+        the slot rows of SP rank h (each ``k`` ids; a rank's live rows end at its first row whose first id is a pad,
+        ``>= E``), ``mask`` this chip's row of the dispatch table (``EV`` ints, ``< 0``: not in the group). Returns
+        the virtual rows of ``my_rank`` (its rows past the live ones all ``EV``) and the offsets, totals and region
+        pages, as the kernel writes them."""
+        E, EV, epcv = self.E, self.EV, self.epcv
+        live = []
+        for rows in ranks:
+            n = len(rows)
+            for t, row in enumerate(rows):
+                if row[0] >= E:
+                    n = t
+                    break
+            live.append(n)
+        sel, seen = [], set()
+        for h, rows in enumerate(ranks):
+            for row in rows[: live[h]]:
+                for e in row:
+                    if e < E and e not in seen:
+                        seen.add(e)
+                        sel.append(e)
+        vid = self.choose(sel, repair=repair)
+        total, local = [0] * EV, [0] * EV
+        mine: list[list[int]] = []
+        for h, rows in enumerate(ranks):
+            for t, row in enumerate(rows):
+                if t >= live[h]:
+                    if h == my_rank:
+                        mine.append([EV] * len(row))
+                    continue
+                vr = [vid[e] if e < E else EV for e in row]
+                for v in vr:
+                    if v < EV and mask[v] >= 0:
+                        total[v] += 1
+                        if h < my_rank:
+                            local[v] += 1
+                if h == my_rank:
+                    mine.append(vr)
+        offsets, region = [0] * EV, [0] * EV
+        for g in range(EV // epcv):
+            prefix = 0
+            for i in range(epcv):
+                v = g * epcv + i
+                region[v] = prefix
+                offsets[v] = local[v] + prefix
+                prefix += (total[v] + 31) // 32 * 32
+        return mine, offsets, total, region
 
 
 def _accessors(*tensors) -> list:

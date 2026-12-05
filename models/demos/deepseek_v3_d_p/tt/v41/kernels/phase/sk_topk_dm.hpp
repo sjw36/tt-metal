@@ -150,7 +150,8 @@ inline void phase_sk_topk_dm(const uint32_t RT0, SegConns* sc = nullptr) {
     // arm keeps both homes in one column: stage chip = column * 2 + SP row), not the step's load choice, so which
     // chip computes a token's expert depends on that token alone; but on its SP rank too. RANKROUTE 2
     // (V41_SK_MOE=...,fixed): the home fixed per expert (the second home when the expert's position in the layer's
-    // order permutation is odd), so the grouping depends on neither the other rows nor the token's slot
+    // order permutation is odd), so the grouping depends on neither the other rows nor the token's slot. RANKROUTE 3
+    // (V41_SK_MOE=...,repair): the step's choice (as 0), then the one-move repair
     constexpr uint32_t RANKROUTE = get_compile_time_arg_val(vg_args.next_compile_time_args_offset());
     // V41_SK_MOE=...,wgx: the out core also writes the SP all-gather of the routing
     // weights' tiles ([2 ROWS, K] bf16 TILE, rank order, columns K.. zero: what SkEpRouted.gather_weights's tilize
@@ -644,6 +645,13 @@ inline void phase_sk_topk_dm(const uint32_t RT0, SegConns* sc = nullptr) {
                 rankb[r >> 5] |= 1u << (r & 31);
             }
         }
+        // RANKROUTE 3 (V41_SK_MOE=...,repair): the two-homed picks, in the order's
+        // order, kept for the repair in the unused sel area (E bytes; at most EV - E picks of two bytes)
+        static_assert(2 * (EV > E ? EV - E : 0) <= ((E + 63) & ~63u), "the repair's pick list fits the sel area");
+        uint16_t* pk = reinterpret_cast<uint16_t*>(sel_l1);
+        uint32_t npk = 0;
+        (void)pk;
+        (void)npk;
         for (uint32_t wi = 0; wi < EW; ++wi) {
             uint32_t bits = rankb[wi];
             while (bits) {
@@ -658,6 +666,39 @@ inline void phase_sk_topk_dm(const uint32_t RT0, SegConns* sc = nullptr) {
                 } else {
                     load[ca] += 1;
                 }
+                if constexpr (RANKROUTE == 3) {
+                    pk[npk++] = static_cast<uint16_t>(e);
+                }
+            }
+        }
+        if constexpr (RANKROUTE == 3) {
+            // the one-move repair (expert_replica.ReplicaPlan.choose(repair=True) is the host's copy): up to
+            // REPAIR_CAP times, m = the largest load over the chips; the first two-homed pick in the order whose chip
+            // has load m and whose other home has at most m - 2 moves there; stop when none does
+            constexpr uint32_t REPAIR_CAP = 64;
+            for (uint32_t it = 0; it < REPAIR_CAP; ++it) {
+                uint32_t m = 0;
+                for (uint32_t c = 0; c < CHIPS; ++c) {
+                    m = load[c] > m ? load[c] : m;
+                }
+                bool moved = false;
+                for (uint32_t i = 0; i < npk; ++i) {
+                    const uint32_t e = pk[i];
+                    const uint32_t w = packed[e];
+                    const uint32_t ca = (w & 0x3FFu) / EPCV, cb = ((w >> 10) & 0x3FFu) / EPCV;
+                    const bool on_b = (twob[e >> 5] >> (e & 31)) & 1u;
+                    const uint32_t cur = on_b ? cb : ca, oth = on_b ? ca : cb;
+                    if (load[cur] == m && load[oth] + 2 <= m) {
+                        load[cur] -= 1;
+                        load[oth] += 1;
+                        twob[e >> 5] ^= 1u << (e & 31);
+                        moved = true;
+                        break;
+                    }
+                }
+                if (!moved) {
+                    break;
+                }
             }
         }
         stamp();  // 6 the choice
@@ -671,7 +712,7 @@ inline void phase_sk_topk_dm(const uint32_t RT0, SegConns* sc = nullptr) {
                     const uint32_t e = row[j];
                     const uint32_t w = e < E ? packed[e] : 0;
                     uint32_t v = (e < E) ? ((twob[e >> 5] & (1u << (e & 31))) ? (w >> 10) & 0x3FFu : w & 0x3FFu) : EV;
-                    if constexpr (RANKROUTE) {
+                    if constexpr (RANKROUTE == 1 || RANKROUTE == 2) {  // 3 (repair) keeps the choice's bit
                         if (e < E && ((w >> 10) & 0x3FFu) != 0x3FFu) {
                             const uint32_t va = w & 0x3FFu;
                             if constexpr (RANKROUTE == 2) {
