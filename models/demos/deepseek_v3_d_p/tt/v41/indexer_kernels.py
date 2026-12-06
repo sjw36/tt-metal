@@ -472,11 +472,16 @@ def sq_scores(q_rm, w_rm, k, newest, users: int, parts: int | None = None, split
 
 def _sqt_merge(mode: int, a, b, out, newest, rows: int, users: int, sp: int, k: int, wp: int):
     device = a.device()
+    grid = device.compute_with_storage_grid_size()
+    risc_units = 2 * grid.x * grid.y
     if mode == 0:
         units = [(r, 0, k) for r in range(rows)]
     else:
         chunk = 64
+        while rows * -(-k // chunk) > risc_units:  # every unit a RISC-V (two a core): none may be left out
+            chunk += 64
         units = [(r, c, min(c + chunk, k)) for r in range(rows) for c in range(0, k, chunk)]
+    assert len(units) <= risc_units, (len(units), risc_units)
     coords, cores = _cores(device, -(-len(units) // 2))
     units += [(0, 0, 0)] * (2 * len(coords) - len(units))
     accessors = (
