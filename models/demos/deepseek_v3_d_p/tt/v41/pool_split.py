@@ -13,7 +13,16 @@ head weights and pins are taken to the column's users' rows (``own_query``, ``ow
 the selections are gathered over the columns into the tile every column's attention reads (``gather_topk``). The
 candidate source's published blocks stay with their column (only its own users' consumers read them). Every row of
 the gathered selection is the replicated selection's row bit for bit: the programs work row by row and read the same
-words. ``V41_POOL_SPLIT=index,kv`` is not implemented yet and refused."""
+words.
+
+``V41_POOL_SPLIT=index,kv`` (first form): the compressed KV rows are split too. A source's
+KV tensor holds every user's window rings (replicated, as before), then its column's users' compressed rows, then a
+staging region of ``users x INDEX_TOPK`` rows. Before a layer attends with a selection it has not staged, every
+column copies its users' selected rows into a staging tensor (``kernels/kv_gather.cpp``, per chip), the staging
+tensors are gathered over the columns (one ``all_gather_async``) and copied into the KV tensor's staging region, and
+the layer's index rows point there: selection i of user u at ``staging + u * INDEX_TOPK + i`` (``stage_rows``). The
+copies move bytes, so ``sparse_sdpa`` reads the replicated pool's row values in the same order. One user a column
+only (``users == tp``): the gather's column order is then the user order."""
 
 import os
 
@@ -23,7 +32,8 @@ import ttnn
 from models.demos.deepseek_v3_d_p.tt.v41.indexer_kernels import _cores
 
 POOL_SPLIT = frozenset(p for p in os.environ.get("V41_POOL_SPLIT", "").split(",") if p)
-assert POOL_SPLIT <= {"index"}, f"V41_POOL_SPLIT={sorted(POOL_SPLIT)}: only 'index' is implemented"
+assert POOL_SPLIT <= {"index", "kv"}, f"V41_POOL_SPLIT={sorted(POOL_SPLIT)}: index, kv"
+assert "kv" not in POOL_SPLIT or "index" in POOL_SPLIT, "V41_POOL_SPLIT=kv needs index (the owner selects)"
 SENTINEL = 0xFFFFFFFF
 _KERNEL = "models/demos/deepseek_v3_d_p/tt/v41/kernels/own_words.cpp"
 _HIFI4 = ttnn.types.BlackholeComputeKernelConfig(
@@ -184,3 +194,64 @@ class NoMasks:
 
     def get(self, ratio, default=None):
         return self[ratio]
+
+
+_GATHER = "models/demos/deepseek_v3_d_p/tt/v41/kernels/kv_gather.cpp"
+
+
+def kv_gather(kv, sel, base_of, k: int):
+    """``kernels/kv_gather.cpp`` on every chip: column ``c``'s user ``c``'s selected rows (row ``c`` of ``sel``) from
+    ``kv`` (its compressed rows from row ``base_of[c]``) -> a new bfp8 half-tile row tensor ``[1, 1, 16 * k, 32]``,
+    row i selection i's row (rows of sentinel selections unwritten)."""
+    mesh = kv.device()
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, 16 * k, 32]), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+    )
+    coords, cores = _cores(mesh, 32)
+    parts = [(i * k // len(coords), (i + 1) * k // len(coords) - i * k // len(coords)) for i in range(len(coords))]
+    accessors = (
+        ttnn.TensorAccessorArgs(kv).get_compile_time_args()
+        + ttnn.TensorAccessorArgs(sel).get_compile_time_args()
+        + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+    )
+    size = 64 + (k * 4 + 63) // 64 * 64 + 2 * (576 + 64)
+    fmt = ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=size)
+    cbs = [ttnn.CBDescriptor(total_size=size, core_ranges=cores, format_descriptors=[fmt])]
+    mpd = ttnn.MeshProgramDescriptor()
+    rows, cols = tuple(mesh.shape)
+    for r in range(rows):
+        for c in range(cols):
+            args = ttnn.RuntimeArgs()
+            for (cx, cy), (first, count) in zip(coords, parts):
+                args[cx][cy] = [kv.buffer_address(), sel.buffer_address(), out.buffer_address(), c, base_of[c], first, count]
+            kernel = ttnn.KernelDescriptor(
+                kernel_source=_GATHER,
+                core_ranges=cores,
+                compile_time_args=[0, k] + list(accessors),
+                runtime_args=args,
+                config=ttnn.ReaderConfigDescriptor(),
+            )
+            coord = ttnn.MeshCoordinate(r, c)
+            mpd[ttnn.MeshCoordinateRange(coord, coord)] = ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=cbs)
+    return ttnn.generic_op([kv, sel, out], mpd)
+
+
+def stage_rows(pool, src: int, sel, ccl, copy_pages):
+    """``V41_POOL_SPLIT=index,kv``: stage the rows of the tile's selection ``sel`` (``[1, 1, ROWS, K]`` uint32
+    row-major, row u user u's, the gathered selection every column holds) of source ``src`` into the KV tensor's
+    staging region on every column -> the selection's positions ``[1, 1, ROWS, K]`` uint32 row-major (i where
+    selection i is a row, the sentinel where it is not), which ``fused_index_rows`` offsets by ``staging + u * K``."""
+    split, kv = pool.split, pool.kv[src]
+    k = int(sel.shape[3])
+    base_of = [pool.comp_row(src) + split.local(split.user(c, 0)) * pool.slots[src].cap for c in range(split.tp)]
+    mine = kv_gather(kv, sel, base_of, k)
+    gathered = ccl.tp_all_gather(mine, dim=2)  # [1, 1, 16 * tp * K, 32]: column c's user c's rows, c in order
+    ttnn.deallocate(mine)
+    staging = pool.staging_row(src)
+    assert staging % 2 == 0, staging
+    copy_pages(gathered, kv, pool.zero_page(), dst_page=staging // 2, row0=0, pages_per_group=4, rows_per_group=0)
+    ttnn.deallocate(gathered)
+    comp = ttnn.typecast(ttnn.to_layout(sel, ttnn.TILE_LAYOUT), ttnn.int32)
+    pos = ttnn.where(ttnn.eq(comp, -1), -1, pool.topk_iota(k))
+    ttnn.deallocate(comp)
+    return ttnn.to_layout(ttnn.typecast(pos, ttnn.uint32), ttnn.ROW_MAJOR_LAYOUT)

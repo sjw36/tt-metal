@@ -62,7 +62,8 @@ from models.demos.deepseek_v3_d_p.tt.v41.moe import TtV41Moe
 from models.demos.deepseek_v3_d_p.tt.v41.moe_c1 import _SENTINEL as C1_ONEHOT_SENTINEL
 from models.demos.deepseek_v3_d_p.tt.v41.moe_c1 import C1Moe
 from models.demos.deepseek_v3_d_p.tt.v41.pool import RING, V41DecodePool, pool_index_format, scatter_rows, to_bfp8_rows
-from models.demos.deepseek_v3_d_p.tt.v41.pool_split import NoMasks, say_once  # V41_POOL_SPLIT (kv-pool-split)
+from models.demos.deepseek_v3_d_p.tt.v41.pool_split import NoMasks, say_once, stage_rows  # V41_POOL_SPLIT
+from models.demos.deepseek_v3_d_p.tt.v41.pool import copy_pages  # V41_POOL_SPLIT=kv's staging copy
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_post
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_check
 from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import SK_MHC, take_prenormed, take_qdq
@@ -1330,6 +1331,7 @@ class TtV41BatchDecoder(TtV41Decoder):
         else:
             self.inputs = self.buffers
         self._neg_sin = {}  # rope key -> -sin, computed once a step (V41_DECODE_NEG_SIN=once)
+        self._kv_staged = {}  # V41_POOL_SPLIT=kv: the staged selections of this step (_index_rows)
         if self.single_query:
             masks = {ratio: None for ratio in self.iota}
         elif self.stage_masks == "read":
@@ -1455,6 +1457,9 @@ class TtV41BatchDecoder(TtV41Decoder):
             and not attn.is_index_source
             and INDEX_ROWS == "fused"
             and selection.get("topk") is not None
+            # V41_POOL_SPLIT=kv: the rows point at the staging region _index_rows fills, not at the
+            # pool's unsplit compressed rows, so the plain layer's rows are _index_rows' (no xrows)
+            and not pool.kv_split
         ):
             # V41_SK_ATTN=...,xrows: a plain layer's selection is an earlier
             # layer's, ready before SkQKV starts, so SkQKV's idle writers write the index rows in place of
@@ -1551,7 +1556,16 @@ class TtV41BatchDecoder(TtV41Decoder):
                 comp_kv = attn._rope(latent, *c_rope)
                 rows = self._encode(fp4_e4m3_qdq(comp_kv) if reference_values else comp_kv, kv_format)
                 idx, n = self.inputs[f"comp{ratio}"], self.users
-                scatter_rows(rows, pool.kv[src], idx, dst_base=pool.comp_row(src), stride=pool.slot_rows(layer), rows=n)
+                if pool.kv_split:
+                    # V41_POOL_SPLIT=kv: user i's row on its owner column's local slot (export_idx: the pp4 harness
+                    # exports the step's rows on the step's own index)
+                    own = pool.split.own_writes(idx, pool.slots[src].cap)
+                    scatter_rows(rows, pool.kv[src], own, dst_base=pool.comp_row(src), stride=0, rows=n, export_idx=idx)
+                    ttnn.deallocate(own)
+                else:
+                    scatter_rows(
+                        rows, pool.kv[src], idx, dst_base=pool.comp_row(src), stride=pool.slot_rows(layer), rows=n
+                    )
                 ttnn.deallocate(rows)
                 keys = ttnn.to_layout(keys, ttnn.ROW_MAJOR_LAYOUT) if keys_rm is None else keys_rm
                 pool.write_index_keys(src, keys, idx, stride=pool.slots[src].cap + 32, rows=n)
@@ -1574,7 +1588,7 @@ class TtV41BatchDecoder(TtV41Decoder):
             assert compressed is selection["topk"], layer  # a plain layer: the selection SkQKV's rows were made from
             rows = xr_rows
         else:
-            rows = self._index_rows(layer, compressed)
+            rows = self._index_rows(layer, compressed, attn.ccl)
 
         k_chunk = next(c for c in (128, 64, 32) if rows.shape[-1] % c == 0)
         if self.sdpa_local and self.tp > 1:
@@ -2198,7 +2212,7 @@ class TtV41BatchDecoder(TtV41Decoder):
             topk, published = indexer.select_split(score, pin_u, cap + 32, cfg.INDEX_TOPK, candidates)
         return c1_place(topk, self.inputs["c1put"]), published
 
-    def _index_rows(self, layer: int, compressed):
+    def _index_rows(self, layer: int, compressed, ccl=None):
         """``sparse_sdpa`` index rows ``[1, 1, ROWS, K]`` uint32 row-major: the layer's window ring, then the selected
         compressed rows of each row's user (offset to its slot) with their sentinel tail."""
         pool = self.pool
@@ -2206,6 +2220,18 @@ class TtV41BatchDecoder(TtV41Decoder):
         if compressed is None:
             return window
         src = self.config.kv_source(layer)
+        if pool.kv_split:
+            # V41_POOL_SPLIT=index,kv: the selection's rows staged once a step and source
+            # (pool_split.stage_rows), the index rows pointing into the staging region
+            assert INDEX_ROWS == "fused" and _fusable(layer, window, compressed), "V41_POOL_SPLIT=kv: fused index rows"
+            staged = getattr(self, "_kv_staged", None)
+            if staged is None:
+                staged = self._kv_staged = {}
+            hit = staged.get(src)
+            if hit is None or hit[0] is not compressed:
+                say_once(f"kv{src}", f"kv source {src}: the selection's rows staged from the owner columns")
+                hit = staged[src] = (compressed, stage_rows(pool, src, compressed, ccl, copy_pages))
+            return fused_index_rows(window, hit[1], pool.staging_row(src), pool.topk, pool.users)
         if INDEX_ROWS == "fused" and _fusable(layer, window, compressed):
             # one data-movement program for the eight below (tt/v41/index_rows.py; bit-identical integer moves)
             return fused_index_rows(window, compressed, pool.comp_row(src), pool.slots[src].rows, pool.users)

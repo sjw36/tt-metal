@@ -74,7 +74,10 @@ _scatter = bd.scatter_rows
 
 def _scatter_exporting(src, dst, idx, *args, **kwargs):  # ``rows`` is scatter_rows' own keyword: not a name here
     hit = _EXPORT_ROWS.get(id(dst))
-    if hit is not None and hit[0].stepping and idx is hit[0].inputs.get(hit[1]):
+    step_idx = kwargs.get("export_idx")  # V41_POOL_SPLIT=kv writes through the column's own index
+    if step_idx is None:
+        step_idx = idx
+    if hit is not None and hit[0].stepping and step_idx is hit[0].inputs.get(hit[1]):
         if is_bfp8_rows(src):
             # a BFP8_ROWS pool's rows cross as bf16 logical rows (exact), in the bf16 envelopes, and are encoded
             # again on the next stage
@@ -551,13 +554,9 @@ class StageDecoder(TtV41BatchDecoder):
             # the external sources' rows of this step, into this stage's pool with its own slot geometry
             for src in self.plan_in["kv"]:
                 idx = self.inputs[f"comp{C.compress_ratio(src)}"]
-                _scatter(
-                    to_bfp8_rows(self.inb[f"rows{src}"]) if self.bfp8_rows else self.inb[f"rows{src}"],
-                    pool.kv[src],
-                    idx,
-                    dst_base=pool.comp_row(src),
-                    stride=pool.slots[src].rows,
-                    rows=self.users,
+                # V41_POOL_SPLIT=kv: each user's row on its owner column alone
+                pool.write_comp_rows(
+                    src, to_bfp8_rows(self.inb[f"rows{src}"]) if self.bfp8_rows else self.inb[f"rows{src}"], idx, self.users
                 )
                 if src in self.plan_in["index_k"]:
                     pool.write_index_keys(
@@ -581,6 +580,7 @@ class StageDecoder(TtV41BatchDecoder):
             elif self.candidates_in is not None:
                 selection["candidates"] = self.candidates_in
         self.stepping = True
+        self._kv_staged = {}  # V41_POOL_SPLIT=kv: the staged selections of this step (batch_decode._index_rows)
         try:
             counting = SK_COUNT and not getattr(self, "_sk_counted", False)
             for layer, block, moe in zip(model.layers, model.blocks, self.moes):

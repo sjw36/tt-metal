@@ -336,6 +336,7 @@ def scatter_rows(
     rows: int | None = None,
     src_pages: bool = False,
     shuffle: int = 0,
+    export_idx=None,
 ):
     """Copy row ``src_base + i`` of ``src`` to logical row ``dst_base + i * stride + idx[i]`` of ``dst`` for ``i``
     below ``rows`` (default: ``idx``'s length), skipping the rows whose ``idx`` is the sentinel; in place on ``dst``.
@@ -347,7 +348,10 @@ def scatter_rows(
     rows too (``[1, 1, n / BLOCK_ROWS, BLOCK_ROWS * width]``; ``dst`` then row-major rows: the restore of a parked
     prefix). ``shuffle`` (BFP8_ROWS only): 1 reorders each row from
     the baseline's half-tile order to D4-a's regrouped order on its way (``src`` encoded by ``to_bfp8_rows(regroup=
-    False)``, ``dst`` regrouped), 2 the reverse; 0 the program of record (no define). One data-movement op."""
+    False)``, ``dst`` regrouped), 2 the reverse; 0 the baseline program (no define). One data-movement op.
+    ``export_idx``: unused here (the pp4 harness's export hook reads it: the step's index of a write made through
+    another, V41_POOL_SPLIT=kv)."""
+    del export_idx
     bfp8 = is_bfp8_rows(dst)
     assert bfp8 == is_bfp8_rows(src), ("bfp8 half-tile rows go to and from bfp8 half-tile rows", src.dtype, dst.dtype)
     for t, what in ((src, "src"), (dst, "dst"), (idx, "idx")):
@@ -500,6 +504,14 @@ class V41DecodePool:
         # (bf16: the baseline's keys; no parking, the restore is not split)
         self.split = SplitOwners(mesh_device, users_per_rank, ROWS) if "index" in POOL_SPLIT else None
         key_users = users_per_rank if self.split is None else self.split.local_users
+        # V41_POOL_SPLIT=index,kv (pool_split.stage_rows): the compressed rows split too; a compressed
+        # source's tensor is [users x the rings][local users x cap][users x INDEX_TOPK staging rows]
+        self.kv_split = self.split is not None and "kv" in POOL_SPLIT
+        self.topk = config.INDEX_TOPK
+        if self.kv_split:
+            assert kv_format == MlaKvCacheFormat.BFP8_ROWS, "V41_POOL_SPLIT=kv: BFP8_ROWS rows only"
+            assert self.split.local_users == 1, "V41_POOL_SPLIT=kv: one user a column (the gather's order)"
+            print(f"V41_POOL_SPLIT kv: {key_users} of {users_per_rank} slots' compressed rows a column, {self.topk} staged rows a user")
         # V41_POOL_DEAD=drop: no tiled index keys for a source no index
         # layer of this pool scores densely (a stage's carried-in source whose layers reuse the carried selection;
         # the candidate source below a candidate stage's consumers once their published lists are live): its key
@@ -529,6 +541,8 @@ class V41DecodePool:
             fmt = kv_format if src >= 0 else MlaKvCacheFormat.BF16_RM
             w = fmt.storage_width(self.kv_geometry) if src >= 0 else config.HEAD_DIM
             rows = users_per_rank * slot.rows * fmt.rows_per_row
+            if self.kv_split and src >= 0:
+                rows = (users_per_rank * slot.comp_base + key_users * slot.cap + users_per_rank * self.topk) * fmt.rows_per_row
             if fmt == MlaKvCacheFormat.BFP8_ROWS:
                 # zeros filled on device: replicated_zeros' slice_write of its block leaves a bfloat8_b tensor
                 # labelled bf16 (test_v41_bfp8_rows.py::test_bfp8_allocation_routes)
@@ -580,7 +594,12 @@ class V41DecodePool:
             if config.compress_ratio(src) > 1 and src in self.layers  # a source's own carry: only where it runs
         }
         self._window = {l: self._window_rows(l) for l in self.layers}
-        self._offsets = {src: self._user_offsets(src) for src in sources}
+        self._offsets = {} if self.kv_split else {src: self._user_offsets(src) for src in sources}
+        if self.kv_split:
+            # stage_rows' constants, allocated before any capture
+            self._zero_page = self._replicated(torch.zeros(1, 1, 1, 32, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+            iota = torch.arange(self.topk, dtype=torch.int32).view(1, 1, 1, -1).expand(1, 1, ROWS, self.topk)
+            self._topk_iota = self._replicated(iota.contiguous(), ttnn.int32)
         self._init_ccl(mesh_device)
         self.step = 0  # the global step: the ring slot every user's next window row goes to is step % RING
         # the parking buffers: per slot, per layer, the carry's shape and format (as V41PrefillState.window_carry)
@@ -678,14 +697,43 @@ class V41DecodePool:
         return self.kv[self.source_of(layer)]
 
     def slot_rows(self, layer: int) -> int:
-        return self.slots[self.source_of(layer)].rows
+        """A user's stride in ``layer``'s tensor (its rings; under V41_POOL_SPLIT=kv a compressed source's rings
+        alone, the compressed rows living past every user's rings)."""
+        src = self.source_of(layer)
+        return self.slots[src].comp_base if self.kv_split and src >= 0 else self.slots[src].rows
 
     def ring_row(self, layer: int) -> int:
         """Row of ring slot 0 of ``layer`` in user 0's slot (user u: + u * slot_rows)."""
         return self.slots[self.source_of(layer)].ring_base(layer)
 
     def comp_row(self, source: int) -> int:
+        """User 0's compressed row 0 (user u: + u * slots[source].rows); under V41_POOL_SPLIT=kv the first local
+        slot's (local slot j: + j * cap)."""
+        if self.kv_split:
+            return self.users * self.slots[source].comp_base
         return self.slots[source].comp_base
+
+    def staging_row(self, source: int) -> int:
+        """V41_POOL_SPLIT=kv: the staging region's row 0 (user u's selection i at + u * INDEX_TOPK + i)."""
+        assert self.kv_split
+        return self.comp_row(source) + self.split.local_users * self.slots[source].cap
+
+    def zero_page(self):
+        return self._zero_page
+
+    def topk_iota(self, k: int):
+        assert k == self.topk, (k, self.topk)
+        return self._topk_iota
+
+    def write_comp_rows(self, source: int, rows, idx, n: int) -> None:
+        """The step's compressed rows of ``source`` (row i user i's, written at its compressed row ``idx[i]``; the
+        sentinel skips); under V41_POOL_SPLIT=kv on the owner column's local slot only."""
+        if not self.kv_split:
+            scatter_rows(rows, self.kv[source], idx, dst_base=self.comp_row(source), stride=self.slots[source].rows, rows=n)
+            return
+        own = self.split.own_writes(idx, self.slots[source].cap)
+        scatter_rows(rows, self.kv[source], own, dst_base=self.comp_row(source), stride=0, rows=n)
+        ttnn.deallocate(own)
 
     def _window_rows(self, layer: int):
         """``sparse_sdpa`` index rows ``[1, 1, ROWS, RING]`` uint32 row-major of ``layer``'s window: row u (a user)
@@ -806,6 +854,8 @@ class V41DecodePool:
             comp, cap = idx[f"comp{ratio}"], self.slots[src].cap
             n = min(cap, g.compressed_rows(ratio), comp.shape[3])  # the index width bounds the rows copied
             base = u * self.slots[src].rows + self.comp_row(src)
+            if self.kv_split:  # the slot's compressed rows on its own column alone (the key index), local slot
+                comp, base = idx[f"keys{ratio}"], self.comp_row(src) + self.split.local(u) * cap
             if state_bfp8:
                 # the state's rows are the pool's format already: a row copy (mode 3), sentinel rows skipped
                 scatter_rows(
