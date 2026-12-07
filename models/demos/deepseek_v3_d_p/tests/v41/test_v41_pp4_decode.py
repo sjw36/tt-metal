@@ -244,7 +244,8 @@ def pool_replica_check(decs, plan) -> list:
                 chips += 1
                 del hs, hr
             rec["kv"] = {"equal": equal, "chips": chips, "rows_nonzero_chip0": nonzero}
-            if src in p["index_k"]:
+            # V41_POOL_DEAD=drop: a dropped tiled store is not compared
+            if src in p["index_k"] and src in snd.index_k and src in rcv.index_k:
                 for name, ts, tr in (("index_k", snd.index_k[src], rcv.index_k[src]),) + (
                     (("index_k_blocks", snd.index_k_blocks[src], rcv.index_k_blocks[src]),)
                     if src in snd.index_k_blocks and src in rcv.index_k_blocks

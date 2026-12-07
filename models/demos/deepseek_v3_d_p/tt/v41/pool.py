@@ -47,6 +47,9 @@ from models.demos.deepseek_v3_d_p.tt.v41.ccl import fabric_num_links
 from models.demos.deepseek_v3_d_p.tt.v41.indexer_kernels import _cores, _split
 from models.demos.deepseek_v3_d_p.tt.v41.layout import SP_AXIS, V41MeshLayout
 from models.demos.deepseek_v3_d_p.tt.v41.pool_split import POOL_SPLIT, SplitOwners
+
+POOL_DEAD = os.environ.get("V41_POOL_DEAD", "")  # drop the never-read tiled index keys
+assert POOL_DEAD in ("", "drop"), POOL_DEAD
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, MlaKvCacheGeometry
 
 ROWS = 32  # the decode tile
@@ -243,9 +246,10 @@ def join_bfp8_keys(state_k, index_k, blocks, comp, u: int, cap: int, n: int, pie
             if own:
                 ttnn.deallocate(part)
             part, own = padded, True
-        tiles = to_bfp8_key_tiles(part)
-        copy_pages(tiles, index_k, comp, dst_page=(base + a) // 32 * 4, row0=a, pages_per_group=4, rows_per_group=32)
-        ttnn.deallocate(tiles)
+        if index_k is not None:  # None: dropped (V41_POOL_DEAD=drop)
+            tiles = to_bfp8_key_tiles(part)
+            copy_pages(tiles, index_k, comp, dst_page=(base + a) // 32 * 4, row0=a, pages_per_group=4, rows_per_group=32)
+            ttnn.deallocate(tiles)
         if blocks is not None:
             pages = to_bfp8_key_pages(part)
             copy_pages(
@@ -267,9 +271,10 @@ def join_bfp8_state_keys(state, src: int, index_k, blocks, comp, u: int, cap: in
     if m == 0:
         return
     store = state.index_k[src]
-    tiles = ttnn.slice(store, [0, 0, 0, 0], [1, 1, m, store.shape[3]])  # never the whole store (a tile past its rows)
-    copy_pages(tiles, index_k, comp, dst_page=base // 32 * 4, row0=0, pages_per_group=4, rows_per_group=32)
-    ttnn.deallocate(tiles)
+    if index_k is not None:  # None: dropped (V41_POOL_DEAD=drop)
+        tiles = ttnn.slice(store, [0, 0, 0, 0], [1, 1, m, store.shape[3]])  # never the whole store (a tile past its rows)
+        copy_pages(tiles, index_k, comp, dst_page=base // 32 * 4, row0=0, pages_per_group=4, rows_per_group=32)
+        ttnn.deallocate(tiles)
     if blocks is not None:
         sp = state.index_k_blocks[src]
         whole = m // BLOCK_ROWS == sp.shape[1]  # a full-range slice is the store itself: never freed
@@ -494,6 +499,25 @@ class V41DecodePool:
         # pages split by user over the TP columns, column u % tp holding slot u at local slot u // tp; bfp8 keys only
         self.split = SplitOwners(mesh_device, users_per_rank, ROWS) if "index" in POOL_SPLIT else None
         key_users = users_per_rank if self.split is None else self.split.local_users
+        # V41_POOL_DEAD=drop: no tiled index keys for a source no index
+        # layer of this pool scores densely (a stage's carried-in source whose layers reuse the carried selection;
+        # the candidate source below a candidate stage's consumers once their published lists are live): its key
+        # writes skip it and nothing reads it. The candidate source's block pages are kept.
+        self.dead: set = set()
+        if POOL_DEAD == "drop":
+            for src in sources:
+                cap = max_seq_len // config.compress_ratio(src)
+                cand_live = (cap + 32) // config.CANDIDATE_BLOCK_SIZE > config.CANDIDATE_TOPK_BLOCKS
+                readers = [
+                    l
+                    for l in self.layers
+                    if l in config.INDEX_SOURCE_LAYERS
+                    and config.kv_source(l) == src
+                    and not (0 <= config.CANDIDATE_SOURCE_LAYER < l and cand_live)
+                ]
+                if not readers:
+                    self.dead.add(src)
+            print(f"V41_POOL_DEAD drop: no tiled index keys for sources {sorted(self.dead)} (layers {self.layers[0]}..{self.layers[-1]})")
         if self.split is not None:
             assert self.index_format == "bfp8", "V41_POOL_SPLIT=index: bfp8 index keys only"
             print(
@@ -533,11 +557,13 @@ class V41DecodePool:
                             memory_config=ttnn.DRAM_MEMORY_CONFIG,
                         )
 
-                    self.index_k[src] = zeros([key_users, 1, slot.cap + 32, idim])
+                    if src not in self.dead:
+                        self.index_k[src] = zeros([key_users, 1, slot.cap + 32, idim])
                     if src == config.CANDIDATE_SOURCE_LAYER:
                         self.index_k_blocks[src] = zeros([1, rows // BLOCK_ROWS, 32, 32])
-                    assert all(t.dtype == ttnn.bfloat8_b for t in (self.index_k[src], *self.index_k_blocks.values()))
+                    assert all(t.dtype == ttnn.bfloat8_b for t in (*self.index_k.values(), *self.index_k_blocks.values()))
                 else:
+                    assert not self.dead, "V41_POOL_DEAD=drop: bfp8 index keys only"
                     tiled = replicated_zeros(mesh_device, rows, idim, ttnn.bfloat16, ttnn.TILE_LAYOUT)
                     self.index_k[src] = ttnn.reshape(tiled, (users_per_rank, 1, slot.cap + 32, idim))
                     if src == config.CANDIDATE_SOURCE_LAYER:
@@ -693,7 +719,8 @@ class V41DecodePool:
                 own = idx = self.split.own_writes(idx, stride)
                 stride = 0
             encoded = to_bfp8_key_tiles(keys)
-            scatter_bfp8_keys(encoded, self.index_k[source], idx, dst_base=dst_base, stride=stride, rows=rows)
+            if source in self.index_k:  # V41_POOL_DEAD=drop: a dropped store is not written
+                scatter_bfp8_keys(encoded, self.index_k[source], idx, dst_base=dst_base, stride=stride, rows=rows)
             if source in self.index_k_blocks:
                 scatter_bfp8_keys(
                     encoded, self.index_k_blocks[source], idx, dst_base=dst_base, stride=stride, rows=rows
@@ -789,9 +816,9 @@ class V41DecodePool:
             # V41_POOL_SPLIT=index: the keys to the slot's column alone (the others' index the sentinel), its local slot
             kcomp, ku = (comp, u) if self.split is None else (idx[f"keys{ratio}"], self.split.local(u))
             if state_keys_bfp8:
-                join_bfp8_state_keys(state, src, self.index_k[src], self.index_k_blocks.get(src), kcomp, ku, cap, n)
+                join_bfp8_state_keys(state, src, self.index_k.get(src), self.index_k_blocks.get(src), kcomp, ku, cap, n)
             elif self.index_format == "bfp8":
-                join_bfp8_keys(state.index_k[src], self.index_k[src], self.index_k_blocks.get(src), kcomp, ku, cap, n)
+                join_bfp8_keys(state.index_k[src], self.index_k.get(src), self.index_k_blocks.get(src), kcomp, ku, cap, n)
             else:
                 self.write_index_keys(src, state.index_k[src], comp, dst_base=u * (cap + 32), stride=1, rows=n)
         carry0 = state.window_carry[self.layers[0]]

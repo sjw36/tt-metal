@@ -1797,7 +1797,9 @@ class TtV41BatchDecoder(TtV41Decoder):
             # this column's users alone, against its own keys (local slot j = user j * tp + c)
             assert not self.single_query, "V41_POOL_SPLIT=index: the single-query scorer is not split"
             users, pad_rows = split.local_users, self._split_pad(split)
-        k = pool.index_k[source]  # [users, 1, cap + 32, idim], tiled by every write: no conversion of the history
+        # [users, 1, cap + 32, idim], tiled by every write: no conversion of the history; None if V41_POOL_DEAD=drop
+        # dropped it (no dense scorer here: the candidate path below reads the block pages)
+        k = pool.index_k.get(source)
         blocks_of = pool.index_k_blocks.get(source)
         in_blocks = (
             blocks_of is not None and candidates is not None and any(c.ids is not None for c in candidates.values())
@@ -1845,6 +1847,7 @@ class TtV41BatchDecoder(TtV41Decoder):
             and "imask" in SK_ATTN
             and "irows" in SK_ATTN
             and "iscore" in SK_ATTN
+            and k is not None  # V41_POOL_DEAD=drop: a dropped store takes no dense path
             and k.layout == ttnn.TILE_LAYOUT
             and (k.dtype == ttnn.bfloat16 or ("sq8" in _ik.IXL and k.dtype == ttnn.bfloat8_b))
         )
@@ -2027,6 +2030,7 @@ class TtV41BatchDecoder(TtV41Decoder):
             and not indexer.uses_candidates
             and q.layout == ttnn.TILE_LAYOUT
             and q.dtype == ttnn.bfloat16
+            and k is not None  # V41_POOL_DEAD=drop: a dropped store takes no dense path
             and k.layout == ttnn.TILE_LAYOUT
             and (k.dtype == ttnn.bfloat16 or ("sq8" in _ik.IXL and k.dtype == ttnn.bfloat8_b))
         ):
