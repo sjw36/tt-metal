@@ -46,6 +46,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.cache import KV_REGROUP, WINDOW_SLOT, V
 from models.demos.deepseek_v3_d_p.tt.v41.ccl import fabric_num_links
 from models.demos.deepseek_v3_d_p.tt.v41.indexer_kernels import _cores, _split
 from models.demos.deepseek_v3_d_p.tt.v41.layout import SP_AXIS, V41MeshLayout
+from models.demos.deepseek_v3_d_p.tt.v41.pool_split import POOL_SPLIT, SplitOwners
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, MlaKvCacheGeometry
 
 ROWS = 32  # the decode tile
@@ -489,6 +490,16 @@ class V41DecodePool:
         self.index_format = index_format or pool_index_format()
         assert self.index_format in ("bf16", "bfp8"), self.index_format
         assert self.index_format == "bf16" or not parking, "bfp8 index keys: no parking"
+        # V41_POOL_SPLIT=index (tt/v41/pool_split.py): the index keys and
+        # pages split by user over the TP columns, column u % tp holding slot u at local slot u // tp; bfp8 keys only
+        self.split = SplitOwners(mesh_device, users_per_rank, ROWS) if "index" in POOL_SPLIT else None
+        key_users = users_per_rank if self.split is None else self.split.local_users
+        if self.split is not None:
+            assert self.index_format == "bfp8", "V41_POOL_SPLIT=index: bfp8 index keys only"
+            print(
+                f"V41_POOL_SPLIT index: {key_users} of {users_per_rank} slots' index keys a column (slot u on column "
+                f"u % {self.tp})"
+            )
         for src, slot in self.slots.items():
             fmt = kv_format if src >= 0 else MlaKvCacheFormat.BF16_RM
             w = fmt.storage_width(self.kv_geometry) if src >= 0 else config.HEAD_DIM
@@ -510,7 +521,7 @@ class V41DecodePool:
                 # cap + 32 rows per slot: the indexer's causal window starts past the slot's rows, the last tile
                 # (never written, zero keys) is what it scores there
                 assert (slot.cap + 32) % 32 == 0, slot.cap  # a user's rows start on a tile and a block page
-                rows = users_per_rank * (slot.cap + 32)
+                rows = key_users * (slot.cap + 32)
                 if self.index_format == "bfp8":
                     # zeros filled on device (replicated_zeros' slice_write would relabel a bfp8 tensor bf16)
                     def zeros(shape):
@@ -522,7 +533,7 @@ class V41DecodePool:
                             memory_config=ttnn.DRAM_MEMORY_CONFIG,
                         )
 
-                    self.index_k[src] = zeros([users_per_rank, 1, slot.cap + 32, idim])
+                    self.index_k[src] = zeros([key_users, 1, slot.cap + 32, idim])
                     if src == config.CANDIDATE_SOURCE_LAYER:
                         self.index_k_blocks[src] = zeros([1, rows // BLOCK_ROWS, 32, 32])
                     assert all(t.dtype == ttnn.bfloat8_b for t in (self.index_k[src], *self.index_k_blocks.values()))
@@ -675,6 +686,12 @@ class V41DecodePool:
         keys (bf16, at most a step's tile of them) are encoded once and written by ``scatter_bfp8_keys``."""
         if self.index_format == "bfp8":
             assert keys.shape[2] <= 64, ("bfp8 index keys: the step's rows; a join copies pages", tuple(keys.shape))
+            own = None
+            if self.split is not None:
+                # V41_POOL_SPLIT=index: user i's key to its owner column's local slot i // tp, skipped elsewhere
+                assert dst_base == 0, dst_base
+                own = idx = self.split.own_writes(idx, stride)
+                stride = 0
             encoded = to_bfp8_key_tiles(keys)
             scatter_bfp8_keys(encoded, self.index_k[source], idx, dst_base=dst_base, stride=stride, rows=rows)
             if source in self.index_k_blocks:
@@ -682,6 +699,8 @@ class V41DecodePool:
                     encoded, self.index_k_blocks[source], idx, dst_base=dst_base, stride=stride, rows=rows
                 )
             ttnn.deallocate(encoded)
+            if own is not None:
+                ttnn.deallocate(own)
             return
         scatter_rows(keys, self.index_k[source], idx, dst_base=dst_base, stride=stride, rows=rows)
         if source in self.index_k_blocks:
@@ -714,6 +733,11 @@ class V41DecodePool:
         }
         for ratio in sorted({self.config.compress_ratio(src) for src in self.slots if src >= 0}):
             inputs[f"comp{ratio}"] = index(width // ratio, torch.zeros(state.start // ratio))
+            if self.split is not None:
+                # V41_POOL_SPLIT=index: the keys' copy on the slot's own column alone
+                inputs[f"keys{ratio}"] = self.split.join_index(
+                    rank, u, width // ratio, torch.zeros(state.start // ratio), self.sp
+                )
         return inputs
 
     def join_ops(self, slot: int, state: V41PrefillState, idx: dict) -> None:
@@ -762,10 +786,12 @@ class V41DecodePool:
                     stride=1,
                     rows=n,
                 )
+            # V41_POOL_SPLIT=index: the keys to the slot's column alone (the others' index the sentinel), its local slot
+            kcomp, ku = (comp, u) if self.split is None else (idx[f"keys{ratio}"], self.split.local(u))
             if state_keys_bfp8:
-                join_bfp8_state_keys(state, src, self.index_k[src], self.index_k_blocks.get(src), comp, u, cap, n)
+                join_bfp8_state_keys(state, src, self.index_k[src], self.index_k_blocks.get(src), kcomp, ku, cap, n)
             elif self.index_format == "bfp8":
-                join_bfp8_keys(state.index_k[src], self.index_k[src], self.index_k_blocks.get(src), comp, u, cap, n)
+                join_bfp8_keys(state.index_k[src], self.index_k[src], self.index_k_blocks.get(src), kcomp, ku, cap, n)
             else:
                 self.write_index_keys(src, state.index_k[src], comp, dst_base=u * (cap + 32), stride=1, rows=n)
         carry0 = state.window_carry[self.layers[0]]

@@ -623,7 +623,10 @@ class StageDecoder(TtV41BatchDecoder):
                 )
                 if live:
                     k, out = C.CANDIDATE_TOPK_BLOCKS, self.outb["cand"]
-                    for u in range(self.users):
+                    # V41_POOL_SPLIT=index: a column's lists are its own users', row j local slot
+                    # j's, carried chip to chip to the same column of the next stage
+                    split = self.pool.split
+                    for u in range(self.users if split is None else split.local_users):
                         ids = candidates[u].ids  # [1, 1, 1, k] (single query) or the tile's [1, 1, ROWS, k]
                         row = ids if int(ids.shape[2]) == 1 else ttnn.slice(ids, [0, 0, u, 0], [1, 1, u + 1, k])
                         ttnn.experimental.slice_write(row, out, [0, 0, u, 0], [1, 1, u + 1, k], [1, 1, 1, 1])

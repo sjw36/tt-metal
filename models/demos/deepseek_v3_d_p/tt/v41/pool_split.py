@@ -1,0 +1,186 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""The decode pool split across a mesh row's TP columns (``V41_POOL_SPLIT``).
+
+Unset (the default), every store of ``V41DecodePool`` is replicated over the TP columns and nothing here runs.
+``V41_POOL_SPLIT=index``: the index keys (``index_k`` and the candidate source's block pages) are split by user:
+column ``c`` holds the slots ``u`` with ``u % tp == c`` (``SplitOwners.owner``) at local slot ``u // tp``, so a
+column's stores are ``users / tp`` slots wide. Each column selects for its own users only: the step's index query,
+head weights and pins are taken to the column's users' rows (``own_query``, ``own_pins``; a one-hot matmul and
+``own_words``, both exact), the unchanged selection programs run on ``users / tp`` rows against the local keys, and
+the selections are gathered over the columns into the tile every column's attention reads (``gather_topk``). The
+candidate source's published blocks stay with their column (only its own users' consumers read them). Every row of
+the gathered selection is the replicated selection's row bit for bit: the programs work row by row and read the same
+words. ``V41_POOL_SPLIT=index,kv`` is not implemented yet and refused."""
+
+import os
+
+import torch
+
+import ttnn
+from models.demos.deepseek_v3_d_p.tt.v41.indexer_kernels import _cores
+
+POOL_SPLIT = frozenset(p for p in os.environ.get("V41_POOL_SPLIT", "").split(",") if p)
+assert POOL_SPLIT <= {"index"}, f"V41_POOL_SPLIT={sorted(POOL_SPLIT)}: only 'index' is implemented"
+SENTINEL = 0xFFFFFFFF
+_KERNEL = "models/demos/deepseek_v3_d_p/tt/v41/kernels/own_words.cpp"
+_HIFI4 = ttnn.types.BlackholeComputeKernelConfig(
+    math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=False, math_approx_mode=False
+)
+_SEEN: set = set()  # said once a what
+
+
+def say_once(what: str, text: str) -> None:
+    if what not in _SEEN:
+        _SEEN.add(what)
+        print(f"V41_POOL_SPLIT {text}")
+
+
+def own_words(src, tables: dict):
+    """``src`` ``[1, 1, 1, N]`` uint32 row-major (one page, the same words on every chip of a mesh row) -> a new
+    tensor of the same shape whose word ``j`` on chip ``(r, c)`` is ``src[sel] + add`` for ``(sel, add) =
+    tables[c][j]`` (the sentinel where ``sel`` or the word is the sentinel; ``kernels/own_words.cpp``)."""
+    assert src.dtype == ttnn.uint32 and src.layout == ttnn.ROW_MAJOR_LAYOUT, (src.dtype, src.layout)
+    shape = tuple(src.shape)
+    assert shape[:3] == (1, 1, 1), shape
+    n = int(shape[3])
+    mesh = src.device()
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 1, n]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+    coords, cores = _cores(mesh, 1)
+    cx, cy = coords[0]
+    accessors = ttnn.TensorAccessorArgs(src).get_compile_time_args() + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+    line = (n * 4 + 63) // 64 * 64
+    fmt = ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=64 + 2 * line)
+    cbs = [ttnn.CBDescriptor(total_size=64 + 2 * line, core_ranges=cores, format_descriptors=[fmt])]
+    mpd = ttnn.MeshProgramDescriptor()
+    rows, cols = tuple(mesh.shape)
+    for r in range(rows):
+        for c in range(cols):
+            table = tables[c]
+            assert len(table) == n, (len(table), n)
+            args = ttnn.RuntimeArgs()
+            args[cx][cy] = [src.buffer_address(), out.buffer_address()] + [int(v) & SENTINEL for pair in table for v in pair]
+            kernel = ttnn.KernelDescriptor(
+                kernel_source=_KERNEL,
+                core_ranges=cores,
+                compile_time_args=[0, n] + list(accessors),
+                runtime_args=args,
+                config=ttnn.ReaderConfigDescriptor(),
+            )
+            coord = ttnn.MeshCoordinate(r, c)
+            mpd[ttnn.MeshCoordinateRange(coord, coord)] = ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=cbs)
+    return ttnn.generic_op([src, out], mpd)
+
+
+class SplitOwners:
+    """Who holds what under ``V41_POOL_SPLIT=index``: user ``u`` of a mesh row on column ``u % tp`` at local slot
+    ``u // tp``; the per-chip tensors and tables that take a mesh row's replicated step to a column's own."""
+
+    def __init__(self, mesh_device, users: int, rows: int):
+        self.mesh_device = mesh_device
+        self.sp, self.tp = tuple(mesh_device.shape)
+        self.users, self.rows = users, rows
+        assert self.tp > 1, "V41_POOL_SPLIT on one column: nothing to split"
+        assert users % self.tp == 0, f"V41_POOL_SPLIT: {users} users a pool do not divide over {self.tp} columns"
+        self.local_users = users // self.tp
+        # the query's one-hot: row j of column c's is user j * tp + c's (rows past the column's users zero)
+        host = torch.zeros(1, self.tp, rows, rows, dtype=torch.float32)
+        for c in range(self.tp):
+            for j in range(self.local_users):
+                host[0, c, j, self.user(c, j)] = 1.0
+        self.onehot = ttnn.from_torch(
+            host,
+            device=mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, (self.sp, self.tp), dims=(None, 1)),
+        )
+        self._write_tables: dict = {}
+        sent = (SENTINEL, 0)
+        self.pin_tables = {
+            c: [(self.user(c, j), 0) if j < self.local_users else sent for j in range(rows)] for c in range(self.tp)
+        }
+
+    def owner(self, u: int) -> int:
+        return u % self.tp
+
+    def local(self, u: int) -> int:
+        return u // self.tp
+
+    def user(self, c: int, j: int) -> int:
+        return j * self.tp + c
+
+    def own_query(self, q, w):
+        """The index query ``q`` ``[1, H, ROWS, D]`` and head weights ``w`` ``[1, 1, ROWS, H]`` (bf16 tiles, row u
+        user u's on every column) -> the column's: row j user ``j * tp + c``'s, the rows past its users zero. A
+        one-hot matmul, one 1.0 a row in fp32 accumulation: every value moves exactly."""
+        heads = int(q.shape[1])
+        qc = ttnn.experimental.nlp_concat_heads(q)
+        qo = ttnn.matmul(self.onehot, qc, dtype=ttnn.bfloat16, compute_kernel_config=_HIFI4)
+        ttnn.deallocate(qc)
+        q_own, _, _ = ttnn.experimental.nlp_create_qkv_heads(qo, num_heads=heads, num_kv_heads=0, transpose_k_heads=False)
+        ttnn.deallocate(qo)
+        w_own = ttnn.matmul(self.onehot, w, dtype=ttnn.bfloat16, compute_kernel_config=_HIFI4)
+        return q_own, w_own
+
+    def own_pins(self, newest):
+        """The tile's pin page ``[1, 1, 1, ROWS]`` (word u user u's newest row) -> the column's (word j user ``j * tp
+        + c``'s; the sentinel past its users)."""
+        return own_words(newest, self.pin_tables)
+
+    def own_writes(self, idx, stride: int):
+        """A step's write index ``[1, 1, 1, ROWS]`` (word i user i's row within its slot, ``scatter_rows`` at
+        ``dst_base + i * stride + idx[i]``) -> the column's for ``stride`` 0: user i's word plus its local slot's
+        first row (``(i // tp) * stride``) on its owner's column, the sentinel on the others."""
+        n = int(idx.shape[3])
+        key = (n, stride)
+        if key not in self._write_tables:
+            self._write_tables[key] = {
+                c: [(i, self.local(i) * stride) if self.owner(i) == c else (SENTINEL, 0) for i in range(n)]
+                for c in range(self.tp)
+            }
+        return own_words(idx, self._write_tables[key])
+
+    def gather_topk(self, topk, ccl, pad):
+        """The column's selections ``[1, 1, ROWS, K]`` uint32 row-major (row j user ``j * tp + c``'s, ``j <
+        local_users``) -> the tile's ``[1, 1, ROWS, K]`` on every column (row u user u's, then ``pad``, the sentinel
+        rows past the users): one all-gather over the columns."""
+        k = int(topk.shape[3])
+        mine = ttnn.slice(topk, [0, 0, 0, 0], [1, 1, self.local_users, k])
+        # gathered as tiles (a row-major uint32 row gathered by all_gather_async has arrived as stale memory:
+        # batch_decode DeviceSampler.gather); the layout moves are exact
+        tiles = ttnn.to_layout(mine, ttnn.TILE_LAYOUT)
+        ttnn.deallocate(mine)
+        gathered = ccl.tp_all_gather(tiles, dim=1)  # [1, tp, local_users, K]: column-major
+        ttnn.deallocate(tiles)
+        both = ttnn.to_layout(gathered, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(gathered)
+        if self.local_users > 1:
+            both = ttnn.permute(both, (0, 2, 1, 3))  # [1, local_users, tp, K]: row j * tp + c
+        rows = ttnn.reshape(both, [1, 1, self.users, k])
+        return ttnn.concat([rows, pad], dim=2) if pad is not None else rows
+
+    def join_index(self, rank: int, u: int, n: int, values: torch.Tensor, sp: int):
+        """The join's key index of slot (``rank``, ``u``): ``values`` on the slot's chip ``(rank, owner(u))``, the
+        sentinel on every other chip (a per-chip host tensor ``[1, 1, 1, n]`` a chip)."""
+        host = torch.full((sp, self.tp, 1, n), -1, dtype=torch.int32)
+        host[rank, self.owner(u), 0, : values.numel()] = values.to(torch.int32)
+        return ttnn.from_torch(
+            host,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, (sp, self.tp), dims=(0, 1)),
+        )
+
+
+class NoMasks:
+    """``masks`` under the split: the additive masks are the tile's rows in user order, which the column's own rows
+    are not; the selections the split takes are the unmasked ones (V41_DECODE_INDEX_MASK=drop, V41_SK_ATTN=...,imask)."""
+
+    def __getitem__(self, ratio):
+        raise AssertionError("V41_POOL_SPLIT=index: a masked selection is not split (needs imask and INDEX_MASK=drop)")
+
+    def get(self, ratio, default=None):
+        return self[ratio]

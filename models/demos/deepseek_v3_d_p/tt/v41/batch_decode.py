@@ -62,6 +62,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.moe import TtV41Moe
 from models.demos.deepseek_v3_d_p.tt.v41.moe_c1 import _SENTINEL as C1_ONEHOT_SENTINEL
 from models.demos.deepseek_v3_d_p.tt.v41.moe_c1 import C1Moe
 from models.demos.deepseek_v3_d_p.tt.v41.pool import RING, V41DecodePool, pool_index_format, scatter_rows, to_bfp8_rows
+from models.demos.deepseek_v3_d_p.tt.v41.pool_split import NoMasks, say_once  # V41_POOL_SPLIT (kv-pool-split)
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_post
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_check
 from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import SK_MHC, take_prenormed, take_qdq
@@ -1757,6 +1758,27 @@ class TtV41BatchDecoder(TtV41Decoder):
         return out
 
     def _index_body(self, indexer: TtV41Indexer, x, qr, source: int, masks, candidates: dict | None):
+        """``_index_local``; under ``V41_POOL_SPLIT=index`` its column's selections gathered
+        over the columns into the tile's (row u user u's on every column), the published blocks the column's own."""
+        topk, published = self._index_local(indexer, x, qr, source, masks, candidates)
+        split = self.pool.split
+        if split is None:
+            return topk, published
+        out = split.gather_topk(topk, indexer.ccl, self.pad_topk)
+        ttnn.deallocate(topk)
+        return out, published
+
+    def _split_pad(self, split):
+        """The sentinel rows past a column's users (``V41_POOL_SPLIT=index``), allocated once."""
+        if getattr(self, "_split_pad_rows", None) is None:
+            self._split_pad_rows = self._replicated(
+                torch.full((1, 1, ROWS - split.local_users, self.config.INDEX_TOPK), -1, dtype=torch.int32),
+                ttnn.uint32,
+                ttnn.ROW_MAJOR_LAYOUT,
+            )
+        return self._split_pad_rows
+
+    def _index_local(self, indexer: TtV41Indexer, x, qr, source: int, masks, candidates: dict | None):
         """The indexer of every slot's user over its index keys -> (top-k rows ``[1, 1, ROWS, INDEX_TOPK]`` uint32
         row-major, row u slot u's selection (the pad rows all sentinels); the candidate source's published
         ``CandidateBlocks`` per user, else None). The selection is the prefill's (``TtV41Indexer.select``) with the
@@ -1768,6 +1790,13 @@ class TtV41BatchDecoder(TtV41Decoder):
         assert (cap + 32) % 32 == 0, cap  # the score's width, a segment_max input
         pins = DecodePins(self.inputs[f"newest{cfg.compress_ratio(source)}"])
         cos, sin = self.inputs["ropec"]
+        users, pad_rows = self.users, self.pad_topk
+        split = pool.split
+        if split is not None:
+            # V41_POOL_SPLIT=index:
+            # this column's users alone, against its own keys (local slot j = user j * tp + c)
+            assert not self.single_query, "V41_POOL_SPLIT=index: the single-query scorer is not split"
+            users, pad_rows = split.local_users, self._split_pad(split)
         k = pool.index_k[source]  # [users, 1, cap + 32, idim], tiled by every write: no conversion of the history
         blocks_of = pool.index_k_blocks.get(source)
         in_blocks = (
@@ -1819,6 +1848,11 @@ class TtV41BatchDecoder(TtV41Decoder):
             and k.layout == ttnn.TILE_LAYOUT
             and (k.dtype == ttnn.bfloat16 or ("sq8" in _ik.IXL and k.dtype == ttnn.bfloat8_b))
         )
+        if split is not None:
+            # V41_POOL_SPLIT=index on the fused query: bq / w0's row-major forms are made for
+            # the tile's users; the split takes their tiled forms and the column's rows of them (own_query, exact),
+            # so the paths below run on their own conditions with the tiled query
+            rows_cand = rows_sq = rows_sq20 = False
         rows = rows_cand or rows_sq or rows_sq20
         q_rm_b = w_rm_b = None
         q = ttnn.linear(fp8_qdq(qr), indexer.wq_b, compute_kernel_config=indexer.compute_kernel_config)
@@ -1854,6 +1888,13 @@ class TtV41BatchDecoder(TtV41Decoder):
             w = indexer.ccl.tp_all_reduce(ttnn.linear(x, indexer.weights_proj))
         if q is None and not rows:  # pragma: no cover
             raise AssertionError("bq rows without a rows path")
+        if split is not None:
+            # every program below on the column's users' rows (row j user j * tp + c), its own keys and pins;
+            # _index_body gathers the selections over the columns
+            say_once(f"index{source}", f"index source {source}: {split.local_users} of {self.users} users a column")
+            q, w = split.own_query(q, w)
+            pins = DecodePins(split.own_pins(pins.newest))
+            masks = NoMasks()
         config = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=min(256, cap + 32), head_group_size=0)
         parts, published = [], {} if indexer.is_candidate_source else None
         if rows_cand or (
@@ -1861,8 +1902,8 @@ class TtV41BatchDecoder(TtV41Decoder):
             and CANDIDATE_BATCH
             and in_blocks
             and not single
-            and all(candidates[u] is candidates[0] and candidates[u].ids is not None for u in range(self.users))
-            and int(candidates[0].ids.shape[2]) >= self.users
+            and all(candidates[u] is candidates[0] and candidates[u].ids is not None for u in range(users))
+            and int(candidates[0].ids.shape[2]) >= users
             and q.layout == ttnn.TILE_LAYOUT
             and q.dtype == ttnn.bfloat16
             and not q.memory_config().is_sharded()
@@ -1871,9 +1912,9 @@ class TtV41BatchDecoder(TtV41Decoder):
             # user's rows addressed in place (no per-user copies), the tile's pad rows written by the id map
             if source not in _IXL_CAND_SEEN:
                 _IXL_CAND_SEEN.add(source)
-                print(f"V41_IXL cand source {source}: {self.users} users' candidate rows in place")
+                print(f"V41_IXL cand source {source}: {users} users' candidate rows in place")
             topk = indexer.select_users_rows(
-                q, w, blocks_of, pins.newest, candidates[0].ids, self.users, cap + 32, cfg.INDEX_TOPK, ROWS,
+                q, w, blocks_of, pins.newest, candidates[0].ids, users, cap + 32, cfg.INDEX_TOPK, ROWS,
                 q_rm=q_rm_b, w_rm=w_rm_b,
             )
             return topk, published
@@ -1883,7 +1924,7 @@ class TtV41BatchDecoder(TtV41Decoder):
             CANDIDATE_BATCH
             and in_blocks
             and not single
-            and all(candidates[u].ids is not None for u in range(self.users))
+            and all(candidates[u].ids is not None for u in range(users))
         ):
             # V41_DECODE_CANDIDATE_BATCH=users: every user's candidate rows in one scorer call and one top-k (package
             # C4), each user's selection the per-user call's bit for bit
@@ -1892,8 +1933,8 @@ class TtV41BatchDecoder(TtV41Decoder):
                 w_rm,
                 blocks_of,
                 pins.newest,
-                [candidates[u].ids for u in range(self.users)],
-                self.users,
+                [candidates[u].ids for u in range(users)],
+                users,
                 cap,
                 cap + 32,
                 cfg.INDEX_TOPK,
@@ -1937,10 +1978,10 @@ class TtV41BatchDecoder(TtV41Decoder):
                 and _ska_rr_ok(q, k, {"b": 1})
             ):
                 shared = ttnn.allocate_tensor_on_device(
-                    ttnn.Shape([1, 1, self.users, cap + 32]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, q.device(),
+                    ttnn.Shape([1, 1, users, cap + 32]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, q.device(),
                     q.memory_config(),
                 )
-            for u in range(0 if rows_sq20 else self.users):
+            for u in range(0 if rows_sq20 else users):
                 length = ttnn.slice(pins.newest, [0, 0, 0, u], [1, 1, 1, u + 1]) if bound else None
                 bounded_score = {"kv_len_tensor": length, "kv_len_offset": 1} if score_bound else {}
                 sc = _ska_score(q, k, w, cap, u, config, bounded_score, source, out=shared, row=None if shared is None else u)
@@ -1955,20 +1996,20 @@ class TtV41BatchDecoder(TtV41Decoder):
             irows = "irows" in SK_ATTN and imask
             if irows and source not in _SKA_IROWS_SEEN:
                 _SKA_IROWS_SEEN.add(source)
-                print(f"V41_SK_ATTN irows source {source}: the selection on {self.users} live rows")
+                print(f"V41_SK_ATTN irows source {source}: the selection on {users} live rows")
             # V41_IXL=ls: the pad rows by the id map
-            ls = "ls" in _ik.IXL and irows and self.users < ROWS
+            ls = "ls" in _ik.IXL and irows and users < ROWS
             topk, blocks = select_source_users(
                 indexer, scores, mask, pins, cfg.INDEX_TOPK, score_bound, imask, live_only=irows,
                 rows_out=ROWS if ls else None, sb_max=sb_max,
             )
-            for u in range(self.users):
+            for u in range(users):
                 published[u] = blocks
             if ls and topk.shape[2] == ROWS:
                 return topk, published
-            if self.users < ROWS:
-                mine = ttnn.slice(topk, [0, 0, 0, 0], [1, 1, self.users, topk.shape[3]])
-                return ttnn.concat([mine, self.pad_topk], dim=2), published
+            if users < ROWS:
+                mine = ttnn.slice(topk, [0, 0, 0, 0], [1, 1, users, topk.shape[3]])
+                return ttnn.concat([mine, pad_rows], dim=2), published
             return topk, published
         # V41_SK_ATTN=...,itopk: a dense source's bounded, unmasked
         # selections in ONE top-k program (tt/v41/ska_index.py topk_rows): row u of user u's score under user u's
@@ -1994,24 +2035,24 @@ class TtV41BatchDecoder(TtV41Decoder):
             if source not in _IXL_SQ_SEEN:
                 _IXL_SQ_SEEN.add(source)
                 keys = " from bfp8 keys (sq8)" if k.dtype == ttnn.bfloat8_b else ""
-                print(f"V41_IXL sq source {source}: {self.users} users' one-row scores{keys}")
-            q_rm = _ik.q_rows(q, self.users) if q_rm_b is None else q_rm_b
+                print(f"V41_IXL sq source {source}: {users} users' one-row scores{keys}")
+            q_rm = _ik.q_rows(q, users) if q_rm_b is None else q_rm_b
             w_rm = ttnn.to_layout(w, ttnn.ROW_MAJOR_LAYOUT) if w_rm_b is None else w_rm_b
             if "topk" in _ik.IXL:
                 # V41_IXL=topk (the reordered class): the bounded top-512 in
                 # two stages over the grid, the tile's pad rows written as the sentinel
-                topk = _ik.sq_topk(q_rm, w_rm, k, pins.newest, self.users, cfg.INDEX_TOPK, ROWS)
+                topk = _ik.sq_topk(q_rm, w_rm, k, pins.newest, users, cfg.INDEX_TOPK, ROWS)
                 ttnn.deallocate(q_rm)
                 ttnn.deallocate(w_rm)
                 return topk, published
-            sc = _ik.sq_scores(q_rm, w_rm, k, pins.newest, self.users)
+            sc = _ik.sq_scores(q_rm, w_rm, k, pins.newest, users)
             ttnn.deallocate(q_rm)
             ttnn.deallocate(w_rm)
-            lengths = [ttnn.slice(pins.newest, [0, 0, 0, u], [1, 1, 1, u + 1]) for u in range(self.users)]
-            parts.append(topk_rows([sc] * self.users, lengths, cfg.INDEX_TOPK, _SKA_INDEX_ORDER))
+            lengths = [ttnn.slice(pins.newest, [0, 0, 0, u], [1, 1, 1, u + 1]) for u in range(users)]
+            parts.append(topk_rows([sc] * users, lengths, cfg.INDEX_TOPK, _SKA_INDEX_ORDER))
             ttnn.deallocate(sc)
-            if self.users < ROWS:
-                parts.append(self.pad_topk)
+            if users < ROWS:
+                parts.append(pad_rows)
             return ttnn.concat(parts, dim=2), published
         # V41_IXL=row: a dense source's itopk scores write row u of one
         # [users, W] score (score_rr ``row``), which topk_rows reads at row u as it reads row u of user u's own score
@@ -2029,10 +2070,10 @@ class TtV41BatchDecoder(TtV41Decoder):
             and _ska_rr_ok(q, k, {"b": 1})
         ):
             row_shared = ttnn.allocate_tensor_on_device(
-                ttnn.Shape([1, 1, self.users, cap + 32]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, q.device(),
+                ttnn.Shape([1, 1, users, cap + 32]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, q.device(),
                 q.memory_config(),
             )
-        for u in range(self.users):
+        for u in range(users):
             if batched is not None:
                 parts.append(batched[u])
                 continue
@@ -2102,16 +2143,16 @@ class TtV41BatchDecoder(TtV41Decoder):
                 published[u] = blocks
             parts.append(ttnn.slice(topk, [0, 0, u, 0], [1, 1, u + 1, topk.shape[3]]))
         if row_scores:
-            assert not parts and len(row_scores) == self.users, (len(parts), len(row_scores))
+            assert not parts and len(row_scores) == users, (len(parts), len(row_scores))
             if source not in _SKA_ITOPK_SEEN:
                 _SKA_ITOPK_SEEN.add(source)
-                print(f"V41_SK_ATTN itopk source {source}: {self.users} users in one top-k program")
+                print(f"V41_SK_ATTN itopk source {source}: {users} users in one top-k program")
             parts.append(topk_rows(row_scores, row_lengths, cfg.INDEX_TOPK, _SKA_INDEX_ORDER))
             for i, s in enumerate(row_scores):
                 if all(s is not t for t in row_scores[:i]):
                     ttnn.deallocate(s)
-        if self.users < ROWS:
-            parts.append(self.pad_topk)
+        if users < ROWS:
+            parts.append(pad_rows)
         return ttnn.concat(parts, dim=2), published
 
     def _index_c1(self, indexer: TtV41Indexer, x, qr, source: int, candidates: CandidateBlocks | None, sel_all):
@@ -2121,6 +2162,7 @@ class TtV41BatchDecoder(TtV41Decoder):
         ``[1, 1, ROWS, INDEX_TOPK]`` uint32 row-major, the candidate source's published ``CandidateBlocks`` of the
         live user or None). ``sel_all``: the one-hot that repeats the live row over the tile (``c1all``)."""
         cfg, pool = self.config, self.pool
+        assert pool.split is None, "V41_POOL_SPLIT=index: the c1 capture is not split"
         cap = pool.slots[source].cap
         ratio = cfg.compress_ratio(source)
         usr, pin_n = self.inputs[f"c1usr{ratio}"], self.inputs[f"c1pin{ratio}"]
