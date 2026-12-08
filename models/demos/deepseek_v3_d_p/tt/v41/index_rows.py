@@ -31,10 +31,12 @@ def _dram_rows(t, what: str) -> None:
     assert memory.buffer_type == ttnn.BufferType.DRAM and not memory.is_sharded(), f"index rows {what}: DRAM"
 
 
-def fused_index_rows(window, compressed, base: int, stride: int, users: int):
+def fused_index_rows(window, compressed, base: int, stride: int, users: int, positional: bool = False):
     """``[1, 1, R, W]`` window rows and ``[1, 1, R, C]`` selected compressed rows (uint32 row-major, DRAM-interleaved,
     the sentinel 0xFFFFFFFF) -> ``[1, 1, R, W + C]``: the window part as it is, each selected row plus
-    ``base + min(u, users - 1) * stride`` for row ``u``, the sentinel kept."""
+    ``base + min(u, users - 1) * stride`` for row ``u``, the sentinel kept. ``positional`` (V41_POOL_SPLIT=...,pos,
+    the positional layout): each selected row's position ``j`` in its row in place of its word, the same offset and
+    sentinel (the staging region's rows: ``pool_split.stage_rows``' positions without their six tile programs)."""
     _dram_rows(window, "window")
     _dram_rows(compressed, "compressed")
     r, w, c = int(window.shape[2]), int(window.shape[3]), int(compressed.shape[3])
@@ -66,7 +68,8 @@ def fused_index_rows(window, compressed, base: int, stride: int, users: int):
         compile_time_args=[0, w, c]
         + ttnn.TensorAccessorArgs(window).get_compile_time_args()
         + ttnn.TensorAccessorArgs(compressed).get_compile_time_args()
-        + ttnn.TensorAccessorArgs(out).get_compile_time_args(),
+        + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+        + [int(positional)],
         runtime_args=args,
         config=ttnn.ReaderConfigDescriptor(),
     )

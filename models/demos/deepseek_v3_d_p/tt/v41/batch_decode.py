@@ -2231,6 +2231,8 @@ class TtV41BatchDecoder(TtV41Decoder):
             if hit is None or hit[0] is not compressed:
                 say_once(f"kv{src}", f"kv source {src}: the selection's rows staged from the owner columns")
                 hit = staged[src] = (compressed, stage_rows(pool, src, compressed, ccl, copy_pages))
+            if hit[1] is None:  # V41_POOL_SPLIT=...,pos: the positions in the one program
+                return fused_index_rows(window, compressed, pool.staging_row(src), pool.topk, pool.users, positional=True)
             return fused_index_rows(window, hit[1], pool.staging_row(src), pool.topk, pool.users)
         if INDEX_ROWS == "fused" and _fusable(layer, window, compressed):
             # one data-movement program for the eight below (tt/v41/index_rows.py; bit-identical integer moves)

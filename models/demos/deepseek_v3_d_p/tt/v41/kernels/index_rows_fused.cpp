@@ -7,12 +7,15 @@
 // row_start + row_count) of the [R, W + C] uint32 row-major output,
 //   out[u, j]     = window[u, j]                                       for j < W
 //   out[u, W + j] = comp[u, j] == SENTINEL ? SENTINEL : comp[u, j] + base + min(u, users - 1) * stride   for j < C
+// or, with POSITIONAL (V41_POOL_SPLIT=...,pos), the selection's position in place of its word:
+//   out[u, W + j] = comp[u, j] == SENTINEL ? SENTINEL : j + base + min(u, users - 1) * stride            for j < C
+// (pool_split.stage_rows' positions: where(eq(sel, -1), -1, iota), offset to the staging region).
 // which is batch_decode._index_rows' tilize, int32 typecast, eq / add / where, uint32 typecast, untilize and concat
 // (the int32 add and the uint32 add have the same bits; the where writes -1, i.e. SENTINEL). All three tensors are
 // DRAM-interleaved, one page per row. Data movement only.
 //
 // compile_time_args = [cb_scratch, W, C, TensorAccessorArgs(window)..., TensorAccessorArgs(comp)...,
-//                      TensorAccessorArgs(out)...]
+//                      TensorAccessorArgs(out)..., POSITIONAL]
 // runtime args      = [window_addr, comp_addr, out_addr, row_start, row_count, base, stride, users]
 
 #include <cstdint>
@@ -36,6 +39,7 @@ void kernel_main() {
     constexpr auto window_args = TensorAccessorArgs<3>();
     constexpr auto comp_args = TensorAccessorArgs<window_args.next_compile_time_args_offset()>();
     constexpr auto out_args = TensorAccessorArgs<comp_args.next_compile_time_args_offset()>();
+    constexpr uint32_t POSITIONAL = get_compile_time_arg_val(out_args.next_compile_time_args_offset());
     constexpr uint32_t SENTINEL = 0xFFFFFFFFu;
     static_assert((W * 4) % 64 == 0, "the compressed part starts 64-byte aligned in L1");
 
@@ -57,7 +61,7 @@ void kernel_main() {
         const uint32_t off = base + (u < users ? u : users - 1) * stride;
         for (uint32_t j = W; j < W + C; ++j) {
             const uint32_t v = row[j];
-            row[j] = v == SENTINEL ? SENTINEL : v + off;
+            row[j] = v == SENTINEL ? SENTINEL : (POSITIONAL ? j - W : v) + off;
         }
         noc_async_write(row_l1, out.get_noc_addr(u, 0), (W + C) * 4);
     }

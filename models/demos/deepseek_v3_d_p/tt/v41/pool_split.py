@@ -22,7 +22,14 @@ column copies its users' selected rows into a staging tensor (``kernels/kv_gathe
 tensors are gathered over the columns (one ``all_gather_async``) and copied into the KV tensor's staging region, and
 the layer's index rows point there: selection i of user u at ``staging + u * INDEX_TOPK + i`` (``stage_rows``). The
 copies move bytes, so ``sparse_sdpa`` reads the replicated pool's row values in the same order. One user a column
-only (``users == tp``): the gather's column order is then the user order."""
+only (``users == tp``): the gather's column order is then the user order.
+
+``V41_POOL_SPLIT=index,kv,pos`` (ported without the fabric form):
+``stage_rows`` stages as above but returns no positions; the layer's index rows are
+``fused_index_rows(..., positional=True)`` over the selection itself, which writes selection i of user u as
+``staging + u * INDEX_TOPK + i`` (the sentinel kept) in the one program it already is, in place of the positions' six
+tile programs (to_layout, typecast, eq, where, typecast, to_layout). The same integers, so bit-identical by
+construction."""
 
 import os
 
@@ -32,8 +39,10 @@ import ttnn
 from models.demos.deepseek_v3_d_p.tt.v41.indexer_kernels import _cores
 
 POOL_SPLIT = frozenset(p for p in os.environ.get("V41_POOL_SPLIT", "").split(",") if p)
-assert POOL_SPLIT <= {"index", "kv"}, f"V41_POOL_SPLIT={sorted(POOL_SPLIT)}: index, kv"
+assert POOL_SPLIT <= {"index", "kv", "pos"}, f"V41_POOL_SPLIT={sorted(POOL_SPLIT)}: index, kv, pos"
 assert "kv" not in POOL_SPLIT or "index" in POOL_SPLIT, "V41_POOL_SPLIT=kv needs index (the owner selects)"
+assert "pos" not in POOL_SPLIT or "kv" in POOL_SPLIT, "V41_POOL_SPLIT=pos needs kv (it indexes the staged rows)"
+POSITIONAL = "pos" in POOL_SPLIT  # stage_rows returns no positions
 SENTINEL = 0xFFFFFFFF
 _KERNEL = "models/demos/deepseek_v3_d_p/tt/v41/kernels/own_words.cpp"
 _HIFI4 = ttnn.types.BlackholeComputeKernelConfig(
@@ -251,6 +260,8 @@ def stage_rows(pool, src: int, sel, ccl, copy_pages):
     assert staging % 2 == 0, staging
     copy_pages(gathered, kv, pool.zero_page(), dst_page=staging // 2, row0=0, pages_per_group=4, rows_per_group=0)
     ttnn.deallocate(gathered)
+    if POSITIONAL:  # V41_POOL_SPLIT=...,pos: the positions are fused_index_rows' (positional=True)
+        return None
     comp = ttnn.typecast(ttnn.to_layout(sel, ttnn.TILE_LAYOUT), ttnn.int32)
     pos = ttnn.where(ttnn.eq(comp, -1), -1, pool.topk_iota(k))
     ttnn.deallocate(comp)
