@@ -7,6 +7,11 @@
 // the standalone kernel is the wrapper kernels/sk_out_writer.cpp (CTO = 0, SEMO = 0, RT0 = 0). Converted
 // mechanically: no other change to the body.
 #pragma once
+// SKX_CH / SKX_NCH / SKX_FOFF, when
+// defined, trim the reduce-scatter's exchange to part of each bf16 tile: SKX_NCH chunks of SKX_CH bytes at tile
+// offsets c * SKX_FOFF (faces 0-1 rows 0-15: one chunk of 1,024; rows 0-3: two of 128 at 0 and 512), packed
+// SKX_NCH * SKX_CH bytes a tile in the send and receive areas; the final owners zero the rest of a received slot
+// while the exchange runs. Undefined: the code as it was.
 // Writer of the attention's output chain (tt/v41/sk_attn.py SkOut; kernels/sk_out_reader.cpp has the dataflow).
 // wo_a owner (g, n): its QDQ'd tile into the chip hub's cb_xb page g * NA + n, then QR + 1 on the hub. Every core: each
 // wo_b column j's partial (bf16) to its destination chip c = j / NF: c = my_pos into this core's own cb_sum page
@@ -76,7 +81,13 @@ inline void phase_sk_out_writer(const uint32_t RT0) {
         } else {
             const uint32_t send = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(info.get_write_ptr());
             const uint32_t idx = c < my_pos ? c : c - 1;
+#ifdef SKX_CH
+            for (uint32_t xc = 0; xc < SKX_NCH; ++xc) {
+                noc_async_write(bo.get_read_ptr() + xc * SKX_FOFF, get_noc_addr(hub_nx, hub_ny, send + (idx * NF + j % NF) * (SKX_CH * SKX_NCH) + xc * SKX_CH), SKX_CH);
+            }
+#else
             noc_async_write(bo.get_read_ptr(), get_noc_addr(hub_nx, hub_ny, send + (idx * NF + j % NF) * X_TILE), X_TILE);
+#endif
             noc_async_write_barrier();
             noc_semaphore_inc(get_noc_addr(hub_nx, hub_ny, G_PARTS), 1);
         }

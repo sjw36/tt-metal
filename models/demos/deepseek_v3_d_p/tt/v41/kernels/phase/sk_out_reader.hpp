@@ -7,6 +7,11 @@
 // the standalone kernel is the wrapper kernels/sk_out_reader.cpp (CTO = 0, SEMO = 0, RT0 = 0). Converted
 // mechanically: no other change to the body but the fabric connection index read through an index word.
 #pragma once
+// SKX_CH / SKX_NCH / SKX_FOFF, when
+// defined, trim the reduce-scatter's exchange to part of each bf16 tile: SKX_NCH chunks of SKX_CH bytes at tile
+// offsets c * SKX_FOFF (faces 0-1 rows 0-15: one chunk of 1,024; rows 0-3: two of 128 at 0 and 512), packed
+// SKX_NCH * SKX_CH bytes a tile in the send and receive areas; the final owners zero the rest of a received slot
+// while the exchange runs. Undefined: the code as it was.
 // Reader of the attention's output chain (tt/v41/sk_attn.py SkOut). The class
 // docstring has the phases. Semaphores (program, on every core): GO (set by the chip hub, core 0: 2 = wo_b's row
 // multicast, 3 = the reduce-scatter's exchange done), XREADY (on a group hub: its row's senders), GGO (set by a
@@ -415,11 +420,16 @@ inline void phase_sk_out_reader(const uint32_t RT0, SegConns* sc = nullptr) {
             if (q == my_pos) {
                 continue;
             }
-            const uint32_t src = send_l1 + (q < my_pos ? q : q - 1) * NF * X_TILE;
+#ifdef SKX_CH
+            constexpr uint32_t XSL = NF * SKX_CH * SKX_NCH;  // a peer's trimmed slice
+#else
+            constexpr uint32_t XSL = NF * X_TILE;
+#endif
+            const uint32_t src = send_l1 + (q < my_pos ? q : q - 1) * XSL;
             const uint32_t slot = my_pos < q ? my_pos : my_pos - 1;  // this chip's slice in chip q's receive area
-            const uint32_t dst = recv_l1 + slot * NF * X_TILE;  // on chip q (its hub's L1, or unused: RECV_DRAM)
+            const uint32_t dst = recv_l1 + slot * XSL;  // on chip q (its hub's L1, or unused: RECV_DRAM)
             const uint32_t qi = q < my_pos ? q : q - 1;
-            for (uint32_t off = 0, k = 0; off < NF * X_TILE; off += PAYLOAD, ++k) {
+            for (uint32_t off = 0, k = 0; off < XSL; off += PAYLOAD, ++k) {
                 volatile PACKET_HEADER_TYPE* hs = nullptr;
                 if constexpr (NB_SEND) {
                     hs = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(h_data + (qi * PKTS + k) * 256);
@@ -427,7 +437,7 @@ inline void phase_sk_out_reader(const uint32_t RT0, SegConns* sc = nullptr) {
                 // the DRAM buffer's bank mapping is the same on every chip (one mesh tensor), so the local
                 // accessor's address for (slot, off) is chip q's
                 const uint64_t dst_noc = RECV_DRAM ? recvA.get_noc_addr(slot, off) : safe_get_noc_addr(hub_nx, hub_ny, dst + off, 0);
-                send(q, src + off, dst_noc, PAYLOAD, false, LINKS == 2 ? (k & 1) : 0, hs);
+                send(q, src + off, dst_noc, XSL - off < PAYLOAD ? XSL - off : PAYLOAD, false, LINKS == 2 ? (k & 1) : 0, hs);
             }
             for (uint32_t l = 0; l < LINKS; ++l) {
                 send(q, 0, safe_get_noc_addr(hub_nx, hub_ny, gsem_rx_addr, 0), 0, true, l);
@@ -487,14 +497,33 @@ inline void phase_sk_out_reader(const uint32_t RT0, SegConns* sc = nullptr) {
             cf.push_back(NJ * NK);
         }
         sum.reserve_back(TP);  // slot my_pos is written by this core's writer (its own partial)
+#ifdef SKX_CH
+        for (uint32_t q = 0; q < TP; ++q) {  // the peers' slots zeroed while the exchange runs (rows not received)
+            if (q != my_pos) {
+                volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sum.get_write_ptr() + q * X_TILE);
+                for (uint32_t i = 0; i < X_TILE / 4; ++i) {
+                    z[i] = 0;
+                }
+            }
+        }
+        asm volatile("" ::: "memory");
+#endif
         gsem_wait_flag(go, gsem_flag_value(gE, 3));
         const uint32_t recv = inf[1];  // the chip hub's receive area (cb_info, multicast at GO = 2)
         noc_async_read_set_trid(5);
         for (uint32_t q = 0; q < TP; ++q) {
             if (q != my_pos) {
                 const uint32_t idx = q < my_pos ? q : q - 1;
+#ifdef SKX_CH
+                constexpr uint32_t XTB = SKX_CH * SKX_NCH;
+                for (uint32_t xc = 0; xc < SKX_NCH; ++xc) {
+                    const uint64_t src_noc = RECV_DRAM ? recvA.get_noc_addr(idx, fin * XTB + xc * SKX_CH) : get_noc_addr(hub_nx, hub_ny, recv + (idx * NF + fin) * XTB + xc * SKX_CH);
+                    noc_async_read(src_noc, sum.get_write_ptr() + q * X_TILE + xc * SKX_FOFF, SKX_CH);
+                }
+#else
                 const uint64_t src_noc = RECV_DRAM ? recvA.get_noc_addr(idx, fin * X_TILE) : get_noc_addr(hub_nx, hub_ny, recv + (idx * NF + fin) * X_TILE);
                 noc_async_read(src_noc, sum.get_write_ptr() + q * X_TILE, X_TILE);
+#endif
             }
         }
         noc_async_read_barrier_with_trid(5);

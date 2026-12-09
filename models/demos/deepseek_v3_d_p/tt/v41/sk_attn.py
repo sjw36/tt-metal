@@ -655,8 +655,11 @@ class SkOut:
                         for (x, yy), args in rt[role][risc].items():
                             ra[x][yy] = list(args)
                         index[(role, risc)] = len(kernels)
+                        from models.demos.deepseek_v3_d_p.tt.v41.sk_carry import skx_defines
+
+                        dl = skx_defines(self, exchange=True) if name in ("sk_out_reader", "sk_out_writer") else []
                         kernels.append(ttnn.KernelDescriptor(kernel_source=f"{_KERNELS}/{name}.cpp", core_ranges=pieces.roles[role]["cores"],
-                                                             compile_time_args=ct, runtime_args=ra, config=config))
+                                                             compile_time_args=ct, runtime_args=ra, config=config, **({"defines": dl} if dl else {})))
                 sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=cores, initial_value=0) for s, cores in pieces.sems]
                 prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=pieces.cbs)
                 hl = self.hub_logical
@@ -792,5 +795,9 @@ def sk_out_for(attn) -> SkOut:
             sk = attn._sk_out = SkOut(wa, wb, attn.mesh_device, tp=attn.tp, recv_dram=RECV_DRAM)
         if RECV_DRAM:
             extra += ", the receive area in DRAM (V41_SK_OUT_RECV_DRAM=1)"
+        from models.demos.deepseek_v3_d_p.tt.v41.sk_carry import XTRIM
+
+        if XTRIM:
+            extra += f", the exchange trimmed to rows 0-{int(XTRIM) - 1} (V41_L1I_XTRIM={XTRIM})"
         logger.info(f"SkOut installed (layer {getattr(attn, 'layer', None)}){extra}")  # a line a layer to confirm it took
     return sk

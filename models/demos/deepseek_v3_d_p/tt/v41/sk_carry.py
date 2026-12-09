@@ -27,6 +27,8 @@ written otherwise, so a nonzero word is sticky and ``check()`` reads them all. B
 any capture. Routing as the probe's: 2D unicast to the destination chip's fabric node, the connection to the first
 hop toward it along the boundary's axis."""
 
+import os
+
 import torch
 
 import ttnn
@@ -36,6 +38,26 @@ _KERNELS = "models/demos/deepseek_v3_d_p/tt/v41/kernels"
 _ELEM = {ttnn.float32: 4, ttnn.uint32: 4, ttnn.bfloat16: 2}
 NSLOT = 8  # a sender core's L1 slots: a batch of reads issued together, then sent
 STATUS_WORDS = 64  # a status page: 256 bytes, four 64-byte slots
+
+
+# ``V41_L1I_XTRIM`` = 16 or 4 trims the TP reduce-scatter exchange of every
+# SkOut and SkMoeTail to rows 0-15 (faces 0-1 of each bf16 tile) or rows 0-3; unset or empty: the code as it was.
+XTRIM_FORMS = {"": None, "16": (1024, 1, 512), "4": (128, 2, 512)}
+XTRIM = os.environ.get("V41_L1I_XTRIM", "")
+assert XTRIM in XTRIM_FORMS, f"V41_L1I_XTRIM={XTRIM!r}: 16, 4 or unset"
+
+
+def skx_defines(obj, exchange: bool = False, prefix: str = "SKX") -> list:
+    """``obj.skx`` =
+    (chunk, nchunk, foff), set by a probe (the L1 intermediates probes, not in this tree), as the kernels' <prefix>_CH / _NCH / _FOFF defines; for an exchange
+    (SkOut, SkMoeTail) with no ``skx`` of its own, ``V41_L1I_XTRIM``'s form; else none (the code as it was)."""
+    skx = obj.__dict__.get("skx")
+    if skx is None and exchange:
+        skx = XTRIM_FORMS[XTRIM]
+    if not skx:
+        return []
+    ch, nch, foff = skx
+    return [(f"{prefix}_CH", str(ch)), (f"{prefix}_NCH", str(nch)), (f"{prefix}_FOFF", str(foff))]
 
 
 def _sign(v: int) -> int:

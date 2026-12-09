@@ -452,7 +452,9 @@ class SkMoeTail:
                     ra = ttnn.RuntimeArgs()
                     for (x, yy), args in rt["tail"][risc].items():
                         ra[x][yy] = list(args)
-                    dl = pieces.defines.get(("tail", risc), [])
+                    from models.demos.deepseek_v3_d_p.tt.v41.sk_carry import skx_defines
+
+                    dl = list(pieces.defines.get(("tail", risc), [])) + (skx_defines(self, exchange=True) if risc != "compute" else [])
                     kernels.append(ttnn.KernelDescriptor(kernel_source=f"{_KERNELS}/{name}.cpp", core_ranges=pieces.roles["tail"]["cores"],
                                                          compile_time_args=ct, runtime_args=ra, config=config, **({"defines": dl} if dl else {})))
                 sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=cores, initial_value=0) for s, cores in pieces.sems]
@@ -678,7 +680,10 @@ def install_sk_moe_tail(v41_moe) -> None:
     tail = SkTailReduce(moe.reduce_module, moe.mesh_device, hidden)
     moe.reduce_module = tail
     moe.shared_expert = SkSharedPartial(moe.shared_expert, tail)
-    logger.info(f"SkMoeTail installed: hidden {hidden}, {tail.sk.NW} workers x {tail.sk.TPC} tiles, PAYLOAD {tail.sk.PAYLOAD}")
+    from models.demos.deepseek_v3_d_p.tt.v41.sk_carry import XTRIM
+
+    xt = f", the exchange trimmed to rows 0-{int(XTRIM) - 1} (V41_L1I_XTRIM={XTRIM})" if XTRIM else ""
+    logger.info(f"SkMoeTail installed: hidden {hidden}, {tail.sk.NW} workers x {tail.sk.TPC} tiles, PAYLOAD {tail.sk.PAYLOAD}{xt}")
 
 
 class SkTopk:

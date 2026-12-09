@@ -7,6 +7,11 @@
 // the standalone kernel is the wrapper kernels/sk_tail_writer.cpp (CTO = 0, SEMO = 0, RT0 = 0). Converted
 // mechanically: no other change to the body.
 #pragma once
+// SKX_CH / SKX_NCH / SKX_FOFF, when
+// defined, trim the reduce-scatter's exchange to part of each bf16 tile: SKX_NCH chunks of SKX_CH bytes at tile
+// offsets c * SKX_FOFF (faces 0-1 rows 0-15: one chunk of 1,024; rows 0-3: two of 128 at 0 and 512), packed
+// SKX_NCH * SKX_CH bytes a tile in the send and receive areas; the final owners zero the rest of a received slot
+// while the exchange runs. Undefined: the code as it was.
 // Writer of the decode MoE's tail as one program a chip (tt/v41/sk_moe.py SkMoeTail; kernels/sk_tail_reader.cpp has
 // the dataflow). A worker's partial tiles: into its own cb_sum (slot jj * TP + my_pos) if they are this chip's
 // columns, else into the hub's send area (cb_info's first word, once the hub's GO = 1). A final owner then writes
@@ -89,7 +94,13 @@ inline void phase_sk_tail_writer(const uint32_t RT0) {
             gsem_wait_flag(gsem_ptr(G_GO), gsem_flag_value(gE, 1));
             const uint32_t send = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(info.get_write_ptr());
             const uint32_t idx = c < my_pos ? c : c - 1;
+#ifdef SKX_CH
+            for (uint32_t xc = 0; xc < SKX_NCH; ++xc) {
+                noc_async_write(out.get_read_ptr() + xc * SKX_FOFF, get_noc_addr(hub_nx, hub_ny, send + (idx * NF + (j0 + jj) % NF) * (SKX_CH * SKX_NCH) + xc * SKX_CH), SKX_CH);
+            }
+#else
             noc_async_write(out.get_read_ptr(), get_noc_addr(hub_nx, hub_ny, send + (idx * NF + (j0 + jj) % NF) * X_TILE), X_TILE);
+#endif
         }
         noc_async_write_barrier();
         out.pop_front(1);

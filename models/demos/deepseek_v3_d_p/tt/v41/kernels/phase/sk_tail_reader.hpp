@@ -7,6 +7,11 @@
 // the standalone kernel is the wrapper kernels/sk_tail_reader.cpp (CTO = 0, SEMO = 0, RT0 = 0). Converted
 // mechanically: no other change to the body but the two fabric connection indices made relative to RT0.
 #pragma once
+// SKX_CH / SKX_NCH / SKX_FOFF, when
+// defined, trim the reduce-scatter's exchange to part of each bf16 tile: SKX_NCH chunks of SKX_CH bytes at tile
+// offsets c * SKX_FOFF (faces 0-1 rows 0-15: one chunk of 1,024; rows 0-3: two of 128 at 0 and 512), packed
+// SKX_NCH * SKX_CH bytes a tile in the send and receive areas; the final owners zero the rest of a received slot
+// while the exchange runs. Undefined: the code as it was.
 // Reader of the decode MoE's tail as one program a chip (tt/v41/sk_moe.py SkMoeTail).
 // Logical core 0 is the hub; cores 1 .. NW are the workers, worker w owning column tiles j0 .. j0 + TPC - 1 of the
 // hidden width (all of one chip's quarter, so a worker is either a final owner or a sender).
@@ -131,7 +136,9 @@ inline void phase_sk_tail_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     static_assert(!EP || (K == 2 && GH == 2), "EP: slots own, peer; two SP ranks");
     constexpr uint32_t NS = 4, NJ = 4, NK = NS + 1, NCOEF = NJ * NK;  // hc_post: 4 streams, h first
     constexpr uint32_t K1 = K + 1;
+#ifndef SKX_CH
     static_assert((NF * X_TILE) % PAYLOAD == 0, "a peer's slice must be whole packets");
+#endif
     static_assert(T <= 32, "one tile of tokens");
     (void)SHARED_ROW_TILES;
 
@@ -209,10 +216,15 @@ inline void phase_sk_tail_reader(const uint32_t RT0, SegConns* sc = nullptr) {
             if (q == my_pos) {
                 continue;
             }
-            const uint32_t src = send_l1 + (q < my_pos ? q : q - 1) * NF * X_TILE;
-            const uint32_t dst = recv_l1 + (my_pos < q ? my_pos : my_pos - 1) * NF * X_TILE;  // on chip q
-            for (uint32_t off = 0; off < NF * X_TILE; off += PAYLOAD) {
-                send(q, src + off, safe_get_noc_addr(hub_nx, hub_ny, dst + off, 0), PAYLOAD, false);
+#ifdef SKX_CH
+            constexpr uint32_t XSL = NF * SKX_CH * SKX_NCH;  // a peer's trimmed slice
+#else
+            constexpr uint32_t XSL = NF * X_TILE;
+#endif
+            const uint32_t src = send_l1 + (q < my_pos ? q : q - 1) * XSL;
+            const uint32_t dst = recv_l1 + (my_pos < q ? my_pos : my_pos - 1) * XSL;  // on chip q
+            for (uint32_t off = 0; off < XSL; off += PAYLOAD) {
+                send(q, src + off, safe_get_noc_addr(hub_nx, hub_ny, dst + off, 0), XSL - off < PAYLOAD ? XSL - off : PAYLOAD, false);
             }
             send(q, 0, safe_get_noc_addr(hub_nx, hub_ny, gsem_rx_addr, 0), 0, true);
         }
@@ -543,6 +555,17 @@ inline void phase_sk_tail_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     // a final owner: the peers' partials from the hub's receive area once the exchange is done
     if (fin_owner) {
         sum.reserve_back(TP * TPC);  // slots jj * TP + my_pos are written by this core's writer
+#ifdef SKX_CH
+        for (uint32_t zs = 0; zs < TP * TPC; ++zs) {  // the peers' slots zeroed while the exchange runs (rows not received)
+            if (zs % TP != my_pos) {
+                volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sum.get_write_ptr() + zs * X_TILE);
+                for (uint32_t i = 0; i < X_TILE / 4; ++i) {
+                    z[i] = 0;
+                }
+            }
+        }
+        asm volatile("" ::: "memory");
+#endif
         gsem_wait_flag(go, gsem_flag_value(gE, 2));
         const uint32_t recv = inf[1];
         for (uint32_t jj = 0; jj < TPC; ++jj) {
@@ -550,7 +573,13 @@ inline void phase_sk_tail_reader(const uint32_t RT0, SegConns* sc = nullptr) {
             for (uint32_t q = 0; q < TP; ++q) {
                 if (q != my_pos) {
                     const uint32_t idx = q < my_pos ? q : q - 1;
+#ifdef SKX_CH
+                    for (uint32_t xc = 0; xc < SKX_NCH; ++xc) {
+                        noc_async_read(get_noc_addr(hub_nx, hub_ny, recv + (idx * NF + fin) * (SKX_CH * SKX_NCH) + xc * SKX_CH), sum.get_write_ptr() + (jj * TP + q) * X_TILE + xc * SKX_FOFF, SKX_CH);
+                    }
+#else
                     noc_async_read(get_noc_addr(hub_nx, hub_ny, recv + (idx * NF + fin) * X_TILE), sum.get_write_ptr() + (jj * TP + q) * X_TILE, X_TILE);
+#endif
                 }
             }
         }

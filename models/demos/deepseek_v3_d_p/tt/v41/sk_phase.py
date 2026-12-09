@@ -629,8 +629,13 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
                     for core in cores:
                         kindex[(core, risc)] = len(kernels)
                     kd = dict(kernel_source=f"{_KERNELS}/seg_{name}_{lab}_{risc}.cpp", core_ranges=core_set, compile_time_args=ct_all, runtime_args=ra, config=config)
+                    from models.demos.deepseek_v3_d_p.tt.v41.sk_carry import XTRIM, XTRIM_FORMS
+
+                    if XTRIM and risc != "compute":  # SkOut's phase reads SKX_; no other phase does
+                        ch, nch, foff = XTRIM_FORMS[XTRIM]
+                        kd["defines"] = [("SKX_CH", str(ch)), ("SKX_NCH", str(nch)), ("SKX_FOFF", str(foff))]
                     if ARENA:
-                        kd["defines"] = [("SK_ARENA", "1")]  # the kernels' arena form (gen_seg.py's #ifdef SK_ARENA blocks)
+                        kd["defines"] = kd.get("defines", []) + [("SK_ARENA", "1")]  # the kernels' arena form (gen_seg.py's #ifdef SK_ARENA blocks)
                         if CRTA:  # the group's tables, a phase, as common runtime arguments: [off_k] x NPH then the tables
                             kd["defines"].append(("SK_ARENA_CRTA", "1"))
                             W = 3 if risc == "compute" else 2
