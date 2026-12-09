@@ -10,7 +10,11 @@
 //   O = W @ S           row 0 = sum_h w[h] * S[h, :] (fp32 accumulation over the heads, HiFi4), packed bf16
 // The writer takes row 0 of every O tile.
 //
-// compile_time_args = []; runtime args = [].
+// BFP8 (V41_IXL=sq8): cb_k holds the bfp8 store's bfloat8_b K tiles as read;
+// srcA is reconfigured between the bf16 tilizes, the bfp8 K of Q K^T and the bf16 S of W S (srcB stays bf16), as
+// candscore_compute.cpp's BFP8 does. HiFi4 on the same values: the same products as bf16 K tiles holding them.
+//
+// compile_time_args = [BFP8]; runtime args = [].
 
 #include <cstdint>
 
@@ -49,6 +53,7 @@ void kernel_main() {
     constexpr uint32_t cb_s = tt::CBIndex::c_7;
     constexpr uint32_t cb_out = tt::CBIndex::c_16;
     constexpr uint32_t DIM_TILES = 4;
+    constexpr bool BFP8 = get_compile_time_arg_val(0) != 0;
 
     DataflowBuffer md(cb_md);
     DataflowBuffer q(cb_q);
@@ -65,12 +70,18 @@ void kernel_main() {
     const uint32_t count = read_tile_value(cb_md, 0, 0);
     md.pop_front(1);
 
+    if constexpr (BFP8) {
+        reconfig_data_format_srca(cb_qrm);  // the tilizes read bf16 rows through srcA
+    }
     tilize_blocks<DIM_TILES, cb_qrm, cb_q>(1);
     tilize_blocks<1, cb_wrm, cb_w>(1);
     q.wait_front(DIM_TILES);
     w.wait_front(1);
     for (uint32_t i = 0; i < count; ++i) {
         matmul_init(cb_q, cb_k, 1);
+        if constexpr (BFP8) {
+            reconfig_data_format_srca(cb_k);
+        }
         pack_relu_config(ReluConfig::zero());
         kt.wait_front(DIM_TILES);
         s.reserve_back(1);
@@ -87,6 +98,9 @@ void kernel_main() {
         pack_relu_config(ReluConfig::none());
 
         matmul_init(cb_w, cb_s, 0);
+        if constexpr (BFP8) {
+            reconfig_data_format_srca(cb_s);
+        }
         s.wait_front(1);
         out.reserve_back(1);
         tile_regs_acquire();

@@ -1732,13 +1732,14 @@ class TtV41BatchDecoder(TtV41Decoder):
             and q.layout == ttnn.TILE_LAYOUT
             and q.dtype == ttnn.bfloat16
             and k.layout == ttnn.TILE_LAYOUT
-            and k.dtype == ttnn.bfloat16
+            and (k.dtype == ttnn.bfloat16 or ("sq8" in _ik.IXL and k.dtype == ttnn.bfloat8_b))
         ):
             # V41_IXL=sq (the regrouped-sums class):
             # each user's bounded score of its own query alone (sq_scores), then itopk's one top-k program
             if source not in _IXL_SQ_SEEN:
                 _IXL_SQ_SEEN.add(source)
-                print(f"V41_IXL sq source {source}: {self.users} users' one-row scores")
+                keys = " from bfp8 keys (sq8)" if k.dtype == ttnn.bfloat8_b else ""
+                print(f"V41_IXL sq source {source}: {self.users} users' one-row scores{keys}")
             q_rm = _ik.q_rows(q, self.users)
             w_rm = ttnn.to_layout(w, ttnn.ROW_MAJOR_LAYOUT)
             if "topk" in _ik.IXL:

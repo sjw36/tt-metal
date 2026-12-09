@@ -48,8 +48,13 @@ IXL = frozenset(p for p in os.environ.get("V41_IXL", "").split(",") if p)
 # u computed for user u's query alone, its 32 heads as the Q tile's rows (sq_scores), in place of score_rr's 32 rows.
 # ``topk`` (with ``sq``; the reordered class): the dense sources' bounded top-512 in two stages over the grid
 # (sq_topk) in place of itopk's one top-k program, a row a core.
-assert IXL <= {"gather", "idmap", "cand", "row", "wred", "sq", "topk"}, IXL
+# ``sq8`` (with ``sq``): ``sq`` also on bfloat8_b index keys
+# (TT_V41_POOL_INDEX_FORMAT=bfp8): the reader takes the store's 1,088-byte tiles and the unpacker expands them, srcA
+# reconfigured as candscore_compute.cpp's BFP8 does; the keys' values are bfp8-exact (pool.py), so the scores are bf16
+# keys' sq scores bit for bit. Without it, bfp8 keys fall back to itopk.
+assert IXL <= {"gather", "idmap", "cand", "row", "wred", "sq", "topk", "sq8"}, IXL
 assert "topk" not in IXL or "sq" in IXL, "V41_IXL=topk needs sq (it splits sq's score)"
+assert "sq8" not in IXL or "sq" in IXL, "V41_IXL=sq8 needs sq (it widens sq to bfp8 keys)"
 IXL_CHECK = int(os.environ.get("V41_IXL_CHECK", "0") or 0)
 _IXL_SEEN: set = set()  # said once a shape
 _ixl_checked = [0]
@@ -388,14 +393,18 @@ def sq_scores(q_rm, w_rm, k, newest, users: int, parts: int | None = None, split
     + 1)``'s row u in candscore_compute.cpp's arithmetic (per head relu(q . k) rounded to bf16, the heads summed by
     W @ S in fp32), the columns of key tiles past the bound not written (kernels/ixl_sq_*.cpp). ``q_rm`` [>= users,
     32 * 128] and ``w_rm`` [>= users, 32] bf16 row-major (``q_rows``, the untilized head weights), ``k`` the source's
-    index keys bf16 TILE [users, 1, T, 128], ``newest`` the tile's pin page [1, 1, 1, <= 32]. Each user's key tiles
+    index keys bf16 TILE [users, 1, T, 128] or (``V41_IXL=sq8``) the bfp8 store's bfloat8_b
+    tiles of that shape, read as 1,088-byte pages, ``newest`` the tile's pin page [1, 1, 1, <= 32]. Each user's key tiles
     are dealt round-robin over ``parts`` cores (default: the grid split evenly over the users). Not bit-identical to
     score_rr (another accumulation order): the regrouped-sums class."""
     _check_row_major(q_rm, ttnn.bfloat16, "sq query")
     _check_row_major(w_rm, ttnn.bfloat16, "sq weights")
     pin_rows = _pin_rows(newest, users)
     assert pin_rows and newest.shape[3] <= 32, tuple(newest.shape)
-    assert k.layout == ttnn.TILE_LAYOUT and k.dtype == ttnn.bfloat16 and k.shape[0] >= users and k.shape[3] == 128
+    assert k.layout == ttnn.TILE_LAYOUT and k.dtype in (ttnn.bfloat16, ttnn.bfloat8_b), (k.layout, k.dtype)
+    assert k.shape[0] >= users and k.shape[3] == 128, tuple(k.shape)
+    bfp8 = k.dtype == ttnn.bfloat8_b
+    k_page = _BFP8_TILE_BYTES if bfp8 else _TILE_BYTES
     assert q_rm.shape[3] == 32 * 128 and w_rm.shape[3] == 32 and q_rm.shape[2] >= users and w_rm.shape[2] >= users
     t_len = int(k.shape[2])
     assert t_len % 32 == 0
@@ -425,7 +434,7 @@ def sq_scores(q_rm, w_rm, k, newest, users: int, parts: int | None = None, split
         ttnn.KernelDescriptor(
             kernel_source=f"{_KERNEL_DIR}/ixl_sq_reader.cpp",
             core_ranges=cores,
-            compile_time_args=[0, 1, 6, 3, tt_, pin_rows]
+            compile_time_args=[0, 1, 6, 3, tt_, pin_rows, k_page]
             + ttnn.TensorAccessorArgs(q_rm).get_compile_time_args()
             + ttnn.TensorAccessorArgs(w_rm).get_compile_time_args()
             + ttnn.TensorAccessorArgs(k).get_compile_time_args()
@@ -446,7 +455,7 @@ def sq_scores(q_rm, w_rm, k, newest, users: int, parts: int | None = None, split
         ttnn.KernelDescriptor(
             kernel_source=f"{_KERNEL_DIR}/ixl_sq_compute.cpp",
             core_ranges=cores,
-            compile_time_args=[],
+            compile_time_args=[int(bfp8)],
             runtime_args=c_args,
             config=ttnn.ComputeConfigDescriptor(
                 math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
@@ -460,7 +469,7 @@ def sq_scores(q_rm, w_rm, k, newest, users: int, parts: int | None = None, split
         _cb(3, 128, cores, dtype=ttnn.uint32, page=128),  # the count mailbox (and the reader's pin page)
         _cb(4, 4 * _TILE_BYTES, cores),  # Q tiles [heads, dims]
         _cb(5, _TILE_BYTES, cores),  # W tile
-        _cb(6, 2 * 4 * _TILE_BYTES, cores),  # K tiles [keys, dims], double-buffered
+        _cb(6, 2 * 4 * k_page, cores, ttnn.bfloat8_b if bfp8 else ttnn.bfloat16, k_page),  # K tiles, double-buffered
         _cb(7, 2 * _TILE_BYTES, cores),  # S = relu(Q K^T)
         _cb(16, 2 * _TILE_BYTES, cores),  # O = W S (row 0)
         _cb(8, writer_scratch, cores, page=writer_scratch),

@@ -15,7 +15,10 @@
 // (a mailbox page, word 0), the user's query (q_rm row u: [32 heads, 128] row-major, 4 tile-sized pages), its head
 // weights (w_rm row u as row 0 of a zero page), then 4 K tiles a key tile (index_k tiled [U, 1, T, 128]: no tilize).
 //
-// compile_time_args = [cb_qrm, cb_wrm, cb_k, cb_md, TT (key tiles a slot), PIN_ROWS, TensorAccessorArgs(q)...,
+// K_PAGE (V41_IXL=sq8): a key tile's bytes, 2,048 (bf16) or 1,088 (the bfp8
+// store's bfloat8_b tiles, the same tile index); the compute's unpacker expands bfp8 itself.
+//
+// compile_time_args = [cb_qrm, cb_wrm, cb_k, cb_md, TT (key tiles a slot), PIN_ROWS, K_PAGE, TensorAccessorArgs(q)...,
 //                      TensorAccessorArgs(w)..., TensorAccessorArgs(k)..., TensorAccessorArgs(pin)...]
 // runtime args      = [q_addr, w_addr, k_addr, pin_addr, user, part, parts]
 
@@ -39,7 +42,8 @@ void kernel_main() {
     constexpr uint32_t cb_md = get_compile_time_arg_val(3);
     constexpr uint32_t TT = get_compile_time_arg_val(4);
     constexpr uint32_t PIN_ROWS = get_compile_time_arg_val(5);
-    constexpr auto q_args = TensorAccessorArgs<6>();
+    constexpr uint32_t K_PAGE = get_compile_time_arg_val(6);
+    constexpr auto q_args = TensorAccessorArgs<7>();
     constexpr auto w_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto k_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
     constexpr auto pin_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
@@ -91,8 +95,8 @@ void kernel_main() {
         kt.reserve_back(DIM_TILES);
         uint32_t l1 = kt.get_write_ptr();
         for (uint32_t d = 0; d < DIM_TILES; ++d) {
-            noc_async_read(k.get_noc_addr((user * TT + t) * DIM_TILES + d, 0), l1, TILE_BYTES);
-            l1 += TILE_BYTES;
+            noc_async_read(k.get_noc_addr((user * TT + t) * DIM_TILES + d, 0), l1, K_PAGE);
+            l1 += K_PAGE;
         }
         noc_async_read_barrier();
         kt.push_back(DIM_TILES);
