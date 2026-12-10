@@ -29,6 +29,7 @@ Streams are ``[1, 1, S/sp, hc_mult * hidden/tp]`` fp32 (per chip its hidden slic
 as in ``tt/v41/mhc.py``; the output stays fp32 (the reference rounds it to bf16, dev-spec D-E).
 """
 
+import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -37,6 +38,7 @@ import numpy as np
 import torch
 
 import ttnn
+from loguru import logger
 from models.common.lightweightmodule import LightweightModule
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.engram import (
     EngramLayout,
@@ -50,6 +52,17 @@ DEAD = -1  # compressed id of a token that takes no part in any n-gram (referenc
 SCALE_BLOCK = 32  # E8M0 scale per 32 table values (reference fp8_block_size)
 GATE_CLAMP = 1e-6  # reference Engram.clamp_value
 STAT_WIDTH = 32  # per-chip partial sums padded to one tile row
+
+
+def engram_b1c_rows() -> int:
+    """``V41_ENGRAM_B1C`` = R > 0: ``forward`` takes the stacked-stats tail (B1+C) when it has at most R
+    rows a chip (decode is 32), and the original tail above that (a 5,120-row prefill chunk is 2,560 a chip); unset,
+    empty or 0: the original tail at every size, the code as it was.
+    (B1+C is bitwise equal at decode size and 0.3 ms a decode gap faster, but costs about 35 ms a prefill
+    chunk at 2,560 rows a chip.)"""
+    v = os.environ.get("V41_ENGRAM_B1C", "").strip()
+    assert v == "" or v.isdigit(), f"V41_ENGRAM_B1C={v!r}: a row count a chip, 0 or unset"
+    return int(v or 0)
 
 ENGRAM_COMPUTE_CONFIG = ttnn.types.BlackholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -432,6 +445,12 @@ class TtV41Engram(LightweightModule):
             qk.contiguous(), device=mesh_device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=tp_cols
         )
         self.scale_expand = _scale_expand(mesh_device, self.head_dim)
+        self.b1c_rows = engram_b1c_rows()
+        if self.b1c_rows:
+            logger.info(
+                f"TtV41Engram layer {layer}: B1+C (the stats as one stacked sum, the tail on dim 1) at up to "
+                f"{self.b1c_rows} rows a chip, the original tail above (V41_ENGRAM_B1C={self.b1c_rows})"
+            )
 
     # --- host side -------------------------------------------------------------------------------------
     def _per_chip(self, host: torch.Tensor, dtype) -> ttnn.Tensor:
@@ -532,6 +551,11 @@ class TtV41Engram(LightweightModule):
         s = t.shape[2]
         return ttnn.slice(t, [0, 0, 0, c * width], [1, 1, s, (c + 1) * width])
 
+    @staticmethod
+    def _planes(t: ttnn.Tensor, lo: int, hi: int) -> ttnn.Tensor:
+        """Planes ``lo:hi`` of dim 1 of a [1, planes, S, 1] tensor."""
+        return ttnn.slice(t, [0, lo, 0, 0], [1, hi, t.shape[2], 1])
+
     def _sum(self, t: ttnn.Tensor) -> ttnn.Tensor:
         return ttnn.sum(t, dim=-1, keepdim=True, compute_kernel_config=ENGRAM_COMPUTE_CONFIG)
 
@@ -594,6 +618,8 @@ class TtV41Engram(LightweightModule):
         # per-chip partial sums over its hidden slice: [sum h^2 (hc) | sum key^2 (hc) | sum h*qk*key (hc) | 0 ...]
         weighted = ttnn.multiply(ttnn.multiply(x, self.qk_weight), key)
         terms = [ttnn.multiply(x, x), ttnn.multiply(key, key), weighted]
+        if seq <= self.b1c_rows:  # V41_ENGRAM_B1C: decode size takes the stacked tail
+            return self._tail_b1c(x, value, terms, inputs.mask)
         stats = [self._sum(self._copy(t, c, local)) for t in terms for c in range(hc)]
         stats = ttnn.concat(stats, dim=-1)
         stats = ttnn.pad(stats, [(0, 0), (0, 0), (0, 0), (0, STAT_WIDTH - 3 * hc)], 0.0)
@@ -615,4 +641,32 @@ class TtV41Engram(LightweightModule):
         if inputs.mask is not None:
             gate = ttnn.multiply(gate, inputs.mask)
         update = ttnn.concat([ttnn.multiply(self._copy(gate, c, 1), value) for c in range(hc)], dim=-1)
+        return ttnn.add(x, update)
+
+    def _tail_b1c(self, x: ttnn.Tensor, value: ttnn.Tensor, terms: list, mask) -> ttnn.Tensor:
+        """``forward``'s tail with B1 and C: the 3 * hc per-chip
+        partial sums as one sum over the slices stacked on dim 1, kept on dim 1 after it ([1, 3 * hc, S, 1]); the TP
+        all-gather on dim 1 (chip-major) and the chip-order sum, the gate and the mask on dim 1. The same per-slice
+        reductions and chip-order sums as the original tail: bit-identical at decode size."""
+        hc, local = self.hc, self.local
+        n = 3 * hc
+        stats = self._sum(ttnn.concat([self._copy(t, c, local) for t in terms for c in range(hc)], dim=1))
+        gathered = self.ccl.tp_all_gather(stats, dim=1)
+        total = self._planes(gathered, 0, n)
+        for t in range(1, self.tp):
+            total = ttnn.add(total, self._planes(gathered, t * n, (t + 1) * n))
+        h_sq, k_sq, dot = (self._planes(total, q * hc, (q + 1) * hc) for q in range(3))
+
+        inv_dim = 1.0 / self.dim
+        rstd = ttnn.multiply(
+            ttnn.rsqrt(ttnn.add(ttnn.multiply(h_sq, inv_dim), self.eps)),
+            ttnn.rsqrt(ttnn.add(ttnn.multiply(k_sq, inv_dim), self.eps)),
+        )
+        dot = ttnn.multiply(ttnn.multiply(dot, rstd), self.dim**-0.5)
+        root = ttnn.sqrt(ttnn.maximum(ttnn.abs(dot), GATE_CLAMP))
+        gate = ttnn.sigmoid(ttnn.where(ttnn.ltz(dot), ttnn.neg(root), root))  # [1, hc, S, 1]
+        gates = [self._planes(gate, c, c + 1) for c in range(hc)]  # each [1, 1, S, 1]
+        if mask is not None:  # [1, 1, S, 1]: 1 = text, 0 = image
+            gates = [ttnn.multiply(g, mask) for g in gates]
+        update = ttnn.concat([ttnn.multiply(g, value) for g in gates], dim=-1)
         return ttnn.add(x, update)
