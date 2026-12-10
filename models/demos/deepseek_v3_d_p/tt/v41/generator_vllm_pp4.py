@@ -83,6 +83,17 @@ structured outputs, penalties) is a logits ticket, as without the sampler. A sam
 request's generator: the request's vLLM ``seed`` when given, else (``V41_SAMPLE_SEED`` set) a seed hashed from it and
 the SHA-1 of the request's prompt ids, else a random one; made at the request's first sampled step, dropped at its
 release. The serial path (groups off) with ``TT_V41_PP4_SAMPLE_ON_DEVICE=1`` uses the same generators.
+
+**Prompts shorter than the window** (on the groups,
+its). The decode step reads a user's whole window ring, 128 rows, so a slot is joined only from
+a prefill of at least ``SLIDING_WINDOW`` tokens (``TtV41BatchDecoder.join``). A prompt of fewer tokens is prefilled
+as any other (its leading queries see the rows the prefill's window index marks absent, as every prompt's first
+rows do) and keeps its group slot unjoined; each of its decode steps then appends the call's token and prefills the
+whole sequence again on the serial set, the pipeline drained first, and takes the next token from that prefill's
+last row. The step whose sequence reaches ``SLIDING_WINDOW`` tokens joins the slot from that prefill, and the
+request decodes as any other from then on. A sampled call's short rows are drawn on the host by the served
+sampler's law (``tests/v41/spec_sample.served_probs`` and ``draw``, one uniform from the request's generator),
+the other rows on the device as before. A prompt of ``SLIDING_WINDOW`` tokens or more never reaches this path.
 """
 
 import os
@@ -99,6 +110,7 @@ from models.demos.deepseek_v3_d_p.tests.v41.mapping_pp4_support import STAGES, P
 from models.demos.deepseek_v3_d_p.tests.v41 import pp4_decode
 from models.demos.deepseek_v3_d_p.tests.v41.pp4_decode import StageDecoder
 from models.demos.deepseek_v3_d_p.tests.v41.pp4_pipeline import PP4Pipeline
+from models.demos.deepseek_v3_d_p.tests.v41 import spec_sample
 from models.demos.deepseek_v3_d_p.tests.v41.weight_cache import weight_cache_dir
 from models.demos.deepseek_v3_d_p.tt.v41.weights import resolve_checkpoint
 
@@ -137,6 +149,23 @@ def _sha1_ids(ids: torch.Tensor) -> str:
 
 def _round_up(x: int, m: int) -> int:
     return -(-x // m) * m
+
+
+class _Short:
+    """A request whose sequence is shorter than the window (the module docstring): its ids so far (the next
+    prefill's input) and its group slot, held unjoined."""
+
+    def __init__(self, ids: list, group: int, slot: int):
+        self.ids, self.group, self.slot = ids, group, slot
+
+
+class _HostRows:
+    """A decode call's ticket with rows answered on the host (short prompts): ``inner`` the device ticket of the
+    call's other rows (or the call's row count when it has none), ``rows`` batch row -> a token id (``sampled``) or
+    fp32 ``[vocab]`` logits."""
+
+    def __init__(self, inner, rows: dict, num_rows: int, sampled: bool):
+        self.inner, self.rows, self.num_rows, self.sampled = inner, rows, num_rows, sampled
 
 
 class DeepseekV41PP4ForCausalLM:
@@ -186,6 +215,7 @@ class DeepseekV41PP4ForCausalLM:
         self.dg = None
         self.gk: dict[int, tuple[int, int]] = {}  # request key -> (group, slot in the group)
         self.gfree: list[list[int]] = []
+        self.short: dict[int, _Short] = {}  # request key -> its short-prompt state, until its slot is joined
         # the device sampler (the module docstring): request key -> its generator; key -> the SHA-1 of its prompt ids
         self.req_gens: dict[int, torch.Generator] = {}
         self.prompt_sha: dict[int, str] = {}
@@ -540,6 +570,7 @@ class DeepseekV41PP4ForCausalLM:
         self.req_gens.pop(key, None)
         self.prompt_sha.pop(key, None)
         if self.dg is not None:
+            self.short.pop(key, None)
             # the slot is free in the books at once; a group in flight still steps its row, whose token the plugin
             # drops, and no join happens before the next drain
             got = self.gk.pop(key, None)
@@ -703,11 +734,14 @@ class DeepseekV41PP4ForCausalLM:
             n = int(prompt_lens[b]) if prompt_lens is not None else int(tokens.shape[1])
             s = int(start_pos[b]) if start_pos is not None else 0
             assert s == 0, f"PP4 prefills a whole prompt in one call (start_pos {s}): raise max_num_batched_tokens"
-            assert n >= C.SLIDING_WINDOW, f"a prompt of {n}: decode needs a full window"
             assert key not in self.gk, f"request {key} prefilled twice"
             m = self._group_of(given, b)
             reqs.append((b, key, n, tokens[b, :n].to(torch.int64), m, self._take_group_slot(key, m)))
-        waved = [q for q in reqs if self.wave is not None and self.wave_on and self.wave.covers(q[2])]
+        waved = [
+            q
+            for q in reqs
+            if self.wave is not None and self.wave_on and q[2] >= C.SLIDING_WINDOW and self.wave.covers(q[2])
+        ]
         rest = [q for q in reqs if q not in waved]
         wave_rec = None
         if waved:
@@ -728,8 +762,11 @@ class DeepseekV41PP4ForCausalLM:
                 logits, _ = self.pipe.prefill(prompt, 1, states=states)
             finally:  # the prefill synchronized its last stage: every MoE of the request has read its config
                 self._free_padding_configs()
-            for s, state in enumerate(states):
-                self.dg.groups[m][s].join(slot, prompt, state)
+            if n < C.SLIDING_WINDOW:  # a short prompt: its slot unjoined, its steps prefills (the module docstring)
+                self.short[key] = _Short([int(t) for t in prompt.tolist()], m, slot)
+            else:
+                for s, state in enumerate(states):
+                    self.dg.groups[m][s].join(slot, prompt, state)
             out[b, 0] = logits[-1]
         dt = time.time() - t0
         self.last = {"prefill_tokens": sum(q[2] for q in reqs), "prefill_s": round(dt, 3), "wave": wave_rec}
@@ -740,16 +777,69 @@ class DeepseekV41PP4ForCausalLM:
         )
         return out
 
+    def _short_steps(self, tokens, page_table, start_pos, params) -> dict:
+        """The call's rows of short requests (``self.short``; the module docstring), each one step by a prefill of
+        its whole sequence on the serial set, the pipeline drained first; a sequence that reaches the window joins
+        its slot from that prefill. -> batch row -> its next token (``params``: drawn by the served law) or fp32
+        logits."""
+        rows = {b: self._key(page_table, b) for b in range(tokens.shape[0])}
+        rows = {b: key for b, key in rows.items() if key in self.short}
+        if not rows:
+            return {}
+        t0 = time.time()
+        self.dg.drain()
+        drained = time.time() - t0
+        host = {}
+        for b, key in rows.items():
+            req = self.short[key]
+            assert start_pos is None or int(start_pos[b]) == len(req.ids), (int(start_pos[b]), len(req.ids))
+            req.ids.append(int(tokens[b, 0]))
+            n = len(req.ids)
+            prompt = torch.tensor(req.ids, dtype=torch.int64)
+            t1 = time.time()
+            states = self.prefill_sets[1 if self.wave is not None else 0]
+            self._padding_configs(self._chunk_lengths(n))
+            try:
+                logits, _ = self.pipe.prefill(prompt, 1, states=states)
+            finally:  # the prefill synchronized its last stage: every MoE of the request has read its config
+                self._free_padding_configs()
+            joined = n >= C.SLIDING_WINDOW
+            if joined:
+                m, slot = req.group, req.slot
+                if not any(g == m and k not in self.short for k, (g, _) in self.gk.items()):
+                    # the group has no joined request: as _take_group_slot, it first takes the groups' largest step
+                    for s in range(STAGES):
+                        self.dg.groups[m][s].pool.step = max(self.dg.groups[g][s].pool.step for g in range(N_GROUPS))
+                for s, state in enumerate(states):
+                    self.dg.groups[m][s].join(slot, prompt, state)
+                del self.short[key]
+            row = logits[-1]
+            if params is not None:
+                k, p, temperature = self._sampling(params, b)
+                gen = self._gen_for(key, params, b)
+                u = float(torch.rand(1, generator=gen, dtype=torch.float64)) if gen is not None else 0.0
+                host[b] = spec_sample.draw(spec_sample.served_probs(row.tolist(), k, p, temperature), u)
+            else:
+                host[b] = row
+            where = f"joined group {req.group} slot {req.slot}" if joined else "not joined"
+            drew = f"; drew {host[b]}" if params is not None else ""
+            logger.info(
+                f"PP4 short prompt: request {key} at {n} tokens, prefilled in {time.time() - t1:.3f} s (drain "
+                f"{drained:.3f} s); {where}{drew}"
+            )
+        return host
+
     def _decode_forward_groups(self, tokens, page_table, start_pos, read_from_device: bool, params=None):
         """``decode_forward`` under TT_V41_PP4_DECODE_GROUPS: one group's rows, one tick -> a ticket
         (``read_from_device=False``) or, read now, fp32 [B, 1, vocab] (``params``, the plugin's device sampling
         parameters: a sampled ticket, ``[B]`` int32 ids)."""
         rows = tokens.shape[0]
+        host = self._short_steps(tokens, page_table, start_pos, params) if self.short else {}
         step, where, m = {}, {}, None
         keys = {}
         for b in range(rows):
             key = self._key(page_table, b)
-            if key == 0:
+            if key == 0 or b in host:
                 continue
             g, slot = self.gk[key]
             assert m is None or g == m, f"a decode call of two groups ({m}, {g})"
@@ -773,6 +863,8 @@ class DeepseekV41PP4ForCausalLM:
                 assert start_pos is None or int(start_pos[b]) == user.position, (int(start_pos[b]), user.position)
             ticket = self.dg.tick(m, step, sampling)
             ticket.rows, ticket.num_rows = where, rows
+        if host:  # the call's short rows, answered on the host (the module docstring)
+            ticket = _HostRows(ticket if ticket is not None else rows, host, rows, params is not None)
         if read_from_device:
             return self.process_decode_output_host(ticket if ticket is not None else rows, is_tokens=params is not None)
         return ticket if ticket is not None else rows
@@ -782,6 +874,15 @@ class DeepseekV41PP4ForCausalLM:
         ticket's logits once its group has left stage 3 -> fp32 [B, 1, vocab] in the call's row order (idle rows
         zero); a sampled ticket (``is_tokens``, the plugin's ``perform_device_sampling``) -> its ids ``[B]`` int32;
         an int (a call with no live row) -> that many zero rows."""
+        if isinstance(tt_out, _HostRows):
+            assert is_tokens == tt_out.sampled, f"PP4 short rows: sampled={tt_out.sampled}, read is_tokens={is_tokens}"
+            out = self.process_decode_output_host(tt_out.inner, is_tokens=is_tokens)
+            for b, v in tt_out.rows.items():
+                if is_tokens:
+                    out[b] = int(v)
+                else:
+                    out[b, 0] = v
+            return out
         if isinstance(tt_out, int):
             if is_tokens:
                 return torch.zeros(tt_out, dtype=torch.int32)
