@@ -321,18 +321,23 @@ class TtV41Indexer(LightweightModule):
             ), "candidates are ratio-1 rows"
             assert SUPERBLOCK % config.CANDIDATE_BLOCK_SIZE == 0
 
-    def w_all_reduce(self, w):
+    def w_all_reduce(self, w, rm: bool = False):
         """``V41_IXL=wred``: ``self.ccl.tp_all_reduce(w)`` for the decode
         tile's head weights ([1, 1, 32, 32] bf16 TILE partial sums over TP), whose reduce-scatter takes ttnn's
         composite path (``composite_common::composite_reduce_scatter``: the 8-column blocks padded to tiles, the native
         ``reduce_scatter``, a slice; then the all-gather's composite). Here the same native ``reduce_scatter`` (the
         composite's arguments: the scatter dim, TP's cluster axis, its links and usable 1-D topology, the default
         compute config) between ``w_tiles``' pad and pick, and the native all-gather of the padded tiles: the sums
-        are the composite's, the rest data movement, so bit-identical by construction (the probe checks it)."""
+        are the composite's, the rest data movement, so bit-identical by construction (the probe checks it). ``rm``
+        (with ``V41_IXL=w0``): the row-major [1, 1, 32, 32] weights the sq and cand paths
+        untilize next, written by the pick itself."""
         tp = self.ccl.tp
         if tp == 1:
-            return w
-        padded = _ik.w_tiles(w, 0, tp)
+            return ttnn.to_layout(w, ttnn.ROW_MAJOR_LAYOUT) if rm else w
+        w0 = "w0" in _ik.IXL
+        padded = _ik.w_tiles_w0(w, 0, tp) if w0 else _ik.w_tiles(w, 0, tp)
+        if w0 and _ik.ixf_checking("w0", "pad"):
+            _ik.ixf_check("w0", "pad", padded, _ik.w_tiles(w, 0, tp))
         rs = ttnn.reduce_scatter(
             padded,
             3,
@@ -344,9 +349,24 @@ class TtV41Indexer(LightweightModule):
         ttnn.deallocate(padded)
         gathered = self.ccl.tp_all_gather(rs, dim=3)
         ttnn.deallocate(rs)
-        out = _ik.w_tiles(gathered, 1, tp)
+        if w0:
+            out = _ik.w_tiles_w0(gathered, 2 if rm else 1, tp)
+            site = "pick-rm" if rm else "pick"
+            if _ik.ixf_checking("w0", site):
+                ref = _ik.w_tiles(gathered, 1, tp)
+                _ik.ixf_check("w0", site, out, ttnn.to_layout(ref, ttnn.ROW_MAJOR_LAYOUT) if rm else ref)
+        else:
+            out = _ik.w_tiles(gathered, 1, tp)
+            if rm:
+                out = ttnn.to_layout(out, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(gathered)
         return out
+
+    def q_b(self, q, cos, sin, users: int | None = None):
+        """``V41_IXL=bq``: ``self.qdq(self.rope(
+        nlp_create_qkv_heads(q), cos, sin))`` of the tiled ``wq_b`` projection as one program (``_ik.q_b``); with
+        ``users`` its rows 0 .. users - 1 row-major (``_ik.q_rows`` of it)."""
+        return _ik.q_b(q, cos, sin, self.rope.trans_mat, self.heads, self.rope.rope_dim, users=users)
 
     def _query_shard(self, t):
         """[1, *, S/sp, W] replicated across TP -> this chip's contiguous quarter of the SP shard."""
@@ -587,7 +607,9 @@ class TtV41Indexer(LightweightModule):
         picks = self._topk_in_rows(rows_u, ids_u, k)  # [1, 1, users + pad, k]
         return [ttnn.slice(picks, [0, 0, u, 0], [1, 1, u + 1, k]) for u in range(users)]
 
-    def select_users_rows(self, q, w, blocks, newest, ids, users: int, slot: int, k: int, rows_out: int):
+    def select_users_rows(
+        self, q, w, blocks, newest, ids, users: int, slot: int, k: int, rows_out: int, q_rm=None, w_rm=None
+    ):
         """``V41_IXL=cand``: ``select_users_in_blocks`` for users 0 ..
         users - 1 from the step's own tensors, no per-user copies: ``q`` the query tiles [1, 32, 32, 128] (rows taken
         out by ``q_rows``), ``w`` the head weights [1, 1, 32, 32] tiled, ``ids`` the published ids [1, 1, >= users,
@@ -595,12 +617,13 @@ class TtV41Indexer(LightweightModule):
         row u < users user u's selection, the rest the sentinel (the decode's pad rows). The scorer reads each user's
         rows in place (``candidate_scores_users``), the top-k ranks the users' rows alone (a row a core: each row's
         picks are the padded call's), and the map writes the rows (``id_map``): row u is the batched call's
-        selection of user u bit for bit by construction."""
+        selection of user u bit for bit by construction. ``q_rm`` / ``w_rm`` (``V41_IXL=bq`` /
+        ``w0``): those rows already made (``q`` / ``w`` then unused)."""
         assert self.uses_candidates and self.ratio == 1
         block = self.config.CANDIDATE_BLOCK_SIZE
-        n = q.shape[2]
-        q_rm = _ik.q_rows(q, users)
-        w_rm = ttnn.to_layout(w, ttnn.ROW_MAJOR_LAYOUT)
+        n = 32 if q is None else q.shape[2]  # the decode tile's rows
+        q_rm = _ik.q_rows(q, users) if q_rm is None else q_rm
+        w_rm = ttnn.to_layout(w, ttnn.ROW_MAJOR_LAYOUT) if w_rm is None else w_rm
         scores = _ik.candidate_scores_users(q_rm, w_rm, blocks, ids, newest, users, n, slot)
         ttnn.deallocate(q_rm)
         ttnn.deallocate(w_rm)

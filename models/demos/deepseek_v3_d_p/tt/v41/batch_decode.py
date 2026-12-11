@@ -181,6 +181,7 @@ _SKA_IROWS_SEEN: set = set()  # V41_SK_ATTN=...,irows: said once a source
 _SKA_KVW_SEEN: set = set()  # V41_SK_ATTN=...,kvw: said once a layer
 _IXL_CAND_SEEN: set = set()  # V41_IXL=cand: said once a source
 _IXL_SQ_SEEN: set = set()  # V41_IXL=sq: said once a source
+_IXF_BQ_SEEN: set = set()  # V41_IXL=bq said once a source
 _ixl_index_checked = [0]  # V41_IXL_CHECK: _index calls checked
 
 
@@ -1607,24 +1608,76 @@ class TtV41BatchDecoder(TtV41Decoder):
         assert (cap + 32) % 32 == 0, cap  # the score's width, a segment_max input
         pins = DecodePins(self.inputs[f"newest{cfg.compress_ratio(source)}"])
         cos, sin = self.inputs["ropec"]
-        q = ttnn.linear(fp8_qdq(qr), indexer.wq_b, compute_kernel_config=indexer.compute_kernel_config)
-        q, _, _ = ttnn.experimental.nlp_create_qkv_heads(
-            q, num_heads=indexer.heads, num_kv_heads=0, transpose_k_heads=False
-        )
-        q = indexer.qdq(indexer.rope(q, cos, sin))
-        if "wred" in _ik.IXL:
-            w = indexer.w_all_reduce(ttnn.linear(x, indexer.weights_proj))
-        else:
-            w = indexer.ccl.tp_all_reduce(ttnn.linear(x, indexer.weights_proj))
         k = pool.index_k[source]  # [users, 1, cap + 32, idim], tiled by every write: no conversion of the history
-        config = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=min(256, cap + 32), head_group_size=0)
-        parts, published = [], {} if indexer.is_candidate_source else None
         blocks_of = pool.index_k_blocks.get(source)
         in_blocks = (
             blocks_of is not None and candidates is not None and any(c.ids is not None for c in candidates.values())
         )
         single = self.single_query
-        if (
+        # V41_IXL=bq / w0 make the sq and cand paths' row-major query and
+        # head weights directly, so which path this call takes is decided before the query is made. The two
+        # predicates are the paths' own conditions below without the query's (the composite's query is always a tiled
+        # bf16 interleaved tensor); with neither word they are not read and the code is the code of record.
+        rows_cand = rows_sq = False
+        if "bq" in _ik.IXL or "w0" in _ik.IXL:
+            rows_cand = (
+                "cand" in _ik.IXL
+                and CANDIDATE_BATCH
+                and in_blocks
+                and not single
+                and all(candidates[u] is candidates[0] and candidates[u].ids is not None for u in range(self.users))
+                and int(candidates[0].ids.shape[2]) >= self.users
+            )
+            rows_sq = (
+                "sq" in _ik.IXL
+                and "itopk" in SK_ATTN
+                and self.index_bound == "all"
+                and self.index_mask == "drop"
+                and not single
+                and not in_blocks
+                and not indexer.is_candidate_source
+                and not indexer.uses_candidates
+                and k.layout == ttnn.TILE_LAYOUT
+                and (k.dtype == ttnn.bfloat16 or ("sq8" in _ik.IXL and k.dtype == ttnn.bfloat8_b))
+            )
+        rows = rows_cand or rows_sq
+        q_rm_b = w_rm_b = None
+        q = ttnn.linear(fp8_qdq(qr), indexer.wq_b, compute_kernel_config=indexer.compute_kernel_config)
+        if "bq" in _ik.IXL and _ik.q_b_ok(q, cos, sin, indexer.heads, indexer.rope.rope_dim):
+            # V41_IXL=bq: heads, RoPE, FP4 QDQ (and q_rows on the sq and cand paths) as one program
+            if source not in _IXF_BQ_SEEN:
+                _IXF_BQ_SEEN.add(source)
+                print(f"V41_IXL bq source {source}: the index query as one program ({'rows' if rows else 'tiles'})")
+            ql = q
+            if rows:
+                q_rm_b, q = indexer.q_b(ql, cos, sin, users=self.users), None
+            else:
+                q = indexer.q_b(ql, cos, sin)
+            site = f"{source}-{'rows' if rows else 'tiles'}"
+            if _ik.ixf_checking("bq", site):
+                ref, _, _ = ttnn.experimental.nlp_create_qkv_heads(
+                    ql, num_heads=indexer.heads, num_kv_heads=0, transpose_k_heads=False
+                )
+                ref = indexer.qdq(indexer.rope(ref, cos, sin))
+                _ik.ixf_check("bq", site, q_rm_b if rows else q, _ik.q_rows(ref, self.users) if rows else ref)
+        else:
+            q, _, _ = ttnn.experimental.nlp_create_qkv_heads(
+                q, num_heads=indexer.heads, num_kv_heads=0, transpose_k_heads=False
+            )
+            q = indexer.qdq(indexer.rope(q, cos, sin))
+        if "wred" in _ik.IXL:
+            if "w0" in _ik.IXL and rows:
+                # V41_IXL=w0: the pick writes the row-major weights the sq and cand paths read
+                w_rm_b, w = indexer.w_all_reduce(ttnn.linear(x, indexer.weights_proj), rm=True), None
+            else:
+                w = indexer.w_all_reduce(ttnn.linear(x, indexer.weights_proj))
+        else:
+            w = indexer.ccl.tp_all_reduce(ttnn.linear(x, indexer.weights_proj))
+        if q is None and not rows_cand and not rows_sq:  # pragma: no cover (rows implies one of the two)
+            raise AssertionError("bq rows without a rows path")
+        config = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=min(256, cap + 32), head_group_size=0)
+        parts, published = [], {} if indexer.is_candidate_source else None
+        if rows_cand or (
             "cand" in _ik.IXL
             and CANDIDATE_BATCH
             and in_blocks
@@ -1641,7 +1694,8 @@ class TtV41BatchDecoder(TtV41Decoder):
                 _IXL_CAND_SEEN.add(source)
                 print(f"V41_IXL cand source {source}: {self.users} users' candidate rows in place")
             topk = indexer.select_users_rows(
-                q, w, blocks_of, pins.newest, candidates[0].ids, self.users, cap + 32, cfg.INDEX_TOPK, ROWS
+                q, w, blocks_of, pins.newest, candidates[0].ids, self.users, cap + 32, cfg.INDEX_TOPK, ROWS,
+                q_rm=q_rm_b, w_rm=w_rm_b,
             )
             return topk, published
         q_rm, w_rm = indexer.decode_query(q, w) if in_blocks or single else (None, None)
@@ -1719,7 +1773,7 @@ class TtV41BatchDecoder(TtV41Decoder):
         # selections in ONE top-k program (tt/v41/ska_index.py topk_rows): row u of user u's score under user u's
         # bound, each row the per-user call's row u bit for bit by construction
         row_scores, row_lengths = [], []
-        if (
+        if rows_sq or (
             "sq" in _ik.IXL
             and "itopk" in SK_ATTN
             and self.index_bound == "all"
@@ -1740,8 +1794,8 @@ class TtV41BatchDecoder(TtV41Decoder):
                 _IXL_SQ_SEEN.add(source)
                 keys = " from bfp8 keys (sq8)" if k.dtype == ttnn.bfloat8_b else ""
                 print(f"V41_IXL sq source {source}: {self.users} users' one-row scores{keys}")
-            q_rm = _ik.q_rows(q, self.users)
-            w_rm = ttnn.to_layout(w, ttnn.ROW_MAJOR_LAYOUT)
+            q_rm = _ik.q_rows(q, self.users) if q_rm_b is None else q_rm_b
+            w_rm = ttnn.to_layout(w, ttnn.ROW_MAJOR_LAYOUT) if w_rm_b is None else w_rm_b
             if "topk" in _ik.IXL:
                 # V41_IXL=topk (the reordered class): the bounded top-512 in
                 # two stages over the grid, the tile's pad rows written as the sentinel

@@ -52,11 +52,54 @@ IXL = frozenset(p for p in os.environ.get("V41_IXL", "").split(",") if p)
 # (TT_V41_POOL_INDEX_FORMAT=bfp8): the reader takes the store's 1,088-byte tiles and the unpacker expands them, srcA
 # reconfigured as candscore_compute.cpp's BFP8 does; the keys' values are bfp8-exact (pool.py), so the scores are bf16
 # keys' sq scores bit for bit. Without it, bfp8 keys fall back to itopk.
-assert IXL <= {"gather", "idmap", "cand", "row", "wred", "sq", "topk", "sq8"}, IXL
+# The index layers' fusions (V41_IXL below), each default off and bit-identical off (the code
+# without the word is the baseline code):
+# ``w0`` (with ``wred``): the head weights' pad and pick (w_tiles) moved word-wide (w_tiles_w0); on the sq and cand
+# paths the pick writes the row-major weights those paths untilized next.
+# ``bq``: the index query after wq_b (heads, RoPE, FP4 QDQ and, on the sq and cand paths, q_rows) as one program (q_b).
+# ``V41_IXF_CHECK=<n>``: the first n calls of each switched site (eager steps, before any capture) also run the code of
+# record and compare the two outputs word for word on every chip (said in the log, ixf_check).
+IXF_WORDS = {"w0", "bq"}
+assert IXL <= {"gather", "idmap", "cand", "row", "wred", "sq", "topk", "sq8"} | IXF_WORDS, IXL
+assert "w0" not in IXL or "wred" in IXL, "V41_IXL=w0 needs wred (it moves wred's layouts)"
 assert "topk" not in IXL or "sq" in IXL, "V41_IXL=topk needs sq (it splits sq's score)"
 assert "sq8" not in IXL or "sq" in IXL, "V41_IXL=sq8 needs sq (it widens sq to bfp8 keys)"
 IXL_CHECK = int(os.environ.get("V41_IXL_CHECK", "0") or 0)
 _IXL_SEEN: set = set()  # said once a shape
+IXF_CHECK = int(os.environ.get("V41_IXF_CHECK", "0") or 0)
+_ixf_checked: dict = {}  # (lever, site) -> checks done
+
+
+def ixf_checking(lever: str, site) -> bool:
+    """Whether the next call of ``lever`` at ``site`` is checked (V41_IXF_CHECK)."""
+    return _ixf_checked.get((lever, site), 0) < IXF_CHECK
+
+
+def _raw(t):
+    import torch
+
+    a = ttnn.to_torch(t).contiguous().view(-1)
+    if a.dtype.is_floating_point:
+        a = a.view({2: torch.int16, 4: torch.int32}[a.element_size()])
+    return a
+
+
+def ixf_check(lever: str, site, new, ref):
+    """V41_IXF_CHECK: ``new`` (the lever's output) against ``ref`` (the code of record's) word for word on every chip,
+    said in the log as ``V41_IXF check <lever> <site> <n>: ... words differing per chip [...]``."""
+    from loguru import logger
+
+    n = _ixf_checked.get((lever, site), 0) + 1
+    _ixf_checked[(lever, site)] = n
+    words = []
+    for da, db in zip(ttnn.get_device_tensors(new), ttnn.get_device_tensors(ref)):
+        a, b = _raw(da), _raw(db)
+        words.append(int((a != b).sum()) if a.shape == b.shape else -1)
+    logger.info(
+        f"V41_IXF check {lever} {site} {n}: {tuple(new.shape)} {new.dtype} {new.layout} against "
+        f"{tuple(ref.shape)} {ref.dtype} {ref.layout}: words differing per chip {words}"
+    )
+    return words
 _ixl_checked = [0]
 
 
@@ -385,6 +428,111 @@ def w_tiles(t, mode: int, parts: int = 4):
     return ttnn.generic_op(
         [t, out], ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=[_cb(0, scratch, cores, page=scratch)])
     )
+
+
+def w_tiles_w0(t, mode: int, parts: int = 4):
+    """``V41_IXL=w0``: ``w_tiles`` word-wide
+    (kernels/ixf_wtiles.cpp). ``mode`` 0 and 1 are ``w_tiles``' (the same words in the same places); ``mode`` 2 is
+    mode 1 into a row-major [1, 1, 32, 32] bf16 DRAM tensor, which is ``ttnn.to_layout(w_tiles(t, 1), ROW_MAJOR)``."""
+    assert t.layout == ttnn.TILE_LAYOUT and t.dtype == ttnn.bfloat16 and not t.memory_config().is_sharded(), t
+    assert mode in (0, 1, 2) and parts in (2, 4), (mode, parts)
+    width = 32 * parts if mode == 0 else 32
+    assert tuple(t.shape)[2:] == (32, 32 if mode == 0 else 32 * parts), tuple(t.shape)
+    device = t.device()
+    layout = ttnn.ROW_MAJOR_LAYOUT if mode == 2 else ttnn.TILE_LAYOUT
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, 32, width]), ttnn.bfloat16, layout, device, ttnn.DRAM_MEMORY_CONFIG
+    )
+    coords, cores = _cores(device, 1)
+    args = ttnn.RuntimeArgs()
+    args[coords[0][0]][coords[0][1]] = [t.buffer_address(), out.buffer_address()]
+    kernel = ttnn.KernelDescriptor(
+        kernel_source=f"{_KERNEL_DIR}/ixf_wtiles.cpp",
+        core_ranges=cores,
+        compile_time_args=[0, mode, parts]
+        + ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        + ttnn.TensorAccessorArgs(out).get_compile_time_args(),
+        runtime_args=args,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    scratch = 64 + 2 * parts * _TILE_BYTES
+    return ttnn.generic_op(
+        [t, out], ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=[_cb(0, scratch, cores, page=scratch)])
+    )
+
+
+# V41_IXL=bq's compute config: rotary_embedding_llama's (HiFi4, approx, bf16 DST), which heads_rope.hpp reproduces
+# bit for bit; the QDQ's SFPU math reads and writes only values exact in bf16 (qdq.py), so it runs under it unchanged.
+# V41_IXF_BQ_FP32=1: fp32 DST instead (the probe's other arm).
+BQ_FP32 = os.environ.get("V41_IXF_BQ_FP32", "0") == "1"
+
+
+def q_b_ok(q, cos, sin, heads: int, rope_dim: int) -> bool:
+    """Whether ``q_b`` takes these tensors (else the caller keeps the composite path)."""
+    ok = q.dtype == ttnn.bfloat16 and q.layout == ttnn.TILE_LAYOUT and not q.memory_config().is_sharded()
+    ok = ok and len(q.shape) == 4 and q.shape[0] == 1 and q.shape[1] == 1 and q.shape[-1] % heads == 0
+    for t in (cos, sin):
+        ok = ok and t.dtype == ttnn.bfloat16 and t.layout == ttnn.TILE_LAYOUT and not t.memory_config().is_sharded()
+        ok = ok and tuple(t.shape)[-2:] == (q.shape[-2], rope_dim)
+    return bool(ok)
+
+
+def q_b(q, cos, sin, trans, heads: int, rope_dim: int, users: int | None = None, fp32: bool | None = None):
+    """``V41_IXL=bq``: the tiled bf16 ``wq_b`` projection ``q``
+    [1, 1, S, heads * D] -> ``fp4_ue8m0_qdq(rope(nlp_create_qkv_heads(q)))`` as one program
+    (kernels/ixf_qb_*.cpp): with ``users`` None the tiled [1, heads, S, D] query, else its rows 0 .. users - 1
+    row-major [1, 1, users, heads * D] (``q_rows`` of it). RoPE on each head's last ``rope_dim`` channels with
+    ``cos`` / ``sin`` [1, 1, S, rope_dim] tiled and ``trans`` the 32 x 32 rotation, as ``indexer._Rope`` (slices,
+    ``rotary_embedding_llama``, concat). Bit-identical by construction if heads_rope.hpp and the QDQ block are; the
+    probe checks it."""
+    from models.demos.deepseek_v3_d_p.tt.v41 import head_layout as hl
+
+    assert q_b_ok(q, cos, sin, heads, rope_dim), (tuple(q.shape), tuple(cos.shape))
+    tokens, width = q.shape[-2], q.shape[-1]
+    head_dim = width // heads
+    nt, rt = hl._geometry(head_dim, rope_dim, tokens)
+    assert nt + rt <= 4, "one QDQ block a side"
+    device = q.device()
+    rows = tokens // 32
+    if users is None:
+        out = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, heads, tokens, head_dim]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+        )
+    else:
+        assert 0 < users <= tokens, (users, tokens)
+        out = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, users, width]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+        )
+    rm = int(users is not None)
+    units = rows * heads
+    addrs = [q.buffer_address(), cos.buffer_address(), sin.buffer_address(), trans.buffer_address()]
+    compute = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        fp32_dest_acc_en=BQ_FP32 if fp32 is None else fp32,
+        math_approx_mode=True,
+    )
+    acc = hl._accessor
+    kernels = [
+        (
+            "ixf_qb_reader.cpp",
+            [nt, rt, heads] + acc(q) + acc(cos) + acc(sin) + acc(trans),
+            lambda s, c: addrs + [s, c],
+            ttnn.ReaderConfigDescriptor(),
+        ),
+        (
+            "ixf_qb_writer.cpp",
+            [nt, rt, heads, rows, users or tokens, rm] + acc(out),
+            lambda s, c: [out.buffer_address(), s, c],
+            ttnn.WriterConfigDescriptor(),
+        ),
+        ("ixf_qb_compute.cpp", [nt, rt, heads, rm], lambda s, c: [s, c], compute),
+    ]
+    blk = max(nt, rt)
+    cbs = {0: 2 * nt, 1: 2 * rt, 2: 2 * rt, 3: 2 * rt, 4: 1, 5: rt, 6: rt, 7: rt, 8: 2 * rt, 9: 1, 10: blk, 11: blk}
+    cbs.update({12: blk, 13: 2 * nt, 14: 2 * rt})
+    if rm:
+        cbs.update({16: 2 * nt, 17: 2 * rt})
+    return hl._program(device, units, kernels, cbs, [q, cos, sin, trans, out])
 
 
 def sq_scores(q_rm, w_rm, k, newest, users: int, parts: int | None = None, split: tuple | None = None):
