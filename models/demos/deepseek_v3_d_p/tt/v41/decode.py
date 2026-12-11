@@ -55,7 +55,7 @@ from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import TtRoutedExpert
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
 from models.demos.deepseek_v3_d_p.tt.v41 import expert_replica, moe_c1, moe_reduce
 from models.demos.deepseek_v3_d_p.tt.v41.attention import TOPK_ALIGN, TtV41Attention
-from models.demos.deepseek_v3_d_p.tt.v41.cache import WINDOW_SLOT, V41PrefillState
+from models.demos.deepseek_v3_d_p.tt.v41.cache import WINDOW_SLOT, V41PrefillState, sdpa_scale
 from models.demos.deepseek_v3_d_p.tt.v41.head_layout import o_heads, q_heads
 from models.demos.deepseek_v3_d_p.tt.v41.indexer import TtV41Indexer
 from models.demos.deepseek_v3_d_p.tt.v41.layout import TP_AXIS
@@ -599,7 +599,7 @@ class TtV41Decoder:
             rows,
             attn.head_dim,
             kv_format=kv_format.sparse_sdpa_format,
-            scale=attn.scale,
+            scale=sdpa_scale(attn.scale, kv_format),
             k_chunk_size=next(c for c in (128, 64, 32) if rows.shape[-1] % c == 0),
             attention_sink=attn.sink,
         )

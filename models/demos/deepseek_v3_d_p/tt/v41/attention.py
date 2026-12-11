@@ -29,7 +29,7 @@ import torch
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.demos.deepseek_v3_d_p.tt.mla.rope import get_rot_transformation_mat
-from models.demos.deepseek_v3_d_p.tt.v41.cache import V41PrefillState
+from models.demos.deepseek_v3_d_p.tt.v41.cache import V41PrefillState, sdpa_scale
 from models.demos.deepseek_v3_d_p.tt.v41.ccl import V41Collectives
 from models.demos.deepseek_v3_d_p.tt.v41.compressor import TtV41Compressor
 from models.demos.deepseek_v3_d_p.tt.v41.decode_dense import DECODE_DENSE, DecodeDense
@@ -357,7 +357,7 @@ class TtV41Attention(LightweightModule):
             rows,
             self.head_dim,
             kv_format=kv_format.sparse_sdpa_format,
-            scale=self.scale,
+            scale=sdpa_scale(self.scale, kv_format),
             k_chunk_size=next(c for c in (128, 64, 32) if rows.shape[-1] % c == 0),
             attention_sink=self.sink,
         )

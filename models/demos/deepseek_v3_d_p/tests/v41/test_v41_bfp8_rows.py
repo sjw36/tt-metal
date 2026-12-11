@@ -10,6 +10,7 @@ import pytest
 import torch
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tt.v41.cache import KV_REGROUP
 from models.demos.deepseek_v3_d_p.tt.v41.pool import SENTINEL, from_bfp8_rows, scatter_rows, to_bfp8_rows
 
 K_DIM = 512
@@ -36,6 +37,8 @@ def test_bfp8_rows_round_trip_is_exact(device):
     assert torch.equal(again, exact)
     # and the half-tile layout: row r is face pair r % 2 of tile r // 2, so the cache reads back as the rows
     as_tiles = ttnn.to_torch(cache).float()[0, 0]  # [16 * 64, 32]: the logical [64, 512] rows in 16 x 32 blocks
+    if KV_REGROUP:  # V41_KV_REGROUP=1 (cache.py): block row i = dims 16 i .., then 256 + 16 i ..
+        as_tiles = as_tiles.reshape(64, 16, 2, 16).permute(0, 2, 1, 3)
     assert torch.equal(as_tiles.reshape(64, K_DIM), exact)
     err = ((exact - kv).abs() / kv.abs().clamp_min(1e-30)).median().item()
     print(f"bfp8 rows: median relative error {err:.4f} against the fp32 values")

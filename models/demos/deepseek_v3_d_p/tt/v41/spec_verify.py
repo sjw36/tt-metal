@@ -56,6 +56,7 @@ import ttnn
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand
 from models.demos.deepseek_v3_d_p.tt.v41.attention import TOPK_ALIGN, TtV41Attention
 from models.demos.deepseek_v3_d_p.tt.v41.batch_decode import ROWS, TtV41BatchDecoder
+from models.demos.deepseek_v3_d_p.tt.v41.cache import sdpa_scale
 from models.demos.deepseek_v3_d_p.tt.v41.head_layout import o_heads, q_heads
 from models.demos.deepseek_v3_d_p.tt.v41.indexer import CandidateBlocks, DecodePins, TtV41Indexer, _gather_cols
 from models.demos.deepseek_v3_d_p.tt.v41.indexer_kernels import range_scores, split_geometry
@@ -747,7 +748,7 @@ class TtV41VerifyDecoder(TtV41BatchDecoder):
                 rows,
                 attn.head_dim,
                 kv_format=kv_format.sparse_sdpa_format,
-                scale=attn.scale,
+                scale=sdpa_scale(attn.scale, kv_format),
                 k_chunk_size=k_chunk,
                 attention_sink=attn.sink_local,
             )
@@ -762,7 +763,7 @@ class TtV41VerifyDecoder(TtV41BatchDecoder):
             rows,
             attn.head_dim,
             kv_format=kv_format.sparse_sdpa_format,
-            scale=attn.scale,
+            scale=sdpa_scale(attn.scale, kv_format),
             k_chunk_size=k_chunk,
             attention_sink=attn.sink,
         )

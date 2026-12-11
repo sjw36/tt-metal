@@ -97,7 +97,15 @@ void kernel_main() {
     constexpr uint32_t DHt = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::DHT);
     constexpr uint32_t vDHt = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::V_DHT);
     constexpr uint32_t Skt = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::SKT);
-    constexpr uint32_t scale_fp32 = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::SCALE);
+    // V41_KV_REGROUP (models
+    // tt/v41/cache.py sdpa_scale): a caller whose BFP8_ROWS cache holds each half-tile regrouped (row i = dims
+    // 16 i .. 16 i + 15, then 256 + 16 i .. 256 + 16 i + 15) passes 2 ** 64 times the scale. A biased exponent of
+    // 127 + 32 or more (a scale of 2 ** 32 or more, never a softmax scale) is that marker: 64 is taken off the
+    // exponent again, so scale_fp32 is the caller's scale bit for bit, and the chunk's pair tiles are copied, not
+    // untilized. Any other scale: kv_regroup is false and the kernel is the code of record.
+    constexpr uint32_t scale_arg = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::SCALE);
+    constexpr bool kv_regroup = ((scale_arg >> 23) & 0xFFu) >= 127u + 32u;
+    constexpr uint32_t scale_fp32 = kv_regroup ? scale_arg - (64u << 23) : scale_arg;
 
     // CB ids from the factory (the SparseCB enum is the single source); order matches the factory's compute
     // compile-arg block (5..24). They feed the templates + format helpers; the CB objects below wrap them.
@@ -126,6 +134,7 @@ void kernel_main() {
     // half-tile as cached); compute untilizes them into bf16 rows in cb_k_rm and tilizes those as the plain path does,
     // so QK and PV read the same bf16 cb_k_in
     constexpr bool bfp8_kv = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::BFP8_KV) != 0;
+    static_assert(!kv_regroup || bfp8_kv, "a regrouped scale (V41_KV_REGROUP) is for a BFP8_ROWS cache only");
     constexpr uint32_t cb_k_rope_rm = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_K_ROPE_RM);
     constexpr uint32_t cb_k_scale_bcast = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_K_SCALE_BCAST);
     constexpr uint32_t cb_k_latent_tile = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_K_LATENT_TILE);
@@ -248,6 +257,36 @@ void kernel_main() {
                     k_rm_cb.pop_front(tt::constants::TILE_HEIGHT);
                 }
                 k_in_cb.push_back(Skt * vDHt);
+            } else if constexpr (bfp8_kv && kv_regroup) {
+                // V41_KV_REGROUP: each pair tile unpacked (bfp8 -> srcA), copied to DST and packed as a plain bf16
+                // tile, 8 tiles a DST section. With the half-tile rows regrouped, a tile's faces 0 and 1 are the first
+                // key's dims 0 .. 255 and 256 .. 511 row-major, faces 2 and 3 the second key's: the bytes the untilize
+                // below writes for the served layout. Then the same tilize (0 of
+                // 262,144 words differ against the served op on the served store).
+                constexpr uint32_t n_pairs = Skt * tt::constants::TILE_HEIGHT / sparse_sdpa::BFP8_ROWS_PER_TILE;
+                constexpr uint32_t G = 8;
+                static_assert(n_pairs % G == 0, "the copy's DST section");
+                reconfig_data_format_srca(cb_k_latent_tile);
+                pack_reconfig_data_format(cb_k_rm);
+                copy_init(cb_k_latent_tile);
+                PACK((llk_pack_init<ckernel::PackMode::Default, false, false, false>(cb_k_rm, 1)));
+                for (uint32_t g = 0; g < n_pairs; g += G) {
+                    latent_tile_cb.wait_front(G);
+                    k_rm_cb.reserve_back(G);
+                    tile_regs_acquire();
+                    for (uint32_t i = 0; i < G; ++i) {
+                        copy_tile(cb_k_latent_tile, i, i);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (uint32_t i = 0; i < G; ++i) {
+                        pack_tile(i, cb_k_rm);
+                    }
+                    tile_regs_release();
+                    latent_tile_cb.pop_front(G);
+                    k_rm_cb.push_back(G);
+                }
+                compute_kernel_lib::tilize<DHt, cb_k_rm, cb_k_in>(/*num_blocks=*/Skt);
             } else if constexpr (bfp8_kv) {
                 // untilize the chunk's pair tiles (waits on the reader's gather) into bf16 rows: one tile-sized
                 // cb_k_rm page a pair, each key's 512 dims in order, so 16 pages are one 32-key tile row; then

@@ -39,7 +39,7 @@ import ttnn
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand
 from models.demos.deepseek_v3_d_p.tt.v41 import attention as attention_module
 from models.demos.deepseek_v3_d_p.tt.v41.attention import TOPK_ALIGN, TtV41Attention
-from models.demos.deepseek_v3_d_p.tt.v41.cache import V41PrefillState
+from models.demos.deepseek_v3_d_p.tt.v41.cache import V41PrefillState, sdpa_scale
 from models.demos.deepseek_v3_d_p.tt.v41.decode import MOE_ROWS, ROWS, TtV41Decoder
 from models.demos.deepseek_v3_d_p.tt.v41.decode_norm import DECODE_NORM, DecodeRmsNorm
 from models.demos.deepseek_v3_d_p.tt.v41.exact_sampler import GATHERED
@@ -1520,7 +1520,7 @@ class TtV41BatchDecoder(TtV41Decoder):
                     rows,
                     attn.head_dim,
                     kv_format=kv_format.sparse_sdpa_format,
-                    scale=attn.scale,
+                    scale=sdpa_scale(attn.scale, kv_format),
                     k_chunk_size=k_chunk,
                     attention_sink=attn.sink_local,
                 )
@@ -1541,7 +1541,7 @@ class TtV41BatchDecoder(TtV41Decoder):
             rows,
             attn.head_dim,
             kv_format=kv_format.sparse_sdpa_format,
-            scale=attn.scale,
+            scale=sdpa_scale(attn.scale, kv_format),
             k_chunk_size=k_chunk,
             attention_sink=attn.sink,
         )

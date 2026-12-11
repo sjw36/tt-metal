@@ -21,6 +21,11 @@
 // writes. The exponent bytes are single bytes of the row's 32-byte line at 32 h + 16 f + c, so each owner sends its
 // tile's 64 exponent bytes to the gatherer (the kv owner of column 0), which builds each user's line and writes it.
 // Every byte written for user u comes from row u of the owners' tiles: no other row is read.
+//
+// V41_KV_REGROUP defined (tt/v41/cache.py KV_REGROUP): the half-tile is regrouped, row i
+// = dims 16 i .. 16 i + 15, then 256 + 16 i .. 256 + 16 i + 15, so owner c's face-f piece (dims 32 c + 16 f .., the
+// 16-dim group 2 c + f) is face c / 8, row 2 (c % 8) + f of the half: its mantissas at 64 + 512 h + 32 c + 16 f and its
+// exponent byte at 32 h + 2 c + f. The same bytes as pool.to_bfp8_rows(regroup=True) writes.
 
 #include <cstdint>
 
@@ -139,9 +144,15 @@ void kernel_main() {
                 }
                 const uint32_t r = dst_base + u * stride + target;
                 const uint32_t src = t + 64 + ((u >> 4) * 2) * 256 + (u & 15u) * 16;
+#ifdef V41_KV_REGROUP
+                const uint32_t off = 64 + (r & 1u) * 512 + c * 32;
+                noc_async_write(src, pool.get_noc_addr(r >> 1, off), 16);
+                noc_async_write(src + 256, pool.get_noc_addr(r >> 1, off + 16), 16);
+#else
                 const uint32_t off = 64 + (r & 1u) * 512 + c * 16;
                 noc_async_write(src, pool.get_noc_addr(r >> 1, off), 16);
                 noc_async_write(src + 256, pool.get_noc_addr(r >> 1, off + 256), 16);
+#endif
             }
             noc_async_write_barrier();
             noc_semaphore_inc(get_noc_addr(g_nx, g_ny, get_semaphore(SEM_KEXP)), 1);
@@ -160,7 +171,11 @@ void kernel_main() {
                     const uint32_t face = (u >> 4) * 2, row = u & 15u;
                     for (uint32_t f = 0; f < 2; ++f) {
                         for (uint32_t k = 0; k < NK; ++k) {
+#ifdef V41_KV_REGROUP
+                            l[u * 32 + 2 * k + f] = e[k * 64 + (face + f) * 16 + row];
+#else
                             l[u * 32 + f * 16 + k] = e[k * 64 + (face + f) * 16 + row];
+#endif
                         }
                     }
                     noc_async_write(ln.get_write_ptr() + u * 32, pool.get_noc_addr(r >> 1, (r & 1u) * 32), 32);

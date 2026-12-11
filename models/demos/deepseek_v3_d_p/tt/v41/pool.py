@@ -42,7 +42,7 @@ import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl, per_axis_topology
-from models.demos.deepseek_v3_d_p.tt.v41.cache import WINDOW_SLOT, V41PrefillState, replicated_zeros
+from models.demos.deepseek_v3_d_p.tt.v41.cache import KV_REGROUP, WINDOW_SLOT, V41PrefillState, replicated_zeros
 from models.demos.deepseek_v3_d_p.tt.v41.ccl import fabric_num_links
 from models.demos.deepseek_v3_d_p.tt.v41.indexer_kernels import _cores, _split
 from models.demos.deepseek_v3_d_p.tt.v41.layout import SP_AXIS, V41MeshLayout
@@ -278,22 +278,31 @@ def join_bfp8_state_keys(state, src: int, index_k, blocks, comp, u: int, cap: in
             ttnn.deallocate(pages)
 
 
-def to_bfp8_rows(rows):
+def to_bfp8_rows(rows, regroup: bool | None = None):
     """Logical ``[1, 1, n, 512]`` rows (bf16, any layout; ``n`` even) -> the BFP8_ROWS tensor ``[1, 1, 16 n, 32]``: row
     ``r`` the 16 x 32 block of face pair ``r % 2`` of tile ``r // 2``, each 16-element exponent group 16 consecutive
-    dims of the row (``sparse_sdpa``'s BFP8_ROWS layout)."""
+    dims of the row (``sparse_sdpa``'s BFP8_ROWS layout). The block's row ``i`` holds dims ``32 i .. 32 i + 31``, or
+    under ``regroup`` (default ``V41_KV_REGROUP``, cache.py) dims ``16 i .. 16 i + 15`` then ``256 + 16 i ..
+    256 + 16 i + 15``: the same exponent groups, so the same bytes in another order."""
     n, width = rows.shape[2], rows.shape[3]
     assert width == 512 and n % 2 == 0, tuple(rows.shape)
     rm = ttnn.to_layout(rows, ttnn.ROW_MAJOR_LAYOUT)
+    if KV_REGROUP if regroup is None else regroup:
+        # [n, half h, row i, 16 dims] -> [n, i, h, 16]: block row i = dims 16 i .., then 256 + 16 i ..
+        rm = ttnn.permute(ttnn.reshape(rm, (n, 2, 16, 16)), (0, 2, 1, 3))
     blocks = ttnn.reshape(rm, (1, 1, n * 16, 32))
     return ttnn.to_layout(blocks, ttnn.TILE_LAYOUT, dtype=ttnn.bfloat8_b)
 
 
-def from_bfp8_rows(t):
-    """The inverse of ``to_bfp8_rows``: ``[1, 1, n, 512]`` bf16 row-major (exact: every bfp8 value is a bf16)."""
+def from_bfp8_rows(t, regroup: bool | None = None):
+    """The inverse of ``to_bfp8_rows`` (the same ``regroup``): ``[1, 1, n, 512]`` bf16 row-major (exact: every bfp8
+    value is a bf16)."""
     assert is_bfp8_rows(t), (t.dtype, t.layout, tuple(t.shape))
     rm = ttnn.to_layout(ttnn.typecast(t, ttnn.bfloat16), ttnn.ROW_MAJOR_LAYOUT)
-    return ttnn.reshape(rm, (1, 1, t.shape[2] // 16, 512))
+    n = t.shape[2] // 16
+    if KV_REGROUP if regroup is None else regroup:
+        rm = ttnn.permute(ttnn.reshape(rm, (n, 16, 2, 16)), (0, 2, 1, 3))
+    return ttnn.reshape(rm, (1, 1, n, 512))
 
 
 def _dst_mode(dst, src_width: int, row_bytes: int) -> int:

@@ -36,6 +36,7 @@ import ttnn
 from loguru import logger
 
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_seg  # V41_SK_SEG=b
+from models.demos.deepseek_v3_d_p.tt.v41.cache import KV_REGROUP  # V41_KV_REGROUP: kvw
 
 SK_ATTN = frozenset(p for p in os.environ.get("V41_SK_ATTN", "").split(",") if p)
 # itopk: read by batch_decode._index (tt/v41/ska_index.py)
@@ -314,6 +315,9 @@ class SkQKV:
                         compile_time_args=ct_writer,
                         runtime_args=wr,
                         config=ttnn.WriterConfigDescriptor(),
+                        # V41_KV_REGROUP=1: kvw writes the regrouped half-tile; no define
+                        # otherwise, so the program is the baseline one
+                        **({"defines": [("V41_KV_REGROUP", "1")]} if KVW and KV_REGROUP else {}),
                     ),
                     ttnn.KernelDescriptor(
                         kernel_source=f"{_KERNELS}/sk_qkv_compute.cpp",

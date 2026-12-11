@@ -48,6 +48,34 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
 
 WINDOW_SLOT = 128  # >= sliding_window - 1 carried rows, tile aligned
 
+# V41_KV_REGROUP=1:
+# every BFP8_ROWS tensor (the prefill states' and the decode pool's compressed-layer rows) stores a row's
+# 16 x 32 half-tile with row r = dims 16 r .. 16 r + 15, then dims 256 + 16 r .. 256 + 16 r + 15 (unset: dims
+# 32 r .. 32 r + 31). The 16-dim exponent groups are the same, so it is the same bytes in another order, and a bf16
+# tiled pack of a pair tile is then the two rows' 512 dims in order: sparse_sdpa's compute copies the pair tiles
+# instead of untilizing them. The op learns the layout from its scale (``sdpa_scale``); ``pool.to_bfp8_rows`` /
+# ``from_bfp8_rows`` and SkQKV's kvw writer (sk_attn.py) are the only code that orders the bytes. Process-wide: a
+# tensor written with one value is read with the same. Unset or 0: the code of record, unchanged.
+KV_REGROUP_ENV = "V41_KV_REGROUP"
+assert os.environ.get(KV_REGROUP_ENV, "0") in ("0", "1"), f"{KV_REGROUP_ENV}: 0 or 1"
+KV_REGROUP = os.environ.get(KV_REGROUP_ENV, "0") == "1"
+# the scale's marker: 2 ** 64 times the scale, exact in fp32 (the exponent field + 64); the compute kernel reads a
+# biased exponent of 127 + 32 or more as "regrouped" and takes 64 off it again, so the softmax scale it applies is
+# the caller's, bit for bit (sparse_sdpa_compute.cpp, kv_regroup). The device op only asks scale > 0.
+KV_REGROUP_SCALE = 2.0**64
+
+
+def sdpa_scale(scale: float, kv_format) -> float:
+    """``scale`` for a ``sparse_sdpa`` over a tensor of ``kv_format`` (an ``MlaKvCacheFormat``, or a
+    ``ttnn.transformer.SparseKVFormat``): marked as regrouped under ``V41_KV_REGROUP=1`` for BFP8_ROWS, else as
+    given."""
+    if isinstance(kv_format, MlaKvCacheFormat):
+        bfp8_rows = kv_format == MlaKvCacheFormat.BFP8_ROWS
+    else:
+        bfp8_rows = kv_format == ttnn.transformer.SparseKVFormat.BFP8_ROWS
+    return scale * KV_REGROUP_SCALE if (KV_REGROUP and bfp8_rows) else scale
+
+
 # TT_V41_STATE_INDEX_FORMAT=bfp8: a prefill state's index keys as bfloat8_b tiles (and
 # the candidate source's as bfp8 block pages too), the decode pool's TT_V41_POOL_INDEX_FORMAT=bfp8 layout; unset bf16
 STATE_INDEX_FORMAT = "TT_V41_STATE_INDEX_FORMAT"
