@@ -1460,10 +1460,13 @@ class TtV41BatchDecoder(TtV41Decoder):
                         if layer not in _IXF_KR_SEEN:
                             _IXF_KR_SEEN.add(layer)
                             print(f"V41_IXL kr layer {layer}: the index keys' RoPE, QDQ and rows as one program")
-                        keys_rm = _ik.q_b(kn, *c_rope, ik.rope.trans_mat, 1, ik.rope.rope_dim, users=self.users)
+                        # every tile row, as to_layout gives them: pp4_decode's key export copies the whole
+                        # [1, 1, 32, 128] rows to the next stage (write_exporting), not the users' alone
+                        keys_rm = _ik.q_b(
+                            kn, *c_rope, ik.rope.trans_mat, 1, ik.rope.rope_dim, users=int(kn.shape[2])
+                        )
                         if _ik.ixf_checking("kr", layer):
                             ref = ttnn.to_layout(ik.qdq(ik.rope(kn, *c_rope)), ttnn.ROW_MAJOR_LAYOUT)
-                            ref = ttnn.slice(ref, [0, 0, 0, 0], [1, 1, self.users, ref.shape[3]])
                             _ik.ixf_check("kr", layer, keys_rm, ref)
                         keys = None
                     else:
