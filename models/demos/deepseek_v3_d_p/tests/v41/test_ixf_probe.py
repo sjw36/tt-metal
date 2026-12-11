@@ -51,6 +51,13 @@ def _save(name, res):
     logger.info(f"V41_IXF_PROBE {name} " + json.dumps(res))
 
 
+def _one(r):
+    """A timed call's tuple of outputs -> its first, the rest deallocated (``_trace_us`` deallocates one tensor)."""
+    for t in r[1:]:
+        ttnn.deallocate(t)
+    return r[0]
+
+
 def _sub(mesh_device):
     return mesh_device.create_submesh(ttnn.MeshShape(2, 4), ttnn.MeshCoordinate(0, 0))
 
@@ -220,10 +227,10 @@ def test_ixf_kl(mesh_device, device_params):
         logger.info(f"V41_IXF probe kl x{s}: kv {res[f'x{s}_kv_words']} score {res[f'x{s}_score_words']}")
         if s == 1.0:
             res["two_us"] = _trace_us(
-                sub, lambda: (comp._project(xf, comp.wkv, ttnn.float32), comp._project(xf, comp.wgate, ttnn.float32)),
+                sub, lambda: _one((comp._project(xf, comp.wkv, ttnn.float32), comp._project(xf, comp.wgate, ttnn.float32))),
                 8, 10,
             )
-            res["kl_us"] = _trace_us(sub, lambda: _ik.kl_split(comp._project(xf, wkg, ttnn.float32), tp), 8, 10)
+            res["kl_us"] = _trace_us(sub, lambda: _one(_ik.kl_split(comp._project(xf, wkg, ttnn.float32), tp)), 8, 10)
             res["kl_linear_reduce_us"] = _trace_us(sub, lambda: comp._project(xf, wkg, ttnn.float32), 8, 10)
     res["bit_identical"] = bool(ok)
     _save("kl", res)
@@ -296,7 +303,8 @@ def test_ixf_lg_ls(mesh_device, device_params):
     32, pin), 8, ...)``; ``V41_IXL=ls``: ``gather_runs(score, ids, 8, pin, cols=516)`` and ``id_map(..., length=516,
     rows_out=32)`` against the slice of ids, the gather, the id map and the pad rows' concat. The candidate source's
     shapes at 64K (8 users, W = 65,568, 2,048 superblocks of 2,049, 516 best blocks), per-row pins (two idle rows),
-    sentinel ids."""
+    sentinel ids. Both segment_max calls split a row's chunks over the grid, as the model's ``V41_SK_ATTN=...,isplit``
+    does (a first run timed them unsplit: 8 cores)."""
     from models.demos.deepseek_v3_d_p.tt.v41.indexer import _topk
 
     sub = _sub(mesh_device)
@@ -328,17 +336,19 @@ def test_ixf_lg_ls(mesh_device, device_params):
     try:
         _ik.IXL = saved | {"gather", "idmap"}
         rows = _ik.gather_runs(score, sb, 32, pin, 0)
-        ref = _ik.segment_max(rows, 8, pin, 0, 31)
-        new = _ik.segment_max(score, 8, pin, 0, 31, gather=(sb, pin, 0))
+        ref = _ik.segment_max(rows, 8, pin, 0, 31, split=True)
+        new = _ik.segment_max(score, 8, pin, 0, 31, split=True, gather=(sb, pin, 0))
         res["lg_words"] = _words(new, ref)
-        ref_u = _ik.segment_max(_ik.gather_runs(score, sb, 32), 8, pin, 0, 31)
-        new_u = _ik.segment_max(score, 8, pin, 0, 31, gather=(sb, None, 0))
+        ref_u = _ik.segment_max(_ik.gather_runs(score, sb, 32), 8, pin, 0, 31, split=True)
+        new_u = _ik.segment_max(score, 8, pin, 0, 31, split=True, gather=(sb, None, 0))
         res["lg_unbounded_words"] = _words(new_u, ref_u)
         ok &= sum(res["lg_words"]) == 0 and sum(res["lg_unbounded_words"]) == 0
         res["lg_ref_us"] = _trace_us(
-            sub, lambda: _ik.segment_max(_ik.gather_runs(score, sb, 32, pin, 0), 8, pin, 0, 31), 8, 10
+            sub, lambda: _ik.segment_max(_ik.gather_runs(score, sb, 32, pin, 0), 8, pin, 0, 31, split=True), 8, 10
         )
-        res["lg_us"] = _trace_us(sub, lambda: _ik.segment_max(score, 8, pin, 0, 31, gather=(sb, pin, 0)), 8, 10)
+        res["lg_us"] = _trace_us(
+            sub, lambda: _ik.segment_max(score, 8, pin, 0, 31, split=True, gather=(sb, pin, 0)), 8, 10
+        )
         # LS: ids of 2,048 blocks a row, the best 516 read in place
         ids_t = torch.stack([torch.randperm(width // 8, generator=g)[:k] for _ in range(users)])[None, None]
         ids_t[0, 0, 4, 300:] = -1
@@ -425,7 +435,7 @@ def test_ixf_lm(mesh_device, device_params):
     res["ref_us"] = _trace_us(
         sub, lambda: _ik.segment_max(_ik.sq_scores(q_rm, w_rm, k, pin, users), 32, pin, 0, 0xFFFFFFFF, bound=True), 8, 10
     )
-    res["lm_us"] = _trace_us(sub, lambda: _ik.sq_scores(q_rm, w_rm, k, pin, users, maxima=True), 8, 10)
+    res["lm_us"] = _trace_us(sub, lambda: _one(_ik.sq_scores(q_rm, w_rm, k, pin, users, maxima=True)), 8, 10)
     res["sq_us"] = _trace_us(sub, lambda: _ik.sq_scores(q_rm, w_rm, k, pin, users), 8, 10)
     res["bit_identical"] = res["score_words_written"] == 0 and sum(res["maxima_words"]) == 0
     _save("lm", res)
