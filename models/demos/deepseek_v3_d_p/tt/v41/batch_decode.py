@@ -68,7 +68,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import SK_MHC, take_prenormed, t
 from models.demos.deepseek_v3_d_p.tt.v41.sk_attn import KVW_RND, SK_ATTN, sk_out_for, sk_qkv_for
 from models.demos.deepseek_v3_d_p.tt.v41.ska_index import score_rr, topk_rows
 from models.demos.deepseek_v3_d_p.tt.v41.indexer import INDEX_ORDER as _SKA_INDEX_ORDER
-from models.demos.deepseek_v3_d_p.tt.v41.qdq import fp4_e4m3_qdq, fp8_qdq
+from models.demos.deepseek_v3_d_p.tt.v41.qdq import fp4_e4m3_qdq, fp4_ue8m0_qdq, fp8_qdq
 from models.demos.deepseek_v3_d_p.tt.v41.rope import RopeTables, cos_sin
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_inputs
 from models.demos.deepseek_v3_d_p.tt.v41.transformer import TtV41Transformer
@@ -119,6 +119,8 @@ def select_source_users(
     seg_bound: bool,
     bounded: bool = False,
     live_only: bool = False,
+    rows_out: int | None = None,
+    sb_max=None,
 ):
     """V41_DECODE_SOURCE_BATCH=users: the candidate source's selection for users 0 .. len(scores) - 1 in one chain.
     ``scores[u]``: user u's score ``[1, 1, ROWS, W]`` bf16 row-major (all tile rows against user u's keys, row u its
@@ -157,7 +159,10 @@ def select_source_users(
         # V41_SK_ATTN=...,imask: no additive mask; the selection's
         # kernels bound each row at its pin instead (segment_max's bound, gather_runs' per-row pins), the masked
         # score's -inf past each row's newest element written by them: every active row's selection bit for bit
-        return indexer.select(score, pins, 0, k, None, bounded=True, seg_bound=seg_bound)
+        return indexer.select(
+            score, pins, 0, k, None, bounded=True, seg_bound=seg_bound, rows_out=rows_out, sb_max=sb_max
+        )
+    assert sb_max is None, "lm: the bounded selection only"
     score = ttnn.to_layout(ttnn.add(ttnn.to_layout(score, ttnn.TILE_LAYOUT), mask), ttnn.ROW_MAJOR_LAYOUT)
     return indexer.select(score, pins, 0, k, None, seg_bound=seg_bound)
 
@@ -182,6 +187,9 @@ _SKA_KVW_SEEN: set = set()  # V41_SK_ATTN=...,kvw: said once a layer
 _IXL_CAND_SEEN: set = set()  # V41_IXL=cand: said once a source
 _IXL_SQ_SEEN: set = set()  # V41_IXL=sq: said once a source
 _IXF_BQ_SEEN: set = set()  # V41_IXL=bq said once a source
+_IXF_SQ20_SEEN: set = set()  # V41_IXL=sq20 said once a source
+_IXF_KL_W: dict = {}  # V41_IXL=kl: a layer's interleaved wkv | wgate
+_IXF_KR_SEEN: set = set()  # V41_IXL=kr said once a layer
 _ixl_index_checked = [0]  # V41_IXL_CHECK: _index calls checked
 
 
@@ -1439,13 +1447,35 @@ class TtV41BatchDecoder(TtV41Decoder):
             if attn.is_kv_source:
                 latent = self._compress(attn.compressor, x, layer)
                 c_rope = self.inputs["ropeg" if ratio == 2 else "ropec"]  # the group's first position
-                keys = attn.index_keys(latent, c_rope)
+                ik = attn.index_keys
+                keys_rm = None
+                if "kr" in _ik.IXL and ik.qdq is fp4_ue8m0_qdq:
+                    # V41_IXL=kr (the index-key chain): the keys'
+                    # RoPE, FP4 QDQ and row-major rows as q_b's one program (one head of INDEX_HEAD_DIM)
+                    kn = ttnn.rms_norm(
+                        ttnn.linear(latent, ik.wk, compute_kernel_config=ik.compute_kernel_config),
+                        weight=ik.k_norm, epsilon=ik.config.RMS_NORM_EPS,
+                    )
+                    if _ik.q_b_ok(kn, *c_rope, 1, ik.rope.rope_dim):
+                        if layer not in _IXF_KR_SEEN:
+                            _IXF_KR_SEEN.add(layer)
+                            print(f"V41_IXL kr layer {layer}: the index keys' RoPE, QDQ and rows as one program")
+                        keys_rm = _ik.q_b(kn, *c_rope, ik.rope.trans_mat, 1, ik.rope.rope_dim, users=self.users)
+                        if _ik.ixf_checking("kr", layer):
+                            ref = ttnn.to_layout(ik.qdq(ik.rope(kn, *c_rope)), ttnn.ROW_MAJOR_LAYOUT)
+                            ref = ttnn.slice(ref, [0, 0, 0, 0], [1, 1, self.users, ref.shape[3]])
+                            _ik.ixf_check("kr", layer, keys_rm, ref)
+                        keys = None
+                    else:
+                        keys = ik.qdq(ik.rope(kn, *c_rope))
+                else:
+                    keys = ik(latent, c_rope)
                 comp_kv = attn._rope(latent, *c_rope)
                 rows = self._encode(fp4_e4m3_qdq(comp_kv) if reference_values else comp_kv, kv_format)
                 idx, n = self.inputs[f"comp{ratio}"], self.users
                 scatter_rows(rows, pool.kv[src], idx, dst_base=pool.comp_row(src), stride=pool.slot_rows(layer), rows=n)
                 ttnn.deallocate(rows)
-                keys = ttnn.to_layout(keys, ttnn.ROW_MAJOR_LAYOUT)
+                keys = ttnn.to_layout(keys, ttnn.ROW_MAJOR_LAYOUT) if keys_rm is None else keys_rm
                 pool.write_index_keys(src, keys, idx, stride=pool.slots[src].cap + 32, rows=n)
                 ttnn.deallocate(keys)
             if attn.is_index_source and "c1" in selection:
@@ -1550,9 +1580,37 @@ class TtV41BatchDecoder(TtV41Decoder):
             kv = compressor._project(x, compressor.wkv, ttnn.bfloat16)
             return ttnn.rms_norm(kv, weight=compressor.norm, epsilon=compressor.eps)
         xf = ttnn.typecast(x, ttnn.float32)
-        kv = compressor._project(xf, compressor.wkv, ttnn.float32)
-        score = compressor._project(xf, compressor.wgate, ttnn.float32)
+        if "kl" in _ik.IXL and compressor.ccl.tp > 1:
+            # V41_IXL=kl: the two projections as one linear and one
+            # all-reduce, the weights interleaved by TP slice so each column keeps its reduce-scatter owner
+            wkg = _IXF_KL_W.get(layer)
+            if wkg is None:
+                wkg = _IXF_KL_W[layer] = _ik.kl_weight(compressor.wkv, compressor.wgate, compressor.ccl.tp)
+                print(f"V41_IXL kl layer {layer}: wkv and wgate as one linear {tuple(wkg.shape)}")
+            both = compressor._project(xf, wkg, ttnn.float32)
+            kv, score = _ik.kl_split(both, compressor.ccl.tp)
+            ttnn.deallocate(both)
+            if _ik.ixf_checking("kl", f"{layer}-kv"):
+                _ik.ixf_check("kl", f"{layer}-kv", kv, compressor._project(xf, compressor.wkv, ttnn.float32))
+                _ik.ixf_check("kl", f"{layer}-score", score, compressor._project(xf, compressor.wgate, ttnn.float32))
+        else:
+            kv = compressor._project(xf, compressor.wkv, ttnn.float32)
+            score = compressor._project(xf, compressor.wgate, ttnn.float32)
         k0, s0 = self.pool.carry[layer]
+        if "kp" in _ik.IXL:
+            # V41_IXL=kp: the pool and the carry's update as one
+            # program
+            ref = None
+            if _ik.ixf_checking("kp", layer):
+                m = ttnn.maximum(s0, score)
+                e0, e1 = ttnn.exp(ttnn.subtract(s0, m)), ttnn.exp(ttnn.subtract(score, m))
+                ref = ttnn.divide(ttnn.add(ttnn.multiply(k0, e0), ttnn.multiply(kv, e1)), ttnn.add(e0, e1))
+            pooled = _ik.kp_pool(k0, s0, kv, score)
+            if ref is not None:
+                _ik.ixf_check("kp", layer, pooled, ref)
+                _ik.ixf_check("kp", f"{layer}-k0", k0, kv)
+                _ik.ixf_check("kp", f"{layer}-s0", s0, score)
+            return ttnn.rms_norm(ttnn.typecast(pooled, ttnn.bfloat16), weight=compressor.norm, epsilon=compressor.eps)
         m = ttnn.maximum(s0, score)
         e0, e1 = ttnn.exp(ttnn.subtract(s0, m)), ttnn.exp(ttnn.subtract(score, m))
         pooled = ttnn.divide(ttnn.add(ttnn.multiply(k0, e0), ttnn.multiply(kv, e1)), ttnn.add(e0, e1))
@@ -1640,7 +1698,26 @@ class TtV41BatchDecoder(TtV41Decoder):
                 and k.layout == ttnn.TILE_LAYOUT
                 and (k.dtype == ttnn.bfloat16 or ("sq8" in _ik.IXL and k.dtype == ttnn.bfloat8_b))
             )
-        rows = rows_cand or rows_sq
+        # V41_IXL=sq20 (the regrouped class): the candidate source's batched score is sq_scores' one-row
+        # score of each user's own query (as the dense sources' sq) in place of score_rr's 32 rows a user; the
+        # conditions are the source-batch path's and its row score's below
+        rows_sq20 = (
+            "sq20" in _ik.IXL
+            and "row" in _ik.IXL
+            and SOURCE_BATCH
+            and indexer.is_candidate_source
+            and (cap + 32) // cfg.CANDIDATE_BLOCK_SIZE > cfg.CANDIDATE_TOPK_BLOCKS
+            and cap + 32 > SUBSET_TOPK_MIN_WIDTH
+            and not single
+            and not in_blocks
+            and self.index_bound == "all"
+            and "imask" in SK_ATTN
+            and "irows" in SK_ATTN
+            and "iscore" in SK_ATTN
+            and k.layout == ttnn.TILE_LAYOUT
+            and (k.dtype == ttnn.bfloat16 or ("sq8" in _ik.IXL and k.dtype == ttnn.bfloat8_b))
+        )
+        rows = rows_cand or rows_sq or rows_sq20
         q_rm_b = w_rm_b = None
         q = ttnn.linear(fp8_qdq(qr), indexer.wq_b, compute_kernel_config=indexer.compute_kernel_config)
         if "bq" in _ik.IXL and _ik.q_b_ok(q, cos, sin, indexer.heads, indexer.rope.rope_dim):
@@ -1673,7 +1750,7 @@ class TtV41BatchDecoder(TtV41Decoder):
                 w = indexer.w_all_reduce(ttnn.linear(x, indexer.weights_proj))
         else:
             w = indexer.ccl.tp_all_reduce(ttnn.linear(x, indexer.weights_proj))
-        if q is None and not rows_cand and not rows_sq:  # pragma: no cover (rows implies one of the two)
+        if q is None and not rows:  # pragma: no cover
             raise AssertionError("bq rows without a rows path")
         config = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=min(256, cap + 32), head_group_size=0)
         parts, published = [], {} if indexer.is_candidate_source else None
@@ -1735,8 +1812,25 @@ class TtV41BatchDecoder(TtV41Decoder):
             # ids is the per-user call's row u, bit for bit
             scores = []
             # V41_IXL=row: every user's row into one [users, W] score
-            shared = None
-            if (
+            shared = sb_max = None
+            if rows_sq20:
+                # V41_IXL=sq20 (the regrouped-sums class): the
+                # [users, W] score score_rr's rows write, as sq_scores writes it for the dense sources (each user's
+                # own query, its key tiles past the pin unwritten), read by the same selection
+                if source not in _IXF_SQ20_SEEN:
+                    _IXF_SQ20_SEEN.add(source)
+                    print(f"V41_IXL sq20 source {source}: {self.users} users' one-row scores (sq_scores)")
+                q_rm = _ik.q_rows(q, self.users) if q_rm_b is None else q_rm_b
+                w_rm = ttnn.to_layout(w, ttnn.ROW_MAJOR_LAYOUT) if w_rm_b is None else w_rm_b
+                if "lm" in _ik.IXL:
+                    # V41_IXL=lm: the superblock maxima by the same program
+                    shared, sb_max = _ik.sq_scores(q_rm, w_rm, k, pins.newest, self.users, maxima=True)
+                else:
+                    shared = _ik.sq_scores(q_rm, w_rm, k, pins.newest, self.users)
+                ttnn.deallocate(q_rm)
+                ttnn.deallocate(w_rm)
+                scores = [shared] * self.users
+            elif (
                 "row" in _ik.IXL and bound and score_bound and "imask" in SK_ATTN and "irows" in SK_ATTN
                 and _ska_rr_ok(q, k, {"b": 1})
             ):
@@ -1744,7 +1838,7 @@ class TtV41BatchDecoder(TtV41Decoder):
                     ttnn.Shape([1, 1, self.users, cap + 32]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, q.device(),
                     q.memory_config(),
                 )
-            for u in range(self.users):
+            for u in range(0 if rows_sq20 else self.users):
                 length = ttnn.slice(pins.newest, [0, 0, 0, u], [1, 1, 1, u + 1]) if bound else None
                 bounded_score = {"kv_len_tensor": length, "kv_len_offset": 1} if score_bound else {}
                 sc = _ska_score(q, k, w, cap, u, config, bounded_score, source, out=shared, row=None if shared is None else u)
@@ -1760,11 +1854,16 @@ class TtV41BatchDecoder(TtV41Decoder):
             if irows and source not in _SKA_IROWS_SEEN:
                 _SKA_IROWS_SEEN.add(source)
                 print(f"V41_SK_ATTN irows source {source}: the selection on {self.users} live rows")
+            # V41_IXL=ls: the pad rows by the id map
+            ls = "ls" in _ik.IXL and irows and self.users < ROWS
             topk, blocks = select_source_users(
-                indexer, scores, mask, pins, cfg.INDEX_TOPK, score_bound, imask, live_only=irows
+                indexer, scores, mask, pins, cfg.INDEX_TOPK, score_bound, imask, live_only=irows,
+                rows_out=ROWS if ls else None, sb_max=sb_max,
             )
             for u in range(self.users):
                 published[u] = blocks
+            if ls and topk.shape[2] == ROWS:
+                return topk, published
             if self.users < ROWS:
                 mine = ttnn.slice(topk, [0, 0, 0, 0], [1, 1, self.users, topk.shape[3]])
                 return ttnn.concat([mine, self.pad_topk], dim=2), published

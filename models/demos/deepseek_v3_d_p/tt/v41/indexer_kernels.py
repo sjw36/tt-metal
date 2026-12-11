@@ -57,9 +57,20 @@ IXL = frozenset(p for p in os.environ.get("V41_IXL", "").split(",") if p)
 # ``w0`` (with ``wred``): the head weights' pad and pick (w_tiles) moved word-wide (w_tiles_w0); on the sq and cand
 # paths the pick writes the row-major weights those paths untilized next.
 # ``bq``: the index query after wq_b (heads, RoPE, FP4 QDQ and, on the sq and cand paths, q_rows) as one program (q_b).
+# ``kl``: the ratio-2 compressor's wkv and wgate projections as one linear and one all-reduce (kl_weight, kl_split;
+# batch_decode._compress).
+# ``kp``: the ratio-2 compressor's decode pool (max, two sub, two exp, the products, sums and divide, and the carry's
+# two copies) as one program (kp_pool), each step the SFPU call ttnn's fp32 op makes.
+# ``lg``: the candidate source's superblock gather read by the block maxima's reader (segment_max ``gather``).
+# ``ls``: the candidate source's best-blocks slice read in place by the gather and the id map, and the decode tile's
+# pad rows written by the id map (indexer.select, batch_decode._index_body).
+# ``lm`` (with ``sq20``): the candidate source's superblock maxima written by sq_scores' writer (``maxima``).
+# ``kr``: the index keys' RoPE, QDQ and row-major conversion as q_b's one program (one head; batch_decode).
+# ``sq20`` (with ``row``; the regrouped-sums class, as ``sq``): the candidate source's (L20) batched score by sq_scores,
+# each user's own query alone, in place of score_rr's 32 rows a user (batch_decode._index_body).
 # ``V41_IXF_CHECK=<n>``: the first n calls of each switched site (eager steps, before any capture) also run the code of
 # record and compare the two outputs word for word on every chip (said in the log, ixf_check).
-IXF_WORDS = {"w0", "bq"}
+IXF_WORDS = {"w0", "bq", "sq20", "kl", "kp", "lg", "ls", "lm", "kr"}
 assert IXL <= {"gather", "idmap", "cand", "row", "wred", "sq", "topk", "sq8"} | IXF_WORDS, IXL
 assert "w0" not in IXL or "wred" in IXL, "V41_IXL=w0 needs wred (it moves wred's layouts)"
 assert "topk" not in IXL or "sq" in IXL, "V41_IXL=topk needs sq (it splits sq's score)"
@@ -153,7 +164,9 @@ def _pin_rows(pin, rows: int) -> int:
     return pin.shape[3]
 
 
-def segment_max(x, seg: int, pin, pin_base: int, pin_mask: int, bound: bool = False, split: bool | None = None):
+def segment_max(
+    x, seg: int, pin, pin_base: int, pin_mask: int, bound: bool = False, split: bool | None = None, gather=None
+):
     """Row-major bf16 ``x`` [1, 1, R, W] (DRAM-interleaved, W a multiple of 32) -> row-major bf16
     [1, 1, R, round_up(W / seg, 32)]: output j of row i is ``max(x[i, seg * j : seg * (j + 1)])`` (-inf past W / seg),
     except the row's pinned output: +inf at ``e // seg`` with ``e = (pin_base + q_i) & pin_mask`` when ``e < W``,
@@ -164,10 +177,23 @@ def segment_max(x, seg: int, pin, pin_base: int, pin_mask: int, bound: bool = Fa
     tilize and a MAX row reduce (for 8, after adding four column masks). ``split`` (default ``SEGMAX_SPLIT``): with
     fewer rows than half the compute grid, each row's chunks are dealt in contiguous ranges over ``grid // rows``
     cores; every output is still its own chunk's, so the result is the same bit for bit and a row's outputs never
-    depend on another row's."""
+    depend on another row's.
+
+    ``gather`` (``V41_IXL=lg``): ``(ids, gpin, gpin_base)``, and
+    the input is ``gather_runs(x, ids, 32, gpin, gpin_base)`` (``gpin`` None: unbounded), made by the reader as it
+    streams (kernels/ixf_segmax_gather_reader.cpp) instead of read from DRAM: the same words to the same compute and
+    writer, bit-identical by construction."""
     assert seg in (8, 32)
     _check_row_major(x, ttnn.bfloat16, "segment_max input")
     rows, width = x.shape[2], x.shape[3]
+    if gather is not None:
+        g_ids, g_pin, g_pin_base = gather
+        _check_row_major(g_ids, ttnn.uint32, "segment_max gather ids")
+        assert g_ids.shape[2] == rows, (tuple(g_ids.shape), rows)
+        g_k, g_nruns = int(g_ids.shape[3]), width // 32
+        g_mode = 0 if g_pin is None else (2 if _pin_rows(g_pin, rows) != 0 else 1)
+        assert g_mode != 2 or (g_pin_base == 0 and g_pin.shape[3] <= 32), (tuple(g_pin.shape), g_pin_base)
+        width = g_k * 32  # the gathered row's
     assert width % 32 == 0, f"row width {width} is not a multiple of 32"
     pin_rows = _pin_rows(pin, rows)
     pin_slot = _round_up(max(32, pin_rows * 4), 64)
@@ -193,7 +219,13 @@ def segment_max(x, seg: int, pin, pin_base: int, pin_mask: int, bound: bool = Fa
     coords, cores = _cores(device, len(units))
     reader_args, writer_args, compute_args = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for (cx, cy), (first, count, c0, cc) in zip(coords, units):
-        reader_args[cx][cy] = [x.buffer_address(), first, count, width * 2, c0, cc]
+        if gather is None:
+            reader_args[cx][cy] = [x.buffer_address(), first, count, width * 2, c0, cc]
+        else:
+            reader_args[cx][cy] = [
+                x.buffer_address(), first, count, g_ids.buffer_address(), c0, cc, g_nruns,
+                0 if g_pin is None else g_pin.buffer_address(), g_pin_base,
+            ]
         writer_args[cx][cy] = [
             out.buffer_address(),
             first,
@@ -206,14 +238,27 @@ def segment_max(x, seg: int, pin, pin_base: int, pin_mask: int, bound: bool = Fa
             c0,
         ]
         compute_args[cx][cy] = [count * cc]
-    kernels = [
-        ttnn.KernelDescriptor(
+    if gather is None:
+        reader = ttnn.KernelDescriptor(
             kernel_source=f"{_KERNEL_DIR}/segmax_reader.cpp",
             core_ranges=cores,
             compile_time_args=[0, 1, 2, seg, block] + ttnn.TensorAccessorArgs(x).get_compile_time_args(),
             runtime_args=reader_args,
             config=ttnn.ReaderConfigDescriptor(),
-        ),
+        )
+    else:
+        reader = ttnn.KernelDescriptor(
+            kernel_source=f"{_KERNEL_DIR}/ixf_segmax_gather_reader.cpp",
+            core_ranges=cores,
+            compile_time_args=[0, 1, 2, seg, block, 6, g_k, g_mode]
+            + ttnn.TensorAccessorArgs(x).get_compile_time_args()
+            + ttnn.TensorAccessorArgs(g_ids).get_compile_time_args()
+            + ttnn.TensorAccessorArgs(g_ids if g_pin is None else g_pin).get_compile_time_args(),
+            runtime_args=reader_args,
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+    kernels = [
+        reader,
         ttnn.KernelDescriptor(
             kernel_source=f"{_KERNEL_DIR}/segmax_writer.cpp",
             core_ranges=cores,
@@ -243,26 +288,39 @@ def segment_max(x, seg: int, pin, pin_base: int, pin_mask: int, bound: bool = Fa
         _cb(2, 4 * _TILE_BYTES, cores),  # column masks (8 only; the compute kernel binds every CB)
         _cb(4, 4 * block * _TILE_BYTES, cores),
     ]
+    if gather is not None:
+        g_scratch = 64 + 128 + _round_up(block * 32 * 4, 64)  # the pin page | a chunk's ids
+        cbs.append(_cb(6, g_scratch, cores, page=g_scratch))
+        io = [x, g_ids] + ([] if g_pin is None else [g_pin]) + [pin, out]
+        return ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
     return ttnn.generic_op([x, pin, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
 
 
-def gather_runs(x, ids, run: int, pin=None, pin_base: int = 0):
+def gather_runs(x, ids, run: int, pin=None, pin_base: int = 0, cols: int | None = None):
     """Row-major bf16 ``x`` [1, 1, R, W] and uint32 ``ids`` [1, 1, R, K] (both DRAM-interleaved) -> row-major bf16
     [1, 1, R, K * run]: run r of row i is ``x[i, run * c : run * (c + 1)]`` for ``c = ids[i, r]``, -inf where
     ``c >= W / run`` (the sentinel included). ``run`` 8 or 32 (16- or 64-byte runs). With ``pin`` (the per-chip
     ``V41ChunkTables.query_first()`` page), the elements past the row's newest one, ``pin_base + pin[0] + i``, are
     -inf as well (the rows the query may not see; for an unmasked score, ``TT_V41_PREFILL_INDEX_BOUND``). One
     data-movement op (kernels/gather_runs.cpp) on both RISC-Vs of every core: each source row is read once,
-    sequentially."""
+    sequentially.
+
+    ``cols`` (``V41_IXL=ls``; the grid gather only): the first
+    ``cols`` ids of each row, as ``ttnn.slice(ids, ..., cols)`` would give them (the ids read in place)."""
     assert run in (8, 32)
     _check_row_major(x, ttnn.bfloat16, "gather_runs input")
     _check_row_major(ids, ttnn.uint32, "gather_runs ids")
     rows, width, k = x.shape[2], x.shape[3], ids.shape[3]
+    if cols is not None:
+        # the grid gather reads a RISC-V's ids as whole 16-byte lines of the row: past ``cols`` it reads ids of the
+        # same row (never written out), so any ``cols`` <= K reads in place
+        assert "gather" in IXL and rows <= 32 and cols <= k, (cols, k, rows)
     if "gather" in IXL and rows <= 32:
-        out = gather_runs_grid(x, ids, run, pin, pin_base)
+        out = gather_runs_grid(x, ids, run, pin, pin_base, cols=cols)
         if _ixl_checked[0] < IXL_CHECK:
             _ixl_checked[0] += 1
-            _ixl_check(out, _gather_runs_rows(x, ids, run, pin, pin_base), (rows, width, k, run))
+            ref_ids = ids if cols is None else ttnn.slice(ids, [0, 0, 0, 0], [1, 1, rows, cols])
+            _ixl_check(out, _gather_runs_rows(x, ref_ids, run, pin, pin_base), (rows, width, k, run))
         return out
     return _gather_runs_rows(x, ids, run, pin, pin_base)
 
@@ -286,13 +344,13 @@ def _ixl_check(out, ref, what) -> None:
     )
 
 
-def gather_runs_grid(x, ids, run: int, pin=None, pin_base: int = 0):
+def gather_runs_grid(x, ids, run: int, pin=None, pin_base: int = 0, cols: int | None = None):
     """``gather_runs``' output from many cores (``V41_IXL=gather``): a
     RISC-V owns a range of one row's runs, reads each named run straight from DRAM into its output slot and writes the
     range once (``kernels/gather_runs_grid.cpp``), with gather_runs' -inf and bound rules; every output word is
     gather_runs' (data movement only: bit-identical by construction). gather_runs gives a whole row to one RISC-V,
     ~400 us a row at the candidate source's K = 2048 superblock runs."""
-    rows, width, k = x.shape[2], x.shape[3], ids.shape[3]
+    rows, width, k = x.shape[2], x.shape[3], ids.shape[3] if cols is None else cols
     assert ids.shape[2] == rows and width % 32 == 0
     per_row = pin is not None and _pin_rows(pin, rows) != 0
     assert not per_row or (pin_base == 0 and pin.shape[3] <= 32), (tuple(pin.shape), pin_base)
@@ -352,16 +410,19 @@ def gather_runs_grid(x, ids, run: int, pin=None, pin_base: int = 0):
     return ttnn.generic_op(inputs, ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
 
 
-def id_map(pos, table, shift: int, rows_out: int | None = None, fill: int = SENTINEL):
+def id_map(pos, table, shift: int, rows_out: int | None = None, fill: int = SENTINEL, length: int | None = None):
     """``V41_IXL=idmap``: uint32 row-major ``pos`` [1, 1, R, N] (a top-k's
     positions into rank-ordered runs of 2^shift) and ``table`` [1, 1, >= R, L] (each rank's id) -> uint32 row-major
     [1, 1, rows_out (default R), N]: row i < R is ``pos >> 31 ? SENTINEL : table[i, min(pos >> shift, L - 1)] <<
     shift | (pos & (2^shift - 1))`` (uint32), rows past R ``fill`` (kernels/ixl_idmap.cpp). The integers of
     indexer.py's chain (tilize, shift, minimum, untilize, gather, tilize, multiply, add, and, keep-sentinel,
-    untilize): bit-identical by construction where that chain's uint32 arithmetic is exact (the probe checks it)."""
+    untilize): bit-identical by construction where that chain's uint32 arithmetic is exact (the probe checks it).
+    ``length`` (``V41_IXL=ls``): the table's first ``length`` columns, as ``ttnn.slice`` would give them (L = length)."""
     _check_row_major(pos, ttnn.uint32, "id_map positions")
     _check_row_major(table, ttnn.uint32, "id_map table")
-    rows, n, length = pos.shape[2], pos.shape[3], table.shape[3]
+    rows, n = pos.shape[2], pos.shape[3]
+    length = table.shape[3] if length is None else length
+    assert length <= table.shape[3], (length, tuple(table.shape))
     rows_out = rows if rows_out is None else rows_out
     assert table.shape[2] >= rows and rows_out >= rows and rows_out <= 32, (tuple(pos.shape), tuple(table.shape))
     device = pos.device()
@@ -535,7 +596,119 @@ def q_b(q, cos, sin, trans, heads: int, rope_dim: int, users: int | None = None,
     return hl._program(device, units, kernels, cbs, [q, cos, sin, trans, out])
 
 
-def sq_scores(q_rm, w_rm, k, newest, users: int, parts: int | None = None, split: tuple | None = None):
+def kl_weight(wkv, wgate, tp: int):
+    """``V41_IXL=kl``: the ratio-2 compressor's two row-parallel
+    fp32 weights [1, 1, hidden / tp, D] side by side, interleaved by TP slice of the output ([kv_0 | s_0 | kv_1 | s_1
+    | ...], D / tp columns each), so each output column keeps the reduce-scatter owner it has in its own projection.
+    Made once a layer (eager, before any capture)."""
+    d = wkv.shape[3]
+    assert wgate.shape == wkv.shape and d % (32 * tp) == 0, (tuple(wkv.shape), tp)
+    c = d // tp
+    parts = []
+    for i in range(tp):
+        for w in (wkv, wgate):
+            parts.append(ttnn.slice(w, [0, 0, 0, i * c], [1, 1, w.shape[2], (i + 1) * c]))
+    out = ttnn.concat(parts, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    for p in parts:
+        ttnn.deallocate(p)
+    return out
+
+
+def kl_split(t, tp: int):
+    """``V41_IXL=kl``: the all-reduced [1, 1, 32, 2 D] projection in ``kl_weight``'s column order -> (kv, score), each
+    [1, 1, 32, D] in its own column order (kernels/ixf_kl_split.cpp, one core: kv on the reader RISC, score on the
+    writer RISC). Tile pages copied whole."""
+    assert t.layout == ttnn.TILE_LAYOUT and not t.memory_config().is_sharded() and t.shape[2] == 32, t
+    w2 = t.shape[3]
+    assert w2 % (64 * tp) == 0, (w2, tp)
+    d = w2 // 2
+    b = d // (32 * tp)
+    page = {ttnn.float32: 4096, ttnn.bfloat16: 2048}[t.dtype]
+    device = t.device()
+    outs = [
+        ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 32, d]), t.dtype, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+        for _ in range(2)
+    ]
+    coords, cores = _cores(device, 1)
+    kernels = []
+    for side, config in enumerate((ttnn.ReaderConfigDescriptor(), ttnn.WriterConfigDescriptor())):
+        args = ttnn.RuntimeArgs()
+        args[coords[0][0]][coords[0][1]] = [t.buffer_address(), outs[side].buffer_address()]
+        kernels.append(
+            ttnn.KernelDescriptor(
+                kernel_source=f"{_KERNEL_DIR}/ixf_kl_split.cpp",
+                core_ranges=cores,
+                compile_time_args=[side, page, b, tp * b, side]
+                + ttnn.TensorAccessorArgs(t).get_compile_time_args()
+                + ttnn.TensorAccessorArgs(outs[side]).get_compile_time_args(),
+                runtime_args=args,
+                config=config,
+            )
+        )
+    scratch = 64 + tp * b * page
+    cbs = [_cb(side, scratch, cores, dtype=t.dtype, page=scratch) for side in (0, 1)]
+    ttnn.generic_op([t, outs[0], outs[1]], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    return outs[0], outs[1]
+
+
+def kp_pool(k0, s0, kv, score):
+    """``V41_IXL=kp``: the ratio-2 compressor's decode pool as one
+    program (kernels/ixf_kp_*.cpp) -> pooled fp32 = ``divide(add(multiply(k0, e0), multiply(kv, e1)), add(e0, e1))``
+    with ``m = maximum(s0, score)``, ``e0 = exp(s0 - m)``, ``e1 = exp(score - m)``, each the SFPU call of ttnn's fp32
+    op; and the carry updated as ``ttnn.copy(kv, k0)``, ``ttnn.copy(score, s0)`` (in place). All fp32 TILE [1, 1, R,
+    D], interleaved. A tile a core."""
+    for t in (k0, s0, kv, score):
+        assert t.dtype == ttnn.float32 and t.layout == ttnn.TILE_LAYOUT and not t.memory_config().is_sharded(), t
+        assert tuple(t.shape) == tuple(kv.shape), (tuple(t.shape), tuple(kv.shape))
+    device = kv.device()
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape(list(kv.shape)), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+    )
+    tiles = kv.buffer_num_pages()
+    coords, cores = _cores(device, tiles)
+    spans = _split(tiles, len(coords))
+    page = 32 * 32 * 4
+    rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for (cx, cy), (first, count) in zip(coords, spans):
+        rd[cx][cy] = [s0.buffer_address(), score.buffer_address(), k0.buffer_address(), kv.buffer_address(), first, count]
+        wr[cx][cy] = [
+            out.buffer_address(), kv.buffer_address(), score.buffer_address(), k0.buffer_address(),
+            s0.buffer_address(), first, count,
+        ]
+        cp[cx][cy] = [count]
+    acc = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()  # noqa: E731
+    compute = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+    )
+    modes = [ttnn.UnpackToDestMode.Default] * 64
+    for i in range(4):
+        modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    compute.unpack_to_dest_mode = modes
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=f"{_KERNEL_DIR}/ixf_kp_reader.cpp", core_ranges=cores,
+            compile_time_args=acc(s0) + acc(score) + acc(k0) + acc(kv), runtime_args=rd,
+            config=ttnn.ReaderConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=f"{_KERNEL_DIR}/ixf_kp_writer.cpp", core_ranges=cores,
+            compile_time_args=acc(out) + acc(kv) + acc(score) + acc(k0) + acc(s0), runtime_args=wr,
+            config=ttnn.WriterConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=f"{_KERNEL_DIR}/ixf_kp_compute.cpp", core_ranges=cores, compile_time_args=[],
+            runtime_args=cp, config=compute,
+        ),
+    ]
+    cbs = [_cb(i, 2 * page, cores, dtype=ttnn.float32, page=page) for i in (0, 1, 2, 3, 16, 17)]
+    return ttnn.generic_op(
+        [k0, s0, kv, score, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    )
+
+
+def sq_scores(
+    q_rm, w_rm, k, newest, users: int, parts: int | None = None, split: tuple | None = None, maxima: bool = False
+):
     """``V41_IXL=sq``: each user's bounded dense index score of its own
     query -> bf16 row-major [1, 1, users, T]: row u is ``score_rr(q, k, w, ..., cache_batch_idx=u, kv_len = newest[u]
     + 1)``'s row u in candscore_compute.cpp's arithmetic (per head relu(q . k) rounded to bf16, the heads summed by
@@ -544,7 +717,13 @@ def sq_scores(q_rm, w_rm, k, newest, users: int, parts: int | None = None, split
     index keys bf16 TILE [users, 1, T, 128] or (``V41_IXL=sq8``) the bfp8 store's bfloat8_b
     tiles of that shape, read as 1,088-byte pages, ``newest`` the tile's pin page [1, 1, 1, <= 32]. Each user's key tiles
     are dealt round-robin over ``parts`` cores (default: the grid split evenly over the users). Not bit-identical to
-    score_rr (another accumulation order): the regrouped-sums class."""
+    score_rr (another accumulation order): the regrouped-sums class.
+
+    ``maxima`` (``V41_IXL=lm``): the key tiles dealt in blocks of
+    32 (kernels/ixf_sqm_*.cpp; each tile's arithmetic unchanged) and -> (score, the superblock maxima ``segment_max(
+    score, 32, newest, 0, 0xFFFFFFFF, bound=True)`` would make of it, [1, 1, users, round_up(T / 32, 32)] bf16
+    row-major, written by the score's writer)."""
+    assert not maxima or split is None
     _check_row_major(q_rm, ttnn.bfloat16, "sq query")
     _check_row_major(w_rm, ttnn.bfloat16, "sq weights")
     pin_rows = _pin_rows(newest, users)
@@ -571,16 +750,24 @@ def sq_scores(q_rm, w_rm, k, newest, users: int, parts: int | None = None, split
             ttnn.Shape([1, 1, users * sp, wpt * 32]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, device,
             ttnn.DRAM_MEMORY_CONFIG,
         )
+    tt_ = t_len // 32
+    mx = None
+    if maxima:
+        mx = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, users, _round_up(tt_, 32)]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, device,
+            ttnn.DRAM_MEMORY_CONFIG,
+        )
     r_args, w_args, c_args = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for (cx, cy), (u, j) in zip(coords, units):
         r_args[cx][cy] = [q_rm.buffer_address(), w_rm.buffer_address(), k.buffer_address(), newest.buffer_address(),
                           u, j, parts]
-        w_args[cx][cy] = [out.buffer_address(), newest.buffer_address(), u, j, parts]
+        w_args[cx][cy] = [out.buffer_address(), newest.buffer_address(), u, j, parts] + (
+            [mx.buffer_address()] if maxima else []
+        )
         c_args[cx][cy] = []
-    tt_ = t_len // 32
     kernels = [
         ttnn.KernelDescriptor(
-            kernel_source=f"{_KERNEL_DIR}/ixl_sq_reader.cpp",
+            kernel_source=f"{_KERNEL_DIR}/{'ixf_sqm_reader.cpp' if maxima else 'ixl_sq_reader.cpp'}",
             core_ranges=cores,
             compile_time_args=[0, 1, 6, 3, tt_, pin_rows, k_page]
             + ttnn.TensorAccessorArgs(q_rm).get_compile_time_args()
@@ -591,12 +778,14 @@ def sq_scores(q_rm, w_rm, k, newest, users: int, parts: int | None = None, split
             config=ttnn.ReaderConfigDescriptor(),
         ),
         ttnn.KernelDescriptor(
-            kernel_source=f"{_KERNEL_DIR}/{'ixl_sq_writer.cpp' if split is None else 'ixl_sqt_writer.cpp'}",
+            kernel_source=f"{_KERNEL_DIR}/"
+            + ("ixf_sqm_writer.cpp" if maxima else "ixl_sq_writer.cpp" if split is None else "ixl_sqt_writer.cpp"),
             core_ranges=cores,
             compile_time_args=[16, 8, tt_, pin_rows]
             + ([] if split is None else list(split))
             + ttnn.TensorAccessorArgs(out).get_compile_time_args()
-            + ttnn.TensorAccessorArgs(newest).get_compile_time_args(),
+            + ttnn.TensorAccessorArgs(newest).get_compile_time_args()
+            + ([] if mx is None else ttnn.TensorAccessorArgs(mx).get_compile_time_args()),
             runtime_args=w_args,
             config=ttnn.WriterConfigDescriptor(),
         ),
@@ -610,7 +799,7 @@ def sq_scores(q_rm, w_rm, k, newest, users: int, parts: int | None = None, split
             ),
         ),
     ]
-    writer_scratch = 64 + 128 + 8 * 64
+    writer_scratch = 64 + 128 + 8 * 64 + (128 if maxima else 0)
     cbs = [
         _cb(0, 4 * _TILE_BYTES, cores),  # the user's query rows
         _cb(1, 2 * _TILE_BYTES, cores),  # head-weight row page (row 0; rows 1-31 zero)
@@ -622,6 +811,9 @@ def sq_scores(q_rm, w_rm, k, newest, users: int, parts: int | None = None, split
         _cb(16, 2 * _TILE_BYTES, cores),  # O = W S (row 0)
         _cb(8, writer_scratch, cores, page=writer_scratch),
     ]
+    if maxima:
+        ttnn.generic_op([q_rm, w_rm, k, newest, mx, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+        return out, mx
     return ttnn.generic_op(
         [q_rm, w_rm, k, newest, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
     )
