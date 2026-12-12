@@ -45,7 +45,14 @@ SK_ATTN = frozenset(p for p in os.environ.get("V41_SK_ATTN", "").split(",") if p
 # kvw: SkQKV's KV-row epilogue, read by batch_decode._attention
 # irows: L20's selection on the live rows, read by batch_decode._index
 # isplit: segment_max's chunks dealt over cores (indexer_kernels)
-assert SK_ATTN <= {"qkv", "o", "itopk", "iscore", "imask", "kvw", "irows", "isplit"}, SK_ATTN
+# xrows: a plain layer's sparse_sdpa index rows written by SkQKV's
+# writers on R idle cores at its start, in place of fused_index_rows' program (read by batch_decode._attention)
+assert SK_ATTN <= {"qkv", "o", "itopk", "iscore", "imask", "kvw", "irows", "isplit", "xrows"}, SK_ATTN
+# V41_SAC_CHECK=<n>: the first n calls of each of the attention chain's switched sites (eager
+# steps, before any capture) also run the baseline code and compare the two outputs word for word, every word of every
+# row of every chip (sac_check)
+SAC_CHECK = int(os.environ.get("V41_SAC_CHECK", "0") or 0)
+_sac_checked: dict = {}  # (word, site) -> checks done
 _KERNELS = "models/demos/deepseek_v3_d_p/tt/v41/kernels"
 _TILE = 32
 X_TILE, W_TILE, F_TILE = 2048, 1088, 4096  # bf16, bfp8, fp32 tiles
@@ -61,6 +68,36 @@ _GSEMS = {}  # mesh id -> (gsem_ready, gsem_rx): made once, before any capture, 
 
 def _f32(v: float) -> int:
     return struct.unpack("<I", struct.pack("<f", v))[0]
+
+
+def sac_checking(word: str, site) -> bool:
+    """Whether the next call of ``word`` at ``site`` is checked (V41_SAC_CHECK)."""
+    return _sac_checked.get((word, site), 0) < SAC_CHECK
+
+
+def sac_check(word: str, site, new, ref):
+    """V41_SAC_CHECK: ``new`` (the switched output) against ``ref`` (the baseline code's) word for word, the whole
+    tensor (every row of the tile, not only the users'), on every chip; said as ``V41_SAC check <word> <site> <n>: ...
+    words differing per chip [...]``."""
+    import torch
+
+    def raw(d):
+        a = ttnn.to_torch(d).contiguous().view(-1)
+        if a.dtype.is_floating_point:
+            a = a.view({2: torch.int16, 4: torch.int32}[a.element_size()])
+        return a
+
+    n = _sac_checked.get((word, site), 0) + 1
+    _sac_checked[(word, site)] = n
+    words = []
+    for da, db in zip(ttnn.get_device_tensors(new), ttnn.get_device_tensors(ref)):
+        a, b = raw(da), raw(db)
+        words.append(int((a != b).sum()) if a.shape == b.shape else -1)
+    logger.info(
+        f"V41_SAC check {word} {site} {n}: {tuple(new.shape)} {new.dtype} {new.layout} against {tuple(ref.shape)} "
+        f"{ref.dtype} {ref.layout}: words differing per chip {words}"
+    )
+    return words
 
 
 class SkQKV:
@@ -169,7 +206,25 @@ class SkQKV:
             assert mc.buffer_type == ttnn.BufferType.DRAM and not mc.is_sharded(), mc
         return users
 
-    def __call__(self, xq, kvw=None):
+    def _xrows(self, xrows):
+        """Checks ``xrows`` (``V41_SK_ATTN=...,xrows``): a dict of
+        ``window`` ``[1, 1, R, W]`` and ``compressed`` ``[1, 1, R, C]`` (uint32 row-major, DRAM-interleaved, the
+        sentinel 0xFFFFFFFF), ``base``, ``stride``, ``users``, as ``index_rows.fused_index_rows`` takes them. Row u of
+        the ``[1, 1, R, W + C]`` result is written by the writer of core ``n_cores - R + u``, a core with no
+        projection column (its writer is idle until its wq_b columns), at the program's start, with
+        ``index_rows_fused.cpp``'s moves: bit-identical to that program by construction."""
+        win, comp = xrows["window"], xrows["compressed"]
+        for t in (win, comp):
+            mc = t.memory_config()
+            assert t.layout == ttnn.ROW_MAJOR_LAYOUT and t.dtype == ttnn.uint32, (t.layout, t.dtype)
+            assert mc.buffer_type == ttnn.BufferType.DRAM and not mc.is_sharded(), mc
+        r, w, c = int(win.shape[2]), int(win.shape[3]), int(comp.shape[3])
+        users = int(xrows["users"])
+        assert int(comp.shape[2]) == r and (w * 4) % 64 == 0 and 0 < users <= r, (tuple(win.shape), tuple(comp.shape))
+        assert self.n_cores - r > self.NP, (self.n_cores, r, self.NP)  # the row cores have no projection column
+        return r, w, c, users
+
+    def __call__(self, xq, kvw=None, xrows=None):
         assert xq.dtype == ttnn.bfloat16 and xq.layout == ttnn.TILE_LAYOUT, (xq.dtype, xq.layout)
         assert tuple(int(d) for d in xq.padded_shape) == (1, 1, _TILE, self.KT * _TILE), xq.padded_shape
         assert not xq.memory_config().is_sharded()
@@ -185,12 +240,20 @@ class SkQKV:
         k_in = (kvw["cos"], kvw["sin"], kvw["trans"]) if KVW else (xq, xq, xq)
         k_out = (kvw["pool"], kvw["ring"]) if KVW else (xq, xq)
         gq, gk = self.gs
+        XR = int(xrows is not None)
+        if XR:
+            xr_r, xr_w, xr_c, xr_users = self._xrows(xrows)
+            xr_out = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, xr_r, xr_w + xr_c]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
+            )
+            xr_io = [xrows["window"], xrows["compressed"], xr_out]
         # all-core CBs first (so their addresses are the same on every core), the hub's last
         cb_x, cb_w, cb_xb, cb_sum, cb_ones, cb_r, cb_g, cb_scaler, cb_a, cb_info = 0, 1, 2, 3, 4, 5, 6, 7, 8, 9
         cb_t32, cb_z, cb_abs, cb_scale, cb_sbc, cb_nn = 10, 11, 12, 13, 14, 15
         cb_part, cb_y, cb_stat, cb_n, cb_q8, cb_rout, cb_qo = 16, 17, 18, 19, 20, 21, 22
         cb_recv, cb_hdr = 23, 24
         cb_cos, cb_sin, cb_trans, cb_rot, cb_sini, cb_cosi, cb_nr, cb_k8, cb_ring, cb_exp, cb_line = range(25, 36)
+        cb_xr = 36  # xrows: one index row's scratch (64-byte aligned), every core, last
         gready = ttnn.get_global_semaphore_address(self.gsem_ready)
         grx = ttnn.get_global_semaphore_address(self.gsem_rx)
         h = self.noc[0]
@@ -211,6 +274,10 @@ class SkQKV:
         ct_writer += [KVW, cb_k8, cb_ring, cb_exp, cb_line, self.NK, W_TILE]
         for t in k_out:
             ct_writer += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        if XR:  # appended only when on (with the define), so the baseline writer is unchanged otherwise
+            ct_writer += [cb_xr, xr_w, xr_c]
+            for t in xr_io:
+                ct_writer += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ct_compute = [cb_x, cb_w, cb_xb, cb_sum, cb_ones, cb_r, cb_g, cb_scaler, cb_a, cb_t32, cb_z, cb_abs]
         ct_compute += [cb_scale, cb_sbc, cb_nn, cb_part, cb_y, cb_stat, cb_n, cb_q8, cb_rout, cb_qo]
         ct_compute += [self.KT, self.KB, self.BLK, self.NA, _f32(self.eps), _f32(1.0 / (self.NA * _TILE))]
@@ -266,6 +333,12 @@ class SkQKV:
             k_rd = [t.buffer_address() for t in k_in]
             k_wr = [kvw["pool"].buffer_address(), kvw["ring"].buffer_address(), int(kvw["dst_base"])]
             k_wr += [int(kvw["stride"]), users, gath.x, gath.y, ring_bytes]
+        if XR:
+            xr_scratch = 64 + (xr_w + xr_c) * 4
+            cbs.append(cb(cb_xr, ttnn.uint32, 1, xr_scratch))
+            xr_first = self.n_cores - xr_r
+            xr_addrs = [xrows["window"].buffer_address(), xrows["compressed"].buffer_address(), xr_out.buffer_address()]
+            xr_addrs += [int(xrows["base"]), int(xrows["stride"]), xr_users]
         mpd = ttnn.MeshProgramDescriptor()
         for r in range(self.rows):
             for col in range(self.cols):
@@ -300,6 +373,8 @@ class SkQKV:
                     wr[cx][cy] = [qr.buffer_address(), kv.buffer_address(), q.buffer_address(), h.x, h.y, p, pos] + [
                         len(units)
                     ] + units + (k_wr if KVW else [])
+                    if XR:  # [has a row, u, window, compressed, out, base, stride, users]
+                        wr[cx][cy] += [int(i >= xr_first), max(i - xr_first, 0)] + xr_addrs
                     cm[cx][cy] = [int(i == 0), p, len(units)]
                 kernels = [
                     ttnn.KernelDescriptor(
@@ -317,7 +392,13 @@ class SkQKV:
                         config=ttnn.WriterConfigDescriptor(),
                         # V41_KV_REGROUP=1: kvw writes the regrouped half-tile; no define
                         # otherwise, so the program is the baseline one
-                        **({"defines": [("V41_KV_REGROUP", "1")]} if KVW and KV_REGROUP else {}),
+                        # V41_SK_ATTN=...,xrows: the index rows' moves; no define
+                        # otherwise
+                        **(
+                            {"defines": [("V41_KV_REGROUP", "1")] * (KVW and KV_REGROUP) + [("V41_SAC_XROWS", "1")] * XR}
+                            if (KVW and KV_REGROUP) or XR
+                            else {}
+                        ),
                     ),
                     ttnn.KernelDescriptor(
                         kernel_source=f"{_KERNELS}/sk_qkv_compute.cpp",
@@ -338,8 +419,8 @@ class SkQKV:
                 coord = ttnn.MeshCoordinate(r, col)
                 mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
         extra = [kvw["cos"], kvw["sin"], kvw["trans"], kvw["ring"], kvw["pool"]] if KVW else []
-        ttnn.generic_op([xq, wa, wk, wb, gq, gk] + extra + [qr, kv, q], mpd)
-        return qr, kv, q
+        ttnn.generic_op([xq, wa, wk, wb, gq, gk] + extra + (xr_io if XR else []) + [qr, kv, q], mpd)
+        return (qr, kv, q, xr_out) if XR else (qr, kv, q)
 
 
 def sk_qkv_for(attn) -> SkQKV:

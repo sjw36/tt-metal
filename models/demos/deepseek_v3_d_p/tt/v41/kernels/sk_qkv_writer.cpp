@@ -26,6 +26,13 @@
 // = dims 16 i .. 16 i + 15, then 256 + 16 i .. 256 + 16 i + 15, so owner c's face-f piece (dims 32 c + 16 f .., the
 // 16-dim group 2 c + f) is face c / 8, row 2 (c % 8) + f of the half: its mantissas at 64 + 512 h + 32 c + 16 f and its
 // exponent byte at 32 h + 2 c + f. The same bytes as pool.to_bfp8_rows(regroup=True) writes.
+//
+// V41_SAC_XROWS defined (V41_SK_ATTN=...,xrows): compile_time_args go on
+// with [cb_xr, W, C, TensorAccessorArgs(window, compressed, out)...] and the runtime args with [has_row, u, window,
+// compressed, out addresses, base, stride, users] after the kvw ones. A core with a row (one with no projection column)
+// writes, at the start, row u of the layer's sparse_sdpa index rows exactly as kernels/index_rows_fused.cpp does:
+//   out[u, j] = window[u, j] (j < W); out[u, W + j] = comp[u, j] == SENTINEL ? SENTINEL : comp[u, j] + base +
+//   min(u, users - 1) * stride (j < C).
 
 #include <cstdint>
 
@@ -73,6 +80,42 @@ void kernel_main() {
     constexpr uint32_t K8_TILE = get_compile_time_arg_val(KOFF + 6);
     constexpr auto pool_args = TensorAccessorArgs<KOFF + 7>();
     constexpr auto ring_args = TensorAccessorArgs<pool_args.next_compile_time_args_offset()>();
+
+#ifdef V41_SAC_XROWS
+    {
+        constexpr uint32_t XOFF = ring_args.next_compile_time_args_offset();
+        constexpr uint32_t cb_xr = get_compile_time_arg_val(XOFF);
+        constexpr uint32_t XW = get_compile_time_arg_val(XOFF + 1);
+        constexpr uint32_t XC = get_compile_time_arg_val(XOFF + 2);
+        constexpr auto win_args = TensorAccessorArgs<XOFF + 3>();
+        constexpr auto cmp_args = TensorAccessorArgs<win_args.next_compile_time_args_offset()>();
+        constexpr auto xro_args = TensorAccessorArgs<cmp_args.next_compile_time_args_offset()>();
+        static_assert((XW * 4) % 64 == 0, "the compressed part starts 64-byte aligned in L1");
+        const uint32_t xa = UNITS + n_q + (KVW ? 8 : 0);
+        if (get_arg_val<uint32_t>(xa) != 0) {
+            const uint32_t u = get_arg_val<uint32_t>(xa + 1);
+            const auto win = TensorAccessor(win_args, get_arg_val<uint32_t>(xa + 2));
+            const auto cmp = TensorAccessor(cmp_args, get_arg_val<uint32_t>(xa + 3));
+            const auto xro = TensorAccessor(xro_args, get_arg_val<uint32_t>(xa + 4));
+            const uint32_t base = get_arg_val<uint32_t>(xa + 5);
+            const uint32_t stride = get_arg_val<uint32_t>(xa + 6);
+            const uint32_t users = get_arg_val<uint32_t>(xa + 7);
+            DataflowBuffer xs(cb_xr);
+            const uint32_t row_l1 = (xs.get_write_ptr() + 63) & ~63u;  // one output row, (W + C) * 4 bytes
+            volatile tt_l1_ptr uint32_t* row = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(row_l1);
+            noc_async_read(win.get_noc_addr(u, 0), row_l1, XW * 4);
+            noc_async_read(cmp.get_noc_addr(u, 0), row_l1 + XW * 4, XC * 4);
+            noc_async_read_barrier();
+            const uint32_t off = base + (u < users ? u : users - 1) * stride;
+            for (uint32_t j = XW; j < XW + XC; ++j) {
+                const uint32_t v = row[j];
+                row[j] = v == SENTINEL ? SENTINEL : v + off;
+            }
+            noc_async_write(row_l1, xro.get_noc_addr(u, 0), (XW + XC) * 4);
+            noc_async_write_barrier();
+        }
+    }
+#endif
 
     const auto qr = TensorAccessor(qr_args, qr_addr, X_TILE);
     const auto kv = TensorAccessor(kv_args, kv_addr, X_TILE);

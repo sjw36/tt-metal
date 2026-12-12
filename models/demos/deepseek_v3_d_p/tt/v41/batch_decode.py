@@ -65,7 +65,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.pool import RING, V41DecodePool, pool_i
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_post
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_check
 from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import SK_MHC, take_prenormed, take_qdq
-from models.demos.deepseek_v3_d_p.tt.v41.sk_attn import KVW_RND, SK_ATTN, sk_out_for, sk_qkv_for
+from models.demos.deepseek_v3_d_p.tt.v41.sk_attn import KVW_RND, SK_ATTN, sac_check, sac_checking, sk_out_for, sk_qkv_for
 from models.demos.deepseek_v3_d_p.tt.v41.ska_index import score_rr, topk_rows
 from models.demos.deepseek_v3_d_p.tt.v41.indexer import INDEX_ORDER as _SKA_INDEX_ORDER
 from models.demos.deepseek_v3_d_p.tt.v41.qdq import fp4_e4m3_qdq, fp4_ue8m0_qdq, fp8_qdq
@@ -184,6 +184,7 @@ _SKA_ISCORE_SEEN: set = set()  # V41_SK_ATTN=...,iscore: said once a source
 _SKA_IMASK_SEEN: set = set()  # V41_SK_ATTN=...,imask: said once a source
 _SKA_IROWS_SEEN: set = set()  # V41_SK_ATTN=...,irows: said once a source
 _SKA_KVW_SEEN: set = set()  # V41_SK_ATTN=...,kvw: said once a layer
+_SAC_XROWS_SEEN: set = set()  # V41_SK_ATTN=...,xrows: said once a layer
 _IXL_CAND_SEEN: set = set()  # V41_IXL=cand: said once a source
 _IXL_SQ_SEEN: set = set()  # V41_IXL=sq: said once a source
 _IXF_BQ_SEEN: set = set()  # V41_IXL=bq said once a source
@@ -1416,11 +1417,44 @@ class TtV41BatchDecoder(TtV41Decoder):
                 print(
                     f"V41_SK_ATTN kvw layer {layer}: SkQKV writes the KV rows ({self.users} users, rounding {KVW_RND})"
                 )
+        xrows, xr_rows = None, None
+        if (
+            "xrows" in SK_ATTN
+            and "qkv" in SK_ATTN
+            and attn.ratio
+            and not attn.is_index_source
+            and INDEX_ROWS == "fused"
+            and selection.get("topk") is not None
+        ):
+            # V41_SK_ATTN=...,xrows: a plain layer's selection is an earlier
+            # layer's, ready before SkQKV starts, so SkQKV's idle writers write the index rows in place of
+            # fused_index_rows' program (the same moves; tt/v41/sk_attn.py, kernels/sk_qkv_writer.cpp)
+            window, src_x = pool.window_rows(layer), cfg.kv_source(layer)
+            if _fusable(layer, window, selection["topk"]):
+                xrows = dict(
+                    window=window, compressed=selection["topk"], base=pool.comp_row(src_x),
+                    stride=pool.slots[src_x].rows, users=pool.users,
+                )
+                if layer not in _SAC_XROWS_SEEN:
+                    _SAC_XROWS_SEEN.add(layer)
+                    print(f"V41_SK_ATTN xrows layer {layer}: SkQKV writes the index rows ({pool.users} users)")
         if "qkv" in SK_ATTN:
             # the three lines below as one program a chip (tt/v41/sk_attn.py)
             sk = sk_qkv_for(attn)
-            fn = sk if kvw is None else (lambda t: sk(t, kvw=kvw))
-            qr, kv, q = sk_check.run(attn, "qkv", fn, [xq])
+            if kvw is None and xrows is None:
+                fn = sk
+            else:
+                fn = lambda t: sk(t, kvw=kvw, xrows=xrows)
+            outs = sk_check.run(attn, "qkv", fn, [xq])
+            qr, kv, q = outs[:3]
+            if xrows is not None:
+                xr_rows = outs[3]
+                if sac_checking("xrows", layer):
+                    ref = fused_index_rows(
+                        xrows["window"], xrows["compressed"], xrows["base"], xrows["stride"], xrows["users"]
+                    )
+                    sac_check("xrows", layer, xr_rows, ref)
+                    ttnn.deallocate(ref)
         else:
             qr = ttnn.rms_norm(attn.ccl.tp_all_reduce(attn._dense(xq, "wq_a")), weight=attn.q_norm, epsilon=attn.eps)
             q = attn._dense(fp8_qdq(qr), "wq_b")  # [1, 1, ROWS, H/tp * head_dim]
@@ -1495,7 +1529,11 @@ class TtV41BatchDecoder(TtV41Decoder):
                     selection["candidates"] = candidates
             else:
                 compressed = selection["topk"]
-        rows = self._index_rows(layer, compressed)
+        if xr_rows is not None:
+            assert compressed is selection["topk"], layer  # a plain layer: the selection SkQKV's rows were made from
+            rows = xr_rows
+        else:
+            rows = self._index_rows(layer, compressed)
 
         k_chunk = next(c for c in (128, 64, 32) if rows.shape[-1] % c == 0)
         if self.sdpa_local and self.tp > 1:
