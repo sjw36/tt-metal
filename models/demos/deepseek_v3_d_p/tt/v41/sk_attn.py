@@ -47,7 +47,9 @@ SK_ATTN = frozenset(p for p in os.environ.get("V41_SK_ATTN", "").split(",") if p
 # isplit: segment_max's chunks dealt over cores (indexer_kernels)
 # xrows: a plain layer's sparse_sdpa index rows written by SkQKV's
 # writers on R idle cores at its start, in place of fused_index_rows' program (read by batch_decode._attention)
-assert SK_ATTN <= {"qkv", "o", "itopk", "iscore", "imask", "kvw", "irows", "isplit", "xrows"}, SK_ATTN
+# kvw16: kvw on a BF16_RM pool (L0 and L1): the QDQ'd rows written as
+# bf16 by the kv owners, in place of the seven-program write (read by batch_decode._attention)
+assert SK_ATTN <= {"qkv", "o", "itopk", "iscore", "imask", "kvw", "irows", "isplit", "xrows", "kvw16"}, SK_ATTN
 # V41_SAC_CHECK=<n>: the first n calls of each of the attention chain's switched sites (eager
 # steps, before any capture) also run the baseline code and compare the two outputs word for word, every word of every
 # row of every chip (sac_check)
@@ -197,7 +199,10 @@ class SkQKV:
         tr = kvw["trans"]
         assert tr.dtype == ttnn.bfloat16 and tuple(int(d) for d in tr.padded_shape)[-2:] == (_TILE, _TILE)
         pool, ring = kvw["pool"], kvw["ring"]
-        assert pool.dtype == ttnn.bfloat8_b and pool.layout == ttnn.TILE_LAYOUT and int(pool.shape[3]) == _TILE
+        if pool.dtype == ttnn.bfloat16:  # V41_SK_ATTN=...,kvw16: BF16_RM
+            assert pool.layout == ttnn.ROW_MAJOR_LAYOUT and int(pool.shape[3]) == self.NK * 32, tuple(pool.shape)
+        else:
+            assert pool.dtype == ttnn.bfloat8_b and pool.layout == ttnn.TILE_LAYOUT and int(pool.shape[3]) == _TILE
         assert ring.dtype == ttnn.uint32 and ring.layout == ttnn.ROW_MAJOR_LAYOUT and int(ring.shape[2]) == 1
         users = int(kvw["users"])
         assert 0 < users <= min(_TILE, int(ring.shape[3])), (users, tuple(ring.shape))
@@ -235,6 +240,7 @@ class SkQKV:
         wa, wk, wb = self.ws
         KVW = int(kvw is not None)
         users = self._kvw(kvw) if KVW else 0
+        K16 = int(KVW and kvw["pool"].dtype == ttnn.bfloat16)  # kvw16: bf16 rows, no exponent groups, no regroup
         rnd = tuple(kvw.get("rnd", KVW_RND)) if KVW else (0, 0)
         assert len(rnd) == 2 and 0 <= rnd[0] <= 4 and 0 <= rnd[1] <= 3, rnd
         k_in = (kvw["cos"], kvw["sin"], kvw["trans"]) if KVW else (xq, xq, xq)
@@ -271,7 +277,8 @@ class SkQKV:
         ct_writer = [cb_part, cb_stat, cb_n, cb_q8, cb_qo, cb_a, cb_xb, cb_info, X_TILE, self.NA, self.NP, self.tp]
         for t in (qr, kv, q):
             ct_writer += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        ct_writer += [KVW, cb_k8, cb_ring, cb_exp, cb_line, self.NK, W_TILE]
+        # K8_TILE: the pool's page, a bfp8 tile, or under kvw16 one bf16 row (the define), so W_TILE when it is off
+        ct_writer += [KVW, cb_k8, cb_ring, cb_exp, cb_line, self.NK, self.NK * 64 if K16 else W_TILE]
         for t in k_out:
             ct_writer += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         if XR:  # appended only when on (with the define), so the baseline writer is unchanged otherwise
@@ -324,7 +331,7 @@ class SkQKV:
             cbs += [cb(i, bf, 1, X_TILE) for i in (cb_cos, cb_sin, cb_trans, cb_rot, cb_sini, cb_cosi, cb_nr)]
             ring_bytes = (int(kvw["ring"].shape[3]) * 4 + 63) // 64 * 64
             cbs += [
-                cb(cb_k8, ttnn.bfloat8_b, 1, W_TILE),
+                cb(cb_k8, bf, 1, X_TILE) if K16 else cb(cb_k8, ttnn.bfloat8_b, 1, W_TILE),  # kvw16: packed bf16
                 cb(cb_ring, ttnn.uint32, 1, ring_bytes),
                 cb(cb_exp, ttnn.uint32, 1, self.NK * 64),  # the gatherer's: each kv owner's 64 exponent bytes
                 cb(cb_line, ttnn.uint32, 1, _TILE * 32),  # the gatherer's: each user's 32 exponent bytes
@@ -397,9 +404,15 @@ class SkQKV:
                         # otherwise, so the program is the baseline one
                         # V41_SK_ATTN=...,xrows: the index rows' moves; no define
                         # otherwise
+                        # V41_SK_ATTN=...,kvw16: bf16 rows, never the regroup (bf16 rows
+                        # have no exponent groups); no define otherwise
                         **(
-                            {"defines": [("V41_KV_REGROUP", "1")] * (KVW and KV_REGROUP) + [("V41_SAC_XROWS", "1")] * XR}
-                            if (KVW and KV_REGROUP) or XR
+                            {
+                                "defines": [("V41_KV_REGROUP", "1")] * (KVW and KV_REGROUP and not K16)
+                                + [("V41_SAC_KVW16", "1")] * K16
+                                + [("V41_SAC_XROWS", "1")] * XR
+                            }
+                            if (KVW and KV_REGROUP and not K16) or K16 or XR
                             else {}
                         ),
                     ),

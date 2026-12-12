@@ -184,6 +184,7 @@ _SKA_ISCORE_SEEN: set = set()  # V41_SK_ATTN=...,iscore: said once a source
 _SKA_IMASK_SEEN: set = set()  # V41_SK_ATTN=...,imask: said once a source
 _SKA_IROWS_SEEN: set = set()  # V41_SK_ATTN=...,irows: said once a source
 _SKA_KVW_SEEN: set = set()  # V41_SK_ATTN=...,kvw: said once a layer
+_SAC_KVW16_SEEN: set = set()  # V41_SK_ATTN=...,kvw16: said once a layer
 _SAC_XROWS_SEEN: set = set()  # V41_SK_ATTN=...,xrows: said once a layer
 _IXL_CAND_SEEN: set = set()  # V41_IXL=cand: said once a source
 _IXL_SQ_SEEN: set = set()  # V41_IXL=sq: said once a source
@@ -1417,6 +1418,22 @@ class TtV41BatchDecoder(TtV41Decoder):
                 print(
                     f"V41_SK_ATTN kvw layer {layer}: SkQKV writes the KV rows ({self.users} users, rounding {KVW_RND})"
                 )
+        kv16_scratch = None
+        if "kvw16" in SK_ATTN and "qkv" in SK_ATTN and kv_format == MlaKvCacheFormat.BF16_RM:
+            # V41_SK_ATTN=...,kvw16: L0 and L1's BF16_RM rows written by
+            # SkQKV's kv owners as bf16 (tt/v41/sk_attn.py, kernels/sk_qkv_writer.cpp), in place of the seven-program
+            # write below. Checked (V41_SAC_CHECK): SkQKV writes into a copy of every user's ring region, the baseline
+            # writes the pool, and the two regions are compared whole (every ring row of every user, every chip)
+            kvw = dict(
+                cos=cos, sin=sin, trans=attn.trans_mat, pool=pool.kv_tensor(layer), ring=self.inputs["ring"],
+                dst_base=pool.ring_row(layer), stride=pool.slot_rows(layer), users=self.users,
+            )
+            if sac_checking("kvw16", layer):
+                kv16_scratch = self._kv16_region(layer)
+                kvw.update(pool=kv16_scratch, dst_base=0, stride=pool.ring_slots)
+            if layer not in _SAC_KVW16_SEEN:
+                _SAC_KVW16_SEEN.add(layer)
+                print(f"V41_SK_ATTN kvw16 layer {layer}: SkQKV writes the bf16 KV rows ({self.users} users)")
         xrows, xr_rows = None, None
         if (
             "xrows" in SK_ATTN
@@ -1462,7 +1479,7 @@ class TtV41BatchDecoder(TtV41Decoder):
         # the reference's QDQ values in bf16 rows, and the same values encoded in bfp8 rows (BFP8_ROWS)
         reference_values = kv_format in (MlaKvCacheFormat.BF16_RM, MlaKvCacheFormat.BFP8_ROWS)
         kv_tensor = pool.kv_tensor(layer)
-        if kvw is None:
+        if kvw is None or kv16_scratch is not None:  # kvw16 checked: the baseline writes the pool
             kv = attn._rope(kv, cos, sin)
             rows = self._encode(fp8_qdq(kv) if reference_values else kv, kv_format)
             scatter_rows(
@@ -1474,6 +1491,11 @@ class TtV41BatchDecoder(TtV41Decoder):
                 rows=self.users,
             )
             ttnn.deallocate(rows)
+            if kv16_scratch is not None:
+                ref = self._kv16_region(layer)
+                sac_check("kvw16", layer, kv16_scratch, ref)
+                ttnn.deallocate(ref)
+                ttnn.deallocate(kv16_scratch)
 
         compressed = None
         if attn.ratio:
@@ -1597,6 +1619,22 @@ class TtV41BatchDecoder(TtV41Decoder):
         out = self._neg_sin.get(key)
         if out is None:
             out = self._neg_sin[key] = ttnn.neg(sin)
+        return out
+
+    def _kv16_region(self, layer: int):
+        """V41_SK_ATTN=...,kvw16's check: a copy of every user's ring region of ``layer``'s BF16_RM pool, user u's
+        ``ring_slots`` rows from ``ring_row + u * slot_rows``, as ``[1, 1, users * ring_slots, 512]`` row-major DRAM."""
+        pool = self.pool
+        t, base, stride, n = pool.kv_tensor(layer), pool.ring_row(layer), pool.slot_rows(layer), pool.ring_slots
+        w = int(t.shape[3])
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        parts = [
+            ttnn.slice(t, [0, 0, base + u * stride, 0], [1, 1, base + u * stride + n, w], memory_config=dram)
+            for u in range(self.users)
+        ]
+        out = ttnn.concat(parts, dim=2, memory_config=dram)
+        for x in parts:
+            ttnn.deallocate(x)
         return out
 
     def _encode(self, rows, fmt: MlaKvCacheFormat):

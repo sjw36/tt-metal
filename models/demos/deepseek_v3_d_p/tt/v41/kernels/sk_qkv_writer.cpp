@@ -27,6 +27,13 @@
 // 16-dim group 2 c + f) is face c / 8, row 2 (c % 8) + f of the half: its mantissas at 64 + 512 h + 32 c + 16 f and its
 // exponent byte at 32 h + 2 c + f. The same bytes as pool.to_bfp8_rows(regroup=True) writes.
 //
+// V41_SAC_KVW16 defined (V41_SK_ATTN=...,kvw16): the pool is BF16_RM (L0
+// and L1), one row a page of NK * 64 bytes (K8_TILE), and cb_k8 holds the owner's QDQ'd tile packed bf16. For user u <
+// users whose ring index is not the sentinel, pool row r = dst_base + u * stride + ring[u] takes the owner's two 32-byte
+// face rows (face (u / 16) * 2 + f, row u % 16) at 64 c + 32 f: two DRAM writes, no exponent bytes and no gatherer.
+// Never with V41_KV_REGROUP (bf16 rows have no exponent groups). The same bytes as the baseline's _rope, fp8_qdq,
+// to_layout and scatter_rows write (the QDQ'd values are exact in bf16).
+//
 // V41_SAC_XROWS defined (V41_SK_ATTN=...,xrows): compile_time_args go on
 // with [cb_xr, W, C, TensorAccessorArgs(window, compressed, out)...] and the runtime args with [has_row, u, window,
 // compressed, out addresses, base, stride, users] after the kvw ones. A core with a row (one with no projection column)
@@ -177,6 +184,30 @@ void kernel_main() {
             noc_async_read(ring.get_noc_addr(0), rb.get_write_ptr(), ring_bytes);
             noc_async_read_barrier();
             volatile tt_l1_ptr uint32_t* idx = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rb.get_write_ptr());
+#ifdef V41_SAC_KVW16
+#ifdef V41_KV_REGROUP
+#error "V41_SAC_KVW16 writes bf16 rows: no regroup"
+#endif
+            static_assert(K8_TILE == NK * 64, "kvw16: the pool's page is one bf16 row");
+            (void)g_nx;
+            (void)g_ny;
+            (void)ex;
+            (void)ln;
+            k8.wait_front(1);
+            const uint32_t t16 = k8.get_read_ptr();
+            for (uint32_t u = 0; u < users; ++u) {
+                const uint32_t target = idx[u];
+                if (target == SENTINEL) {
+                    continue;
+                }
+                const uint32_t r = dst_base + u * stride + target;
+                const uint32_t src = t16 + ((u >> 4) * 2) * 512 + (u & 15u) * 32;
+                noc_async_write(src, pool.get_noc_addr(r, c * 64), 32);
+                noc_async_write(src + 512, pool.get_noc_addr(r, c * 64 + 32), 32);
+            }
+            noc_async_write_barrier();
+            k8.pop_front(1);
+#else
             k8.wait_front(1);
             const uint32_t t = k8.get_read_ptr();
             noc_async_write(t, get_noc_addr(g_nx, g_ny, ex.get_write_ptr() + c * 64), 64);
@@ -225,6 +256,7 @@ void kernel_main() {
                 }
                 noc_async_write_barrier();
             }
+#endif
         }
     }
     for (uint32_t u = 0; u < n_q; ++u) {
