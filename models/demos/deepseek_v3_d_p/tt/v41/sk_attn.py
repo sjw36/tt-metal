@@ -370,11 +370,14 @@ class SkQKV:
                         + units
                         + (k_rd if KVW and p != NONE and p >= self.NA else [])  # never the hub's (fabric args follow)
                     )
-                    wr[cx][cy] = [qr.buffer_address(), kv.buffer_address(), q.buffer_address(), h.x, h.y, p, pos] + [
+                    w_args = [qr.buffer_address(), kv.buffer_address(), q.buffer_address(), h.x, h.y, p, pos] + [
                         len(units)
                     ] + units + (k_wr if KVW else [])
                     if XR:  # [has a row, u, window, compressed, out, base, stride, users]
-                        wr[cx][cy] += [int(i >= xr_first), max(i - xr_first, 0)] + xr_addrs
+                        # built here and assigned once: an entry of RuntimeArgs reads back as a VectorUInt32, which
+                        # takes no += of a list
+                        w_args += [int(i >= xr_first), max(i - xr_first, 0)] + xr_addrs
+                    wr[cx][cy] = w_args
                     cm[cx][cy] = [int(i == 0), p, len(units)]
                 kernels = [
                     ttnn.KernelDescriptor(
