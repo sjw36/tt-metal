@@ -343,4 +343,15 @@ inline void phase_sk_shared_reader(const uint32_t RT0, SegConns* sc = nullptr) {
         noc_async_write(hb.get_write_ptr() + 3 * 256, dbgt.get_noc_addr(dbg_idx), 128);
         noc_async_write_barrier();
     }
+#ifdef SKM_STIMER
+    {  // V41_SK_MOE_TIMERS=1: this core's reader end, 64-byte slot dbg_idx
+        DataflowBuffer hb(cb_shdr);
+        const uint32_t l1 = hb.get_write_ptr() + 3 * 256;
+        volatile tt_l1_ptr uint32_t* l = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1);
+        l[0] = get_timestamp_32b();
+        l[1] = 0xA0000000u | dbg_idx;
+        noc_async_write(l1, get_noc_addr_from_bank_id<true>(0, SKM_STIMER + 64 * dbg_idx), 64);
+        noc_async_write_barrier();
+    }
+#endif
 }

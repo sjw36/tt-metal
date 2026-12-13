@@ -119,4 +119,16 @@ inline void phase_sk_shared_writer(const uint32_t RT0) {
         noc_async_write(hb.get_write_ptr() + 3 * 256 + 128, dbgt.get_noc_addr(dbg_idx) + 128, 64);
         noc_async_write_barrier();
     }
+#ifdef SKM_STIMER
+    {  // V41_SK_MOE_TIMERS=1: this core's writer end (its down columns
+        // written), 64-byte slot NCORES + dbg_idx
+        DataflowBuffer hb(cb_shdr);
+        const uint32_t l1 = hb.get_write_ptr() + 3 * 256 + 128;
+        volatile tt_l1_ptr uint32_t* l = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1);
+        l[0] = get_timestamp_32b();
+        l[1] = 0xB0000000u | dbg_idx;
+        noc_async_write(l1, get_noc_addr_from_bank_id<true>(0, SKM_STIMER + 64 * (NCORES + dbg_idx)), 64);
+        noc_async_write_barrier();
+    }
+#endif
 }

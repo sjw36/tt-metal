@@ -52,7 +52,8 @@ class SkEpFfn(EpFfnDecode):
         self.xh_logical = ttnn.CoreCoord(self.XH % self.gx, self.XH // self.gx)
         assert 2 * self.KT * 16 * 32 * 2 <= self.KT * 2048, "the send and receive areas fit the core's x CB"
         self.XPAYLOAD = min(8192, int(ttnn.get_tt_fabric_max_payload_size_bytes()))
-        self.timer = sk_moe.timer_page(device, "ffn") if sk_moe.MOE_TIMERS else None  # stage-kernel-moe
+        # 64 words, core 0's extra stamps (SKM_TIMER_X) after word 32
+        self.timer = sk_moe.timer_page(device, "ffn", words=64) if sk_moe.MOE_TIMERS else None
         if self.epx:
             xh = ttnn.CoreRangeSet([ttnn.CoreRange(self.xh_logical, self.xh_logical)])
             self.gsem_xready = ttnn.create_global_semaphore(device, xh, 0)
@@ -60,12 +61,20 @@ class SkEpFfn(EpFfnDecode):
         # the FFN's semaphores as global semaphores on its cores: 0 xgo,
         # 1 act, 2 actgo, 3 done, 4 xready, 5 xfree (unused), 6 the xs release, 7 the reader's epoch word
         self.gsem_ffn = [ttnn.create_global_semaphore(device, self.cores, 0) for _ in range(8)]
+        self.early_defines = None
+        if sk_moe.EARLY:  # the early flag, one word a core of the grid; set by the router's
+            # out core (its noc_semaphore_set_multicast over the grid's rectangle), reset by each reader after its wait
+            self.gsem_early = ttnn.create_global_semaphore(device, self.cores, 0)
+            ea = ttnn.get_global_semaphore_address(self.gsem_early)
+            self.early_defines = [("SKM_EARLY", str(ea))] + [(f"SKM_EARLY_{k}", str(v)) for k, v in zip(("X0", "Y0", "X1", "Y1"), self.rect)] + [("SKM_EARLY_N", str(self.n_cores))]
+            if sk_moe.EARLYC:  # the flag at the counts; the out core reads the chip's expert table itself
+                self.early_defines += [("SKM_EARLYC", "1"), ("SKM_EARLYC_TAB", str(self.table.buffer_address())), ("SKM_EARLYC_EPC", str(self.epc))]
 
     def _node(self, r, c):
         n = self.device.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
         return n, int(n.chip_id), int(n.mesh_id)
 
-    def _pieces(self, x_rm, counts, region, gathered, wg, xg=None, cb_map=None, sem_base: int = 0, hub_role: bool = False, sparse_sems: bool = False):
+    def _pieces(self, x_rm, counts, region, gathered, wg, xg=None, cb_map=None, sem_base: int = 0, hub_role: bool = False, sparse_sems: bool = False, early: bool = False):
         """The FFN program's pieces (the phase framework;
         ``SkTopk._pieces`` is the pattern): the one role ``ffn`` on the grid with its three (header, compile-time list,
         config), ``rt(r, col)`` the per-core runtime lists a chip (the SP rank, the x hub's and the x row hub's words
@@ -166,8 +175,14 @@ class SkEpFfn(EpFfnDecode):
         wdl = [("SKM_TIMER", str(self.timer.buffer_address()))] if self.timer is not None else []
         # the reader's stamps (timers) and V41_SK_MOE=...,pre
         rdl = ([("SKM_TIMER", str(self.timer.buffer_address()))] if self.timer is not None else [])
+        rdl += [("SKM_TIMER_X", "1")] if self.timer is not None else []
         rdl += [("SKM_PRE", "1")] if "pre" in sk_moe.SK_MOE else []
         rdl += [("SKM_XS", "1")] if self.xs else []
+        rdl += [("SKM_TBL", "1")] if "tbl" in sk_moe.SK_MOE else []  # the FFN's tables read once a chip
+        # the FFN readers' early flag, in segment tf only (``early``): a standalone FFN program (install_sk_ep's
+        # warm-up) has no router phase to set it, and its readers would wait on it for ever
+        rdl += [("SKM_EARLY", d[1]) for d in (self.early_defines or [])[:1]] if early else []
+        rdl += [("SKM_EARLYC", "1")] if early and sk_moe.EARLYC else []
         fmt_of = {}  # (index, cores) -> (format, page) for the pool
 
         def cb(index, fmt, pages, page):
@@ -284,6 +299,42 @@ class SkEpFfn(EpFfnDecode):
         ``(h, t)``'s sum over this chip's selected experts of weight x output. The standalone program from the pieces
         is: without ``epx`` one program for every chip, with it a program a chip (the x exchange core's SP
         rank, partner and fabric connection)."""
+        if sk_moe.ONE and sk_moe.TF_PENDING:  # the deferred router call and this one as ONE
+            # program, segment tf. A call with no deferred router call (install_sk_ep's warm-up) runs standalone
+            from loguru import logger
+
+            from models.demos.deepseek_v3_d_p.tt.v41.sk_phase import run_phases
+
+            assert xg is not None and len(sk_moe.TF_PENDING) == 1, "V41_SK_MOE=one: one deferred router call, with x"
+            sk, pt = sk_moe.TF_PENDING.pop()
+            assert sk._node(0, 0)[1:] == self._node(0, 0)[1:], "one stage mesh a segment"
+            pieces = self._pieces(x_rm, counts, region, gathered, wg, xg, hub_role=True, early=sk_moe.EARLY)
+            mrows, mcols = tuple(self.device.shape)
+            try:
+                run_phases([pt, pieces], "tf", self.device, mrows, mcols, self._node, hub=ttnn.CoreCoord(0, 0), sem_bar=sk_moe.SEG1_BAR, finish=False)
+            finally:
+                freed = pt.guard.release()  # the frees skipped while the router call was deferred, now in order
+            if not getattr(self, "_one_freed_logged", False):
+                self._one_freed_logged = True
+                logger.info(f"V41_SK_MOE one: {freed} skipped frees of the deferred call's tensors done after the composed call")
+            if not getattr(self, "_one_logged", False):
+                self._one_logged = True
+                logger.info(f"V41_SK_MOE one{',early' if sk_moe.EARLY else ''}: SkTopk and SkEpFfn as one program (tf), "
+                            f"the arena {run_phases.last_pool.get('arena')} B, phases {run_phases.last_pool.get('phase_bytes')}")
+            return pieces.outputs[0]
+        if sk_moe.SEG1:  # through the composer as segment ca (the hub core 0 its own role)
+            from loguru import logger
+
+            from models.demos.deepseek_v3_d_p.tt.v41.sk_phase import run_phases
+
+            assert xg is not None, "V41_SK_MOE=seg: the epx form"
+            pieces = self._pieces(x_rm, counts, region, gathered, wg, xg, hub_role=True)
+            mrows, mcols = tuple(self.device.shape)
+            run_phases([pieces], "ca", self.device, mrows, mcols, self._node, hub=ttnn.CoreCoord(0, 0), sem_bar=sk_moe.SEG1_BAR)
+            if not getattr(self, "_seg1_logged", False):
+                self._seg1_logged = True
+                logger.info(f"V41_SK_MOE seg: SkEpFfn through the composer (ca), the arena {run_phases.last_pool.get('arena')} B")
+            return pieces.outputs[0]
         pieces = self._pieces(x_rm, counts, region, gathered, wg, xg)
         sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=cores, initial_value=0) for s, cores in pieces.sems]
         if xg is None:

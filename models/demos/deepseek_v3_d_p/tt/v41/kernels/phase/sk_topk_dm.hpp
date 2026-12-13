@@ -450,6 +450,12 @@ inline void phase_sk_topk_dm(const uint32_t RT0, SegConns* sc = nullptr) {
             const uint32_t total_l1 = mask_l1 + MASK_L1 + E * 4 + ((E + 63) & ~63u);
             noc_async_read(table.get_noc_addr(0, 0), table_l1, 2 * E * 4);
             noc_async_read(mask.get_noc_addr(0, 0), mask_l1, MASK_BYTES);
+#ifdef SKM_EARLYC
+            // V41_SK_MOE=...,earlyc: the FFN's chip expert table (uint32 [EPC], one
+            // DRAM page, bank 0) into the region page's area, unused until the region's prefix below
+            noc_async_read(get_noc_addr_from_bank_id<true>(0, SKM_EARLYC_TAB),
+                           (total_l1 + 2 * WORDS + 63) & ~63u, SKM_EARLYC_EPC * 4);
+#endif
             for (uint32_t off = 0; off < 2 * WORDS; off += MEM_ZEROS_SIZE) {
                 const uint32_t n = 2 * WORDS - off < MEM_ZEROS_SIZE ? 2 * WORDS - off : MEM_ZEROS_SIZE;
                 noc_async_read(zeros, total_l1 + off, n);
@@ -738,6 +744,34 @@ inline void phase_sk_topk_dm(const uint32_t RT0, SegConns* sc = nullptr) {
                 row[j] = static_cast<uint16_t>(EV);
             }
         }
+#ifdef SKM_EARLYC
+        uint32_t skm_efts = 0;  // the flag's time, the out core's timer word 12 (V41_SK_MOE_TIMERS)
+        {  // V41_SK_MOE=...,one,early,earlyc: the counts are final here; the FFN's
+            // first pass is the chip table's first expert with a token (its pass list's pl[0]), so the early flag
+            // carries it, l0 + 1 (EPC + 1: none), set here and on every other core of the grid. No FFN reader reads
+            // the counts page before the gate: they wait for nothing this core writes after this point
+            const uint32_t* etab = reinterpret_cast<const uint32_t*>((total_l1 + 2 * WORDS + 63) & ~63u);
+            uint32_t ev = SKM_EARLYC_EPC + 1;
+            for (uint32_t l = 0; l < SKM_EARLYC_EPC; ++l) {
+                const uint32_t e = etab[l];
+                if (e < EV && total[e] > 0) {
+                    ev = l + 1;
+                    break;
+                }
+            }
+            volatile tt_l1_ptr uint32_t* ef = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SKM_EARLY);
+            *ef = ev;
+            if constexpr (TIMER_ADDR != 0) {
+                skm_efts = get_timestamp_32b();
+            }
+            noc_semaphore_set_multicast(
+                SKM_EARLY,
+                get_noc_multicast_addr(SKM_EARLY_X0, SKM_EARLY_Y0, SKM_EARLY_X1, SKM_EARLY_Y1, SKM_EARLY),
+                SKM_EARLY_N - 1);
+            noc_async_write_barrier();
+        }
+        (void)skm_efts;
+#endif
         if constexpr (TIMER_ADDR != 0) {
             ts[9] = get_timestamp_32b();  // 9 the remap and the counts
         }
@@ -749,6 +783,20 @@ inline void phase_sk_topk_dm(const uint32_t RT0, SegConns* sc = nullptr) {
             noc_async_write(route_l1 + (my_rank * TPC + p) * U16_TILE, vout.get_noc_addr(p, 0), U16_TILE);
         }
         noc_async_write(total_l1, totals.get_noc_addr(0, 0), WORDS);
+#if defined(SKM_EARLY) && !defined(SKM_EARLYC)
+        {  // V41_SK_MOE=...,one,early: the counts page is in DRAM, then the FFN's early
+            // flag (a global semaphore, one word a core of the grid) set here and on every other core of the grid, so
+            // the FFN phase's readers issue their first gate / up reads without waiting for this phase's end
+            noc_async_write_barrier();
+            volatile tt_l1_ptr uint32_t* ef = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SKM_EARLY);
+            *ef = 1;
+            noc_semaphore_set_multicast(
+                SKM_EARLY,
+                get_noc_multicast_addr(SKM_EARLY_X0, SKM_EARLY_Y0, SKM_EARLY_X1, SKM_EARLY_Y1, SKM_EARLY),
+                SKM_EARLY_N - 1);
+            noc_async_write_barrier();
+        }
+#endif
         for (uint32_t g = 0; g < EV / EPCV; ++g) {
             uint32_t prefix = 0;
             for (uint32_t i = 0; i < EPCV; ++i) {
@@ -813,6 +861,9 @@ inline void phase_sk_topk_dm(const uint32_t RT0, SegConns* sc = nullptr) {
             for (uint32_t i = 0; i < 12; ++i) {
                 t[i] = ts[i];
             }
+#ifdef SKM_EARLYC
+            t[12] = skm_efts;
+#endif
             noc_async_write(out_l1, get_noc_addr_from_bank_id<true>(0, TIMER_ADDR + 64 * my_rank), 64);
         }
         noc_async_write_barrier();

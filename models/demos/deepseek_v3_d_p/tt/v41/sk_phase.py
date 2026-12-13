@@ -30,6 +30,9 @@ from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import _KERNELS, SkSplit
 
 SEMS_PER_PHASE = 3  # SkSplit's program semaphores (one; three with the norm), windowed a phase
 RISCS = ("reader", "writer", "compute")
+# segments whose kernels take the phases' pieces' defines ({(role, risc): [(name, value)]}), less
+# the ones the generated kernels define themselves
+PIECE_DEFINES = {"tf": ("SKM_XS", "SKM_PRE")}
 SEG_PREFIX_RT = 1  # [NPH] then the lengths
 # The arena (sk_seg.ARENA, V41_SK_CBS=arena): ONE host CB
 # a program, the arena (ARENA_CB over the program's cores, the largest phase's extents), every other index a phase's own;
@@ -634,6 +637,18 @@ def run_phases(pieces: list, name: str, mesh, rows: int, tp: int, node, hub, sem
                     if XTRIM and risc != "compute":  # SkOut's phase reads SKX_; no other phase does
                         ch, nch, foff = XTRIM_FORMS[XTRIM]
                         kd["defines"] = [("SKX_CH", str(ch)), ("SKX_NCH", str(nch)), ("SKX_FOFF", str(foff))]
+                    if name in PIECE_DEFINES:  # the phases' kernel defines (timers, tbl, early)
+                        seen = {}
+                        for k, role in enumerate(roles):
+                            if not role:
+                                continue
+                            pd = getattr(pieces[k], "defines", None) or {}
+                            for dn, dv in pd.get((role, risc), pd.get((role[:-1], risc), []) if role.endswith("h") else []):
+                                if dn in PIECE_DEFINES[name]:
+                                    continue  # the segment's kernels define it themselves (gen_seg.py's DEFINES)
+                                assert seen.setdefault(dn, dv) == dv, ("one value a define a group", dn, seen[dn], dv)
+                        if seen:
+                            kd["defines"] = kd.get("defines", []) + sorted(seen.items())
                     if ARENA:
                         kd["defines"] = kd.get("defines", []) + [("SK_ARENA", "1")]  # the kernels' arena form (gen_seg.py's #ifdef SK_ARENA blocks)
                         if CRTA:  # the group's tables, a phase, as common runtime arguments: [off_k] x NPH then the tables

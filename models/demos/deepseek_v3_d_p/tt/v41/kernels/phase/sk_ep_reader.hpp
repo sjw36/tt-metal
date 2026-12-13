@@ -75,6 +75,22 @@ constexpr bool SKM_XS_ON = false;
     do {              \
     } while (0)
 #endif
+#if defined(SKM_TIMER) && defined(SKM_TIMER_X)
+// V41_SK_MOE_TIMERS=1: core 0's extra stamps, words 32 .. 63 of
+// the FFN's timer page (64 words then): 0 the early flag seen, 1 the early counts in, 2 the early gate / up issued,
+// 3 the segment's gate passed, 4 the tables multicast and flagged (tbl), 8 + p pass p's gate / up landed, 16 + p pass
+// p's activated rows gathered (actgo seen), 24 + p pass p's down landed (p < 8)
+#define SKM_ESTAMP(i)                             \
+    do {                                          \
+        if (is_core0) {                           \
+            skm_ets[i] = get_timestamp_32b();     \
+        }                                         \
+    } while (0)
+#else
+#define SKM_ESTAMP(i) \
+    do {              \
+    } while (0)
+#endif
 
 template <uint32_t CTO, uint32_t SEMO>
 inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
@@ -87,6 +103,9 @@ inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     const uint32_t is_core0 = get_arg_val<uint32_t>(RT0 + 8);
 #ifdef SKM_TIMER
     uint32_t skm_rts[11] = {0};  // 9, 10: core 0's x ready and its multicast done
+#endif
+#if defined(SKM_TIMER) && defined(SKM_TIMER_X)
+    uint32_t skm_ets[32] = {0};
 #endif
     SKM_RSTAMP(0);
     const uint32_t core0_nx = get_arg_val<uint32_t>(RT0 + 9);
@@ -170,9 +189,12 @@ inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     constexpr uint32_t GS6 = get_compile_time_arg_val(xg_args.next_compile_time_args_offset() + 1);
     constexpr uint32_t GS_EPOCH = get_compile_time_arg_val(xg_args.next_compile_time_args_offset() + 2);
     const uint32_t gE = gsem_epoch(GS_EPOCH);
+#if !defined(SKM_EARLY)
     if (sc != nullptr) {
         sc->gate();  // in a segment every input of this phase is the previous phase's output (the router's counts, indices, region, gathered weights, x), so the release of phase k - 1 first; the connections of phase k open inside the gate. Phase 0 (segment C): the gate is open already
+        SKM_ESTAMP(3);
     }
+#endif
     constexpr uint32_t GTPC = GROWS / 32;  // index tiles a chip
     static_assert(GROWS % 32 == 0 && GH * 16 <= 32, "the column's live tokens fit one 32-row tile: 16 a chip");
     const uint32_t gidx_addr = get_arg_val<uint32_t>(RT0 + WADDR + 3 * EPC);
@@ -239,11 +261,109 @@ inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     // core (the scratch page), then this RISC's own tables after them
     scr.reserve_back(1);
     const uint32_t scr_l1 = (scr.get_write_ptr() + 63) & ~63u;
+#if defined(SKM_EARLY)
+    // V41_SK_MOE=...,one,early (in segment tf, this phase after the router's): before the
+    // gate, which waits for every core of the program to finish the router's phase, the chip's expert table (static)
+    // and, once the router's out core has written them and set this core's early flag, the counts; the pass list from
+    // them and the first pass's gate / up reads issued. Everything else (the region, the gathered tiles, x, every
+    // remote write) waits for the gate as before. The weights are never written, so these reads are the same bytes.
+    bool early_issued = false;
+    {
+#if defined(SKM_EARLYC)
+        // V41_SK_MOE=...,earlyc: the out core raised the flag at the counts with the first pass's expert,
+        // l0 + 1 (EPC + 1: none); nothing is read here. Core 0 (the segment's hub and tbl's table reader) issues its
+        // first pass after the tables, in the prologue, so the table hand-out waits for no weight stream
+        volatile tt_l1_ptr uint32_t* ef = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SKM_EARLY);
+        do {
+            invalidate_l1_cache();
+        } while (*ef == 0);
+        SKM_ESTAMP(0);
+        const uint32_t l0 = *ef - 1;
+        *ef = 0;  // this core's own word; the next program's out core sets it again
+        SKM_ESTAMP(1);
+        if (l0 < EPC && my_ngu != NO_IDX && !is_core0) {  // the pass list's first entry below (pl[0] = l0)
+#else
+        noc_async_read(idx.get_noc_addr(0, 0), scr_l1 + SCR_TABLE, EPC * 4);
+        volatile tt_l1_ptr uint32_t* ef = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SKM_EARLY);
+        do {
+            invalidate_l1_cache();
+        } while (*ef == 0);
+        SKM_ESTAMP(0);
+        *ef = 0;  // this core's own word; the next program's out core sets it again
+        noc_async_read(counts.get_noc_addr(0, 0), scr_l1, E * 4);
+        noc_async_read_barrier();
+        SKM_ESTAMP(1);
+        volatile tt_l1_ptr uint32_t* ecnt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1);
+        volatile tt_l1_ptr uint32_t* etab = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1 + SCR_TABLE);
+        uint32_t l0 = EPC;
+        for (uint32_t l = 0; l < EPC; ++l) {
+            if (ecnt[etab[l]] > 0) {
+                l0 = l;
+                break;
+            }
+        }
+        if (l0 < EPC && my_ngu != NO_IDX) {  // the first pass's expert: the pass list's first entry below
+#endif
+            const uint32_t et = (my_ngu * TPC + TPC <= NT_GU) ? TPC : NT_GU - my_ngu * TPC;
+            gate.reserve_back(NB_GU * BLK_GU * TPC);
+            if (UP_HERE) {
+                up.reserve_back(NB_GU * BLK_GU * TPC);
+            }
+            const uint32_t gate_l1 = gate.get_write_ptr(), up_l1 = up.get_write_ptr();
+            const auto gate_w = TensorAccessor(gate_args, get_arg_val<uint32_t>(RT0 + WADDR + l0), W_TILE);
+            const auto up_w = TensorAccessor(up_args, get_arg_val<uint32_t>(RT0 + WADDR + EPC + l0), W_TILE);
+            const uint32_t n0 = my_ngu * TPC;
+            for (uint32_t b = 0; b < NB_GU; ++b) {  // issue_gu's reads, the same order and transaction ids
+                noc_async_read_set_trid(TRID_GU + b);
+                for (uint32_t t = 0; t < BLK_GU && !NOREAD; ++t) {
+                    const uint32_t page = (b * BLK_GU + t) * NGU_FULL + n0;
+                    const uint32_t l1 = (b * BLK_GU + t) * TPC * W_TILE;
+                    uint32_t j = 0;
+                    while (j < et) {
+                        uint32_t run = et - j;
+                        if (SHARD_GU > 0) {
+                            const uint32_t to_edge = SHARD_GU - ((n0 + j) % SHARD_GU);
+                            run = (to_edge < run) ? to_edge : run;
+                        } else {
+                            run = 1;
+                        }
+                        noc_async_read(gate_w.get_noc_addr(page + j), gate_l1 + l1 + j * W_TILE, run * W_TILE);
+                        if (UP_HERE) {
+                            noc_async_read(up_w.get_noc_addr(page + j), up_l1 + l1 + j * W_TILE, run * W_TILE);
+                        }
+                        j += run;
+                    }
+                }
+            }
+            noc_async_read_set_trid(0);
+            early_issued = true;
+            SKM_ESTAMP(2);
+        }
+    }
+    if (sc != nullptr) {
+        sc->gate();  // the router's phase done on every core: its region, gathered tiles and x are written
+        SKM_ESTAMP(3);
+    }
+#endif
     const uint32_t gidx_l1 = scr_l1 + SCR_END;
     const uint32_t wts_l1 = gidx_l1 + GH * GTPC * 2048;        // the gathered weight tiles (bf16, as the index tiles)
     const uint32_t local_l1 = wts_l1 + GH * GTPC * 2048;       // local_of[E]: the local index of an expert, 0xFF
     const uint32_t sofar_l1 = local_l1 + ((E + 63) & ~63u);    // cnt_so_far[E], uint16
     const uint32_t src_l1 = sofar_l1 + ((2 * E + 63) & ~63u);  // src_row[32], uint32; 0xFFFFFFFF absent
+#if defined(SKM_TBL)
+    // V41_SK_MOE=...,tbl: core 0 alone reads the
+    // tables (counts, the chip's table, region, the gathered index and weight tiles: the same pages every core read) and
+    // multicasts them to the same place on every other core (the scratch CB has one base chip-wide), then sets the
+    // unused xfree flag there; the others wait for it instead of reading. 120 cores reading the same seven pages at the
+    // FFN's start took ~28 us; the bytes every core holds after are the same.
+    if (is_core0) {
+#endif
+#if defined(SKM_EARLY)
+    // the table reads on their own transaction id, TRID_W (free until the weight
+    // tile's zeros below), and the barrier on it. Id 0 is the tag of every untagged request on this core's NoC
+    // interface, not only of these reads: a barrier on it waited for ever on core 0 of every chip
+    noc_async_read_set_trid(TRID_W);
+#endif
     noc_async_read(counts.get_noc_addr(0, 0), scr_l1, E * 4);
     noc_async_read(idx.get_noc_addr(0, 0), scr_l1 + SCR_TABLE, EPC * 4);
     noc_async_read(region.get_noc_addr(0, 0), scr_l1 + SCR_REGION, E * 4);
@@ -251,7 +371,25 @@ inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
         noc_async_read(gidx.get_noc_addr(p, 0), gidx_l1 + p * 2048, 2048);
         noc_async_read(wts.get_noc_addr(p, 0), wts_l1 + p * 2048, 2048);
     }
+#if defined(SKM_EARLY)
+    noc_async_read_barrier_with_trid(TRID_W);  // the table reads, not the early gate / up reads still landing
+    noc_async_read_set_trid(0);
+#else
     noc_async_read_barrier();
+#endif
+#if defined(SKM_TBL)
+        noc_async_write_barrier();  // no multicast of this core in flight when the path is reserved (sk_mcast.hpp)
+        sk_mcast_last(scr_l1, get_noc_multicast_addr(gx0, gy0, gx1, gy1, scr_l1), local_l1 - scr_l1, GRID_N - 1);
+        noc_async_write_barrier();
+        volatile tt_l1_ptr uint32_t* tflag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_xfree_id);
+        *tflag = gsem_flag_value(gE, 1);
+        noc_semaphore_set_multicast(sem_xfree_id, get_noc_multicast_addr(gx0, gy0, gx1, gy1, sem_xfree_id), GRID_N - 1);
+        noc_async_write_barrier();
+        SKM_ESTAMP(4);
+    } else {
+        gsem_wait_flag(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_xfree_id), gsem_flag_value(gE, 1));
+    }
+#endif
     scr.push_back(1);
     SKM_RSTAMP(1);
     volatile tt_l1_ptr uint32_t* cnt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scr_l1);
@@ -713,7 +851,11 @@ inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     };
 
     // prologue: the first pass's gate / up, then its x under them
+#if defined(SKM_EARLY)
+    if (my_ngu != NO_IDX && !early_issued) {
+#else
     if (my_ngu != NO_IDX) {
+#endif
         gate.reserve_back(NB_GU * BLK_GU * TPC);
         if (UP_HERE) {
             up.reserve_back(NB_GU * BLK_GU * TPC);
@@ -739,6 +881,9 @@ inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
         }
         if (p == 0) {
             SKM_RSTAMP(5);
+        }
+        if (p < 8) {
+            SKM_ESTAMP(8 + p);
         }
         // 2. all of the pass's down reads (the compute released the previous pass's down blocks before this gate / up)
         if (nd_count > 0) {
@@ -795,6 +940,9 @@ inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
         if (p == 0) {
             SKM_RSTAMP(6);
         }
+        if (p < 8) {
+            SKM_ESTAMP(16 + p);
+        }
         if (p > 0) {
             actf.reserve_back(NT_GU);
         }
@@ -805,6 +953,9 @@ inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
                 noc_async_read_barrier_with_trid(TRID_D + b);
                 down.push_back(d_blk_tiles);
             }
+        }
+        if (p < 8) {
+            SKM_ESTAMP(24 + p);
         }
     }
     if (!NOGATHER && is_core0) {  // the counters zeroed once every increment of this program has arrived
@@ -834,6 +985,13 @@ inline void phase_sk_ep_reader(const uint32_t RT0, SegConns* sc = nullptr) {
         }
         noc_async_write(tl1, get_noc_addr_from_bank_id<true>(0, SKM_TIMER + 64), 64);
         noc_async_write_barrier();
+#if defined(SKM_TIMER_X)
+        for (uint32_t i = 0; i < 32; ++i) {
+            w[i] = skm_ets[i];
+        }
+        noc_async_write(tl1, get_noc_addr_from_bank_id<true>(0, SKM_TIMER + 128), 128);
+        noc_async_write_barrier();
+#endif
     }
 #endif
 }

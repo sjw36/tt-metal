@@ -53,7 +53,7 @@ import ttnn
 SK_MOE = frozenset(p for p in os.environ.get("V41_SK_MOE", "").split(",") if p)
 assert SK_MOE <= {
     "tail", "topk", "route", "gate", "shared", "rmout", "ep", "epx", "rank", "fixed", "wgx", "pre", "xs", "homes",
-    "repair",
+    "repair", "tbl", "seg", "one", "early", "earlyc",
 }, SK_MOE
 # V41_SK_MOE=...,homes: fixed's static homes read from V41_SKM_HOMES, a JSON
 # {layer: {slot: 0 | 1}} (1: the second home) fitted on recorded selections, in place of the order's parity
@@ -69,6 +69,85 @@ assert "repair" not in SK_MOE or ("route" in SK_MOE and not {"rank", "fixed"} & 
     "V41_SK_MOE=repair refines the route's per-step choice: with route, without rank / fixed")
 assert "xs" not in SK_MOE or "epx" in SK_MOE, "V41_SK_MOE=xs: the x senders build the epx x row"
 assert "pre" not in SK_MOE or "epx" in SK_MOE, "V41_SK_MOE=pre: the FFN prologue without the placement (epx)"
+# V41_SK_MOE=...,tbl: the FFN's tables read once a chip (core 0)
+# and multicast, not read by all 120 cores; the standalone SkEpFfn only (a segment's kernels carry no such define)
+assert "tbl" not in SK_MOE or "ep" in SK_MOE, "V41_SK_MOE=tbl: the FFN's table hand-out (ep)"
+# V41_SK_MOE=...,seg: SkTopk (with the shared expert) and SkEpFfn each run through the
+# phase composer as a one-phase segment (sk_phase.run_phases: segments p1a and ca, gen_seg.py's kernels), on the arena's
+# generic CBs (V41_SK_CBS=arena: one host CB a program, each role's extents written into the cores' CB interface from
+# the phase's table), still two programs: the CB layer proved before any merge
+SEG1 = "seg" in SK_MOE
+assert not SEG1 or {"ep", "epx", "xs", "pre", "shared"} <= SK_MOE, "V41_SK_MOE=seg: the composed forms of the baseline's programs"
+assert not SEG1 or os.environ.get("V41_SK_CBS", "pool") == "arena", "V41_SK_MOE=seg runs on the arena (V41_SK_CBS=arena)"
+assert not SEG1 or not ({"tbl"} & SK_MOE), "V41_SK_MOE=seg: the segment kernels carry no tbl define"
+# V41_SK_MOE=...,one: SkTopk (with the shared expert) and SkEpFfn as ONE program, the
+# segment tf (gen_seg.py: the router's or the shared expert's phase, then the FFN's) on the arena; SkTopk's call is
+# deferred (its outputs allocated, its program not run) and composed with the FFN's call that follows it in the decode
+# MoE (no device operation between them reads its outputs). ``early``: the FFN phase's readers issue their first
+# pass's gate / up reads once the router's out core has written the counts and set their early flag, not at the gate.
+ONE = "one" in SK_MOE
+EARLY = "early" in SK_MOE
+assert not ONE or {"ep", "epx", "xs", "pre", "shared", "rmout", "wgx"} <= SK_MOE, "V41_SK_MOE=one: the baseline's MoE"
+assert not ONE or os.environ.get("V41_SK_CBS", "pool") == "arena", "V41_SK_MOE=one runs on the arena (V41_SK_CBS=arena)"
+assert not (ONE and SEG1), "V41_SK_MOE: one or seg"
+assert not EARLY or ONE, "V41_SK_MOE=early is one's"
+# ``earlyc``: the out core raises the early flag at
+# the counts, carrying the first pass's expert; the FFN readers issue without reading anything, core 0 after its tables
+EARLYC = "earlyc" in SK_MOE
+assert not EARLYC or EARLY, "V41_SK_MOE=earlyc is early's"
+TF_PENDING: list = []  # one's deferred router call: [(SkTopk, its pieces)], at most one
+SEG1_BAR = 9  # the composer's barrier ids (free on every core of both programs: the router's six and the shared six at 0)
+
+
+def _tf_addr(t):
+    try:
+        return int(t.buffer_address())
+    except Exception:  # a host tensor, or a tensor whose buffer is gone: matched by identity only
+        return None
+
+
+class _TfFreeGuard:
+    """The fix: while a router call is deferred (``one``), a host-side
+    ``ttnn.deallocate`` of any tensor the deferred program reads or writes (its ``io``, matched by identity or buffer
+    address, so views count) is recorded, not done, and done after the composed call (:meth:`release`). TtMoe frees the
+    gate's logits (the router's input under ``fold``) and ReplicaGate the top-k indices (an output) between the two
+    calls. Installed only on the deferral; with ``one`` off nothing here runs."""
+
+    logged = False
+
+    def __init__(self, io):
+        self.held = [t for t in io if t is not None]
+        self.ids = {id(t) for t in self.held}
+        self.addrs = {a for a in (_tf_addr(t) for t in self.held) if a is not None}
+        self.skipped: list = []
+        self.real = ttnn.deallocate
+        ttnn.deallocate = self
+
+    def __call__(self, t, *args, **kwargs):
+        if id(t) in self.ids or _tf_addr(t) in self.addrs:
+            self.skipped.append((t, args, kwargs))
+            if not _TfFreeGuard.logged:
+                import traceback
+
+                from loguru import logger
+
+                _TfFreeGuard.logged = True
+                where = traceback.extract_stack(limit=2)[0]  # the caller
+                logger.warning(f"V41_SK_MOE one: a free of the deferred router call's tensor skipped until the composed "
+                               f"call (first only): {tuple(t.shape)} {t.dtype} {t.layout} address {_tf_addr(t)}, "
+                               f"io index {next((i for i, h in enumerate(self.held) if h is t), None)}, "
+                               f"from {where.filename}:{where.lineno} {where.line}")
+            return None
+        return self.real(t, *args, **kwargs)
+
+    def release(self) -> int:
+        """the composed call is enqueued: ttnn.deallocate back, then the skipped frees, in their order"""
+        ttnn.deallocate = self.real
+        for t, args, kwargs in self.skipped:
+            self.real(t, *args, **kwargs)
+        return len(self.skipped)
+
+
 assert "wgx" not in SK_MOE or {"rmout", "ep"} <= SK_MOE, "V41_SK_MOE=wgx: the out core's gathered tiles for ep's FFN"
 assert "epx" not in SK_MOE or {"ep", "shared"} <= SK_MOE, "V41_SK_MOE=epx: ep's FFN, x from the router (shared)"
 assert "ep" not in SK_MOE or "tail" in SK_MOE, "V41_SK_MOE=ep: the tail sums the partials (tt/v41/sk_ep.py)"
@@ -97,12 +176,13 @@ _GSEMS = {}  # mesh id -> (gsem_ready, gsem_rx), made once before any capture
 _GSEMS_SP = {}  # mesh id -> (gsem_sp_ready, gsem_sp_rx) on the tail's SP hub (V41_SK_MOE=ep)
 
 
-def timer_page(mesh, kind):
-    """A zeroed page (32 uint32) in DRAM bank 0 of every chip of ``mesh``, registered for :func:`read_timers`."""
+def timer_page(mesh, kind, words: int = 32):
+    """A zeroed page (``words`` uint32, one page) in DRAM bank 0 of every chip of ``mesh``, registered for
+    :func:`read_timers`."""
     import torch
 
     t = ttnn.from_torch(
-        torch.zeros(1, 1, 1, 32, dtype=torch.int32), device=mesh, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+        torch.zeros(1, 1, 1, words, dtype=torch.int32), device=mesh, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
         memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
     )
     TIMERS.append((kind, id(mesh), mesh, t))
@@ -810,8 +890,12 @@ class SkTopk:
             max_payload = int(ttnn.get_tt_fabric_max_payload_size_bytes())
             self.GPAYLOAD = max(p for p in (4096, 2048) if p <= max_payload)
         self.timer = None
+        self.stimer = None
         if MOE_TIMERS:  # V41_SK_MOE_TIMERS: the same stamps, registered
             self.timer = timer_page(self.mesh, "topk")
+            if shared is not None:  # the shared phase cores' reader and
+                # writer ends, a 64-byte slot each (5 rows x gx cores, readers then writers)
+                self.stimer = timer_page(self.mesh, "shared", words=2 * 5 * self.gx * 16)
         elif os.environ.get("V41_SK_TOPK_TIMERS", "0") == "1":  # the out core's phase stamps (route), a page a chip
             import torch
 
@@ -1267,6 +1351,13 @@ class SkTopk:
         from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import cb_specs_of
 
         pieces = TopkPieces(self, roles, rt, connections, cbs, sems, io, outputs, finish, (vrm, vg, wgt, xg, sp), S0)
+        pieces.defines = {}  # read by the composer in segment tf only
+        if self.stimer is not None and self.shared is not None:
+            sd = [("SKM_STIMER", str(self.stimer.buffer_address()))]
+            pieces.defines[("shared", "reader")] = sd
+            pieces.defines[("shared", "writer")] = list(sd)
+        if EARLY and getattr(self, "early", None) is not None:  # the out core's flag, the grid's rectangle
+            pieces.defines[("router", "reader")] = list(self.early)
         pieces.fidelity_in_kernel = {"shared"}  # sk_shared_compute.hpp's matmuls are HiFi2 whatever the kernel's fidelity
         pieces.cb_specs = cb_specs_of(cbs, fmt_of)
         return pieces
@@ -1283,6 +1374,22 @@ class SkTopk:
             if entry is not None:
                 return sk_seg.run_b(self, entry, logits, padding_config)
         pieces = self._pieces(logits, padding_config)
+        if ONE and not standalone and self.shared is not None:  # deferred to the FFN's call
+            assert not TF_PENDING, "V41_SK_MOE=one: the previous router call was not composed with its FFN"
+            pieces.finish()  # bookkeeping only (rm_out, out, calls): the tensors are the program's outputs
+            pieces.guard = _TfFreeGuard(pieces.io)  # no host-side free of its tensors before the composed call
+            TF_PENDING.append((self, pieces))
+            return pieces.outputs
+        if SEG1 and not standalone and self.shared is not None:  # through the composer, p1a
+            from loguru import logger
+
+            from models.demos.deepseek_v3_d_p.tt.v41.sk_phase import run_phases
+
+            run_phases([pieces], "p1a", self.mesh, self.sp, self.TP, self._node, hub=ttnn.CoreCoord(0, 0), sem_bar=SEG1_BAR)
+            if not getattr(self, "_seg1_logged", False):
+                self._seg1_logged = True
+                logger.info(f"V41_SK_MOE seg: SkTopk through the composer (p1a), the arena {run_phases.last_pool.get('arena')} B")
+            return pieces.outputs
         mpd = ttnn.MeshProgramDescriptor()
         for r in range(self.sp):
             for c in range(int(self.mesh.shape[1])):
@@ -1296,8 +1403,11 @@ class SkTopk:
                         for (x, y), args in rt[role][risc].items():
                             ra[x][y] = list(args)
                         index[(role, risc)] = len(kernels)
+                        dl = {}  # the shared phase's end stamps, timers only
+                        if role == "shared" and risc in ("reader", "writer") and self.stimer is not None:
+                            dl = {"defines": [("SKM_STIMER", str(self.stimer.buffer_address()))]}
                         kernels.append(ttnn.KernelDescriptor(kernel_source=f"{_KERNELS}/{name}.cpp", core_ranges=pieces.roles[role]["cores"],
-                                                             compile_time_args=ct, runtime_args=ra, config=config))
+                                                             compile_time_args=ct, runtime_args=ra, config=config, **dl))
                 sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=cores, initial_value=0) for s, cores in pieces.sems]
                 prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=pieces.cbs)
                 for role, risc, core, link, dirs, _index_word in pieces.connections(r, c):
@@ -1559,6 +1669,11 @@ def install_sk_route(v41_moe) -> None:
 
         assert isinstance(moe.routed_expert, SkEpRouted), "V41_SK_MOE=wgx: ep's routed expert"
         moe.routed_expert.wg_source = lambda: sk.rm_out[2]
+    if ONE:  # the FFN that composes this router's deferred call
+        from models.demos.deepseek_v3_d_p.tt.v41.sk_ep import SkEpRouted
+
+        assert isinstance(moe.routed_expert, SkEpRouted), "V41_SK_MOE=one: ep's routed expert"
+        sk.early = moe.routed_expert.ffn.early_defines if EARLY else None
     stock._sk_route = sk
     gate_note = ", row-major and gathered indices out" if sk.rmout else ""
     gate_note += ", the gathered weights out (wgx)" if sk.wgx else ""
