@@ -137,11 +137,14 @@ def q_heads(q, cos, sin, trans, heads: int, rope_dim: int, out_heads: int | None
     return _program(device, units, kernels, cbs, [q, cos, sin, trans, out])
 
 
-def o_heads(attn, cos, sin, trans, groups: int, rope_dim: int, heads: int | None = None) -> ttnn.Tensor:
+def o_heads(
+    attn, cos, sin, trans, groups: int, rope_dim: int, heads: int | None = None, memory_config=None
+) -> ttnn.Tensor:
     """Row-major bf16 ``attn`` [1, H, S, D] -> tiled bf16 [1, groups, S, (H / groups) * D], RoPE with ``cos`` /
     ``sin`` (pass -sin for the inverse) on each head's last ``rope_dim`` channels. ``heads`` (<= H): only the first
     that many heads are read (the pages of head h are the same whatever H is: the padded heads of ``q_heads``'s
-    output stay behind)."""
+    output stay behind). ``memory_config``: the output's, interleaved (default DRAM; L1 under
+    ``V41_SK_ATTN=...,l1o``)."""
     assert attn.dtype == ttnn.bfloat16 and attn.layout == ttnn.ROW_MAJOR_LAYOUT, (attn.dtype, attn.layout)
     assert not attn.memory_config().is_sharded(), "o_heads takes an interleaved attn"
     _, all_heads, tokens, head_dim = attn.shape
@@ -157,7 +160,7 @@ def o_heads(attn, cos, sin, trans, groups: int, rope_dim: int, heads: int | None
         ttnn.bfloat16,
         ttnn.TILE_LAYOUT,
         device,
-        ttnn.DRAM_MEMORY_CONFIG,
+        ttnn.DRAM_MEMORY_CONFIG if memory_config is None else memory_config,
     )
     units = tokens // _TILE * heads
     addrs = [attn.buffer_address(), cos.buffer_address(), sin.buffer_address(), trans.buffer_address()]

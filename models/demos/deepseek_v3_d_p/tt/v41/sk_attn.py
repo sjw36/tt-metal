@@ -49,7 +49,19 @@ SK_ATTN = frozenset(p for p in os.environ.get("V41_SK_ATTN", "").split(",") if p
 # writers on R idle cores at its start, in place of fused_index_rows' program (read by batch_decode._attention)
 # kvw16: kvw on a BF16_RM pool (L0 and L1): the QDQ'd rows written as
 # bf16 by the kv owners, in place of the seven-program write (read by batch_decode._attention)
-assert SK_ATTN <= {"qkv", "o", "itopk", "iscore", "imask", "kvw", "irows", "isplit", "xrows", "kvw16"}, SK_ATTN
+# l1q / l1o: SkQKV's q (read by
+# q_heads) and o_heads' o (read by SkOut) as L1-interleaved tensors in place of DRAM-interleaved; the same kernels,
+# whose TensorAccessors take the bank type from the tensor (read by SkQKV.__call__ and batch_decode._attention)
+assert SK_ATTN <= {
+    "qkv", "o", "itopk", "iscore", "imask", "kvw", "irows", "isplit", "xrows", "kvw16", "l1q", "l1o"
+}, SK_ATTN
+L1Q, L1O = "l1q" in SK_ATTN, "l1o" in SK_ATTN
+
+
+def interleaved_dram_or_l1(t) -> bool:
+    """An interleaved (not sharded) tensor in DRAM or, under l1q / l1o, in L1."""
+    mc = t.memory_config()
+    return not mc.is_sharded() and mc.buffer_type in (ttnn.BufferType.DRAM, ttnn.BufferType.L1)
 # V41_SAC_CHECK=<n>: the first n calls of each of the attention chain's switched sites (eager
 # steps, before any capture) also run the baseline code and compare the two outputs word for word, every word of every
 # row of every chip (sac_check)
@@ -229,14 +241,18 @@ class SkQKV:
         assert self.n_cores - r > self.NP, (self.n_cores, r, self.NP)  # the row cores have no projection column
         return r, w, c, users
 
-    def __call__(self, xq, kvw=None, xrows=None):
+    def __call__(self, xq, kvw=None, xrows=None, q_l1=None):
         assert xq.dtype == ttnn.bfloat16 and xq.layout == ttnn.TILE_LAYOUT, (xq.dtype, xq.layout)
         assert tuple(int(d) for d in xq.padded_shape) == (1, 1, _TILE, self.KT * _TILE), xq.padded_shape
         assert not xq.memory_config().is_sharded()
         alloc = lambda nt: ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, 1, _TILE, nt * _TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
         )
-        qr, kv, q = alloc(self.NA), alloc(self.NK), alloc(self.NQ)
+        qr, kv = alloc(self.NA), alloc(self.NK)
+        q_mc = ttnn.L1_MEMORY_CONFIG if (L1Q if q_l1 is None else q_l1) else ttnn.DRAM_MEMORY_CONFIG  # l1q
+        q = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, _TILE, self.NQ * _TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh, q_mc
+        )
         wa, wk, wb = self.ws
         KVW = int(kvw is not None)
         users = self._kvw(kvw) if KVW else 0
@@ -590,7 +606,7 @@ class SkOut:
         ``fused_hc_post(y, residual, post, comb, 4)`` built by the final owners as an epilogue; else ``(y,)``."""
         assert o.dtype == ttnn.bfloat16 and o.layout == ttnn.TILE_LAYOUT, (o.dtype, o.layout)
         assert tuple(int(d) for d in o.padded_shape) == (1, self.G, _TILE, self.KA * _TILE), o.padded_shape
-        assert not o.memory_config().is_sharded() and o.memory_config().buffer_type == ttnn.BufferType.DRAM
+        assert interleaved_dram_or_l1(o), o.memory_config()  # l1o: o in L1 (its accessor says so)
         m = (lambda i: i) if cb_map is None else (lambda i: cb_map[i])
         y = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, 1, _TILE, self.NF * _TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG

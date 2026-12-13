@@ -65,7 +65,17 @@ from models.demos.deepseek_v3_d_p.tt.v41.pool import RING, V41DecodePool, pool_i
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_post
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_check
 from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import SK_MHC, take_prenormed, take_qdq
-from models.demos.deepseek_v3_d_p.tt.v41.sk_attn import KVW_RND, SK_ATTN, sac_check, sac_checking, sk_out_for, sk_qkv_for
+from models.demos.deepseek_v3_d_p.tt.v41.sk_attn import (
+    KVW_RND,
+    L1O,
+    L1Q,
+    SK_ATTN,
+    interleaved_dram_or_l1,
+    sac_check,
+    sac_checking,
+    sk_out_for,
+    sk_qkv_for,
+)
 from models.demos.deepseek_v3_d_p.tt.v41.ska_index import score_rr, topk_rows
 from models.demos.deepseek_v3_d_p.tt.v41.indexer import INDEX_ORDER as _SKA_INDEX_ORDER
 from models.demos.deepseek_v3_d_p.tt.v41.qdq import fp4_e4m3_qdq, fp4_ue8m0_qdq, fp8_qdq
@@ -240,7 +250,8 @@ def _o_proj(attn, out):
     """``attn._o_proj(out)``; with ``V41_SK_ATTN=...,o`` on the decode tile, one program a chip
     (``tt/v41/sk_attn.py`` SkOut)."""
     mc = out.memory_config()
-    if "o" in SK_ATTN and int(out.shape[-2]) == 32 and not mc.is_sharded() and mc.buffer_type == ttnn.BufferType.DRAM:
+    # l1o: o_heads' o may be L1-interleaved
+    if "o" in SK_ATTN and int(out.shape[-2]) == 32 and interleaved_dram_or_l1(out):
         offered = sk_post.claim()  # the attention site's hc_post as SkOut's epilogue
         if offered is not None:
             y, streams = sk_out_for(attn)(out, post=offered)
@@ -1464,6 +1475,12 @@ class TtV41BatchDecoder(TtV41Decoder):
                 fn = lambda t: sk(t, kvw=kvw, xrows=xrows)
             outs = sk_check.run(attn, "qkv", fn, [xq])
             qr, kv, q = outs[:3]
+            if L1Q and sac_checking("l1q", layer):
+                # l1q: q in L1 against SkQKV's plain q in DRAM (no kvw, rows or qrope: no other write)
+                plain = sk(xq, q_l1=False)
+                sac_check("l1q", layer, q, plain[2])
+                for t in plain:
+                    ttnn.deallocate(t)
             if xrows is not None:
                 xr_rows = outs[3]
                 if sac_checking("xrows", layer):
@@ -1563,6 +1580,8 @@ class TtV41BatchDecoder(TtV41Decoder):
             # no all-gather of the queries, half the SDPA, no partition of the output; with
             # ``flash`` the live rows' keys split over the grid
             qh = q_heads(q, cos, sin, attn.trans_mat, attn.local_heads, attn.rope_dim, out_heads=attn.sdpa_heads)
+            if q.memory_config().buffer_type == ttnn.BufferType.L1:
+                ttnn.deallocate(q)  # l1q: q_heads was its last reader (in order on the queue); free the banks now
             if self.flash is not None and "flash_live" in selection:
                 out = self.flash(
                     qh,
@@ -1584,16 +1603,19 @@ class TtV41BatchDecoder(TtV41Decoder):
                     k_chunk_size=k_chunk,
                     attention_sink=attn.sink_local,
                 )
-            out = o_heads(
-                out,
-                cos,
-                self._neg(rope_key, sin),
-                attn.trans_mat,
-                attn.o_groups // self.tp,
-                attn.rope_dim,
-                heads=attn.local_heads,
+            o_args = (cos, self._neg(rope_key, sin), attn.trans_mat, attn.o_groups // self.tp, attn.rope_dim)
+            o = o_heads(
+                out, *o_args, heads=attn.local_heads, memory_config=ttnn.L1_MEMORY_CONFIG if L1O else None
             )
-            return _o_proj(attn, out)
+            if L1O and sac_checking("l1o", layer):
+                # l1o: o in L1 against o_heads' o in DRAM on the same rows
+                ref = o_heads(out, *o_args, heads=attn.local_heads)
+                sac_check("l1o", layer, o, ref)
+                ttnn.deallocate(ref)
+            y = _o_proj(attn, o)
+            if L1O:
+                ttnn.deallocate(o)  # SkOut was its last reader (in order on the queue)
+            return y
         q = attn.ccl.tp_all_gather(q, dim=3)
         out = ttnn.transformer.sparse_sdpa(
             q_heads(q, cos, sin, attn.trans_mat, attn.heads, attn.rope_dim),
