@@ -212,26 +212,48 @@ void kernel_main() {
             const uint32_t line = src_l1 - s_odd * 32;
 #ifdef RGP_SHUFFLE
             // the row's exponents at src_l1, its mantissas at line + 64 -> shuf_l1[buf]: exponents, then mantissas
-            // at + 64; slot a = 16 f + i (record) and b = 2 i + f (regrouped) of the same group
+            // at + 64; slot a = 16 f + k (baseline) and b = 2 k + f (regrouped) of the same group. Plain (not volatile)
+            // L1 pointers between two compiler barriers: the read barrier is behind us and the writes are after
+            // (the volatile form cost ~1.2 us a row)
             const uint32_t out = shuf_l1[buf];
-            volatile tt_l1_ptr uint8_t* se = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(src_l1);
-            volatile tt_l1_ptr uint8_t* de = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(out);
-            volatile tt_l1_ptr uint32_t* sm = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(line + 64);
-            volatile tt_l1_ptr uint32_t* dm = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out + 64);
-            for (uint32_t f = 0; f < 2; ++f) {
-                for (uint32_t k = 0; k < 16; ++k) {
+            asm volatile("" ::: "memory");
+            const uint8_t* se = reinterpret_cast<const uint8_t*>(src_l1);
+            uint8_t* de = reinterpret_cast<uint8_t*>(out);
+            const uint32_t* sm = reinterpret_cast<const uint32_t*>(line + 64);
+            uint32_t* dm = reinterpret_cast<uint32_t*>(out + 64);
+#pragma GCC unroll 16
+            for (uint32_t k = 0; k < 16; ++k) {
 #if RGP_SHUFFLE == 1
-                    const uint32_t from = 16 * f + k, to = 2 * k + f;
+                // regrouped slot 2 k <- baseline slot k, 2 k + 1 <- 16 + k
+                de[2 * k] = se[k];
+                de[2 * k + 1] = se[16 + k];
+                const uint32_t m0 = sm[4 * k], m1 = sm[4 * k + 1], m2 = sm[4 * k + 2], m3 = sm[4 * k + 3];
+                const uint32_t n0 = sm[64 + 4 * k], n1 = sm[65 + 4 * k], n2 = sm[66 + 4 * k], n3 = sm[67 + 4 * k];
+                dm[8 * k] = m0;
+                dm[8 * k + 1] = m1;
+                dm[8 * k + 2] = m2;
+                dm[8 * k + 3] = m3;
+                dm[8 * k + 4] = n0;
+                dm[8 * k + 5] = n1;
+                dm[8 * k + 6] = n2;
+                dm[8 * k + 7] = n3;
 #else
-                    const uint32_t from = 2 * k + f, to = 16 * f + k;
+                // baseline slot k <- regrouped slot 2 k, 16 + k <- 2 k + 1
+                de[k] = se[2 * k];
+                de[16 + k] = se[2 * k + 1];
+                const uint32_t m0 = sm[8 * k], m1 = sm[8 * k + 1], m2 = sm[8 * k + 2], m3 = sm[8 * k + 3];
+                const uint32_t n0 = sm[8 * k + 4], n1 = sm[8 * k + 5], n2 = sm[8 * k + 6], n3 = sm[8 * k + 7];
+                dm[4 * k] = m0;
+                dm[4 * k + 1] = m1;
+                dm[4 * k + 2] = m2;
+                dm[4 * k + 3] = m3;
+                dm[64 + 4 * k] = n0;
+                dm[65 + 4 * k] = n1;
+                dm[66 + 4 * k] = n2;
+                dm[67 + 4 * k] = n3;
 #endif
-                    de[to] = se[from];
-                    dm[4 * to] = sm[4 * from];
-                    dm[4 * to + 1] = sm[4 * from + 1];
-                    dm[4 * to + 2] = sm[4 * from + 2];
-                    dm[4 * to + 3] = sm[4 * from + 3];
-                }
             }
+            asm volatile("" ::: "memory");
             noc_async_write(out, dst.get_noc_addr(r / 2, (r % 2) * 32), 32);
             noc_async_write(out + 64, dst.get_noc_addr(r / 2, 64 + (r % 2) * 512), 512);
 #else
