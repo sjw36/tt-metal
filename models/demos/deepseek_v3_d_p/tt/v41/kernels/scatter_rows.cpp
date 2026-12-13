@@ -26,6 +26,14 @@
 //   5  bfp8 index keys as block pages, one bfloat8_b tile a page of ROWS_PER_PAGE keys (key kk's dims 32 j ..
 //      32 j + 31 at tile row 8 j + kk): the page read, patched and written back. Only with SRC_MODE 4.
 //
+// RGP_SHUFFLE (a define, DST_MODE 3 only; absent: the baseline binary): the staged row's 32
+// exponent bytes and 32 mantissa slots of 16 bytes are reordered in L1 on their way through. A row's 16-dim group
+// g = 2 i + f (i < 16, f < 2) sits at slot 16 f + i in the baseline's order (block row i = dims 32 i .. 32 i + 31) and
+// at slot g in the regrouped order (block row i = dims 16 i .., then 256 + 16 i ..; tt/v41/cache.py
+// V41_KV_REGROUP): exponent byte = slot, mantissas at 16 * slot. 1: baseline order in, regrouped out (prefill's
+// writes); 2: regrouped in, baseline order out (the crossing's gather). The same bytes, moved; the addresses written
+// are the plain program's.
+//
 // SRC_MODE 4: ``src`` holds keys as standard bfloat8_b tiles [n, 128], ROW_BYTES the 1,088-byte tile (pool.py
 // scatter_bfp8_keys, one core: see the SRC_MODE 4 branch below).
 //
@@ -89,6 +97,9 @@ void kernel_main() {
     const uint32_t idx_l1 = base_l1;
     const uint32_t row_l1[2] = {base_l1 + idx_bytes, base_l1 + idx_bytes + ROW_L1};
     const uint32_t page_l1 = base_l1 + idx_bytes;  // SRC_MODE 2: one page buffer in place of the two row buffers
+#ifdef RGP_SHUFFLE
+    const uint32_t shuf_l1[2] = {base_l1 + idx_bytes + 2 * ROW_L1, base_l1 + idx_bytes + 3 * ROW_L1};
+#endif
     volatile tt_l1_ptr uint32_t* indices = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_l1);
     (void)rows;
     (void)PAGE_L1;
@@ -199,8 +210,34 @@ void kernel_main() {
             // SRC_MODE is 3 here (pool.py asserts it: kernel_main is not a template, so no static_assert)
             const uint32_t s_odd = (src_base + i) % 2;
             const uint32_t line = src_l1 - s_odd * 32;
+#ifdef RGP_SHUFFLE
+            // the row's exponents at src_l1, its mantissas at line + 64 -> shuf_l1[buf]: exponents, then mantissas
+            // at + 64; slot a = 16 f + i (record) and b = 2 i + f (regrouped) of the same group
+            const uint32_t out = shuf_l1[buf];
+            volatile tt_l1_ptr uint8_t* se = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(src_l1);
+            volatile tt_l1_ptr uint8_t* de = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(out);
+            volatile tt_l1_ptr uint32_t* sm = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(line + 64);
+            volatile tt_l1_ptr uint32_t* dm = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out + 64);
+            for (uint32_t f = 0; f < 2; ++f) {
+                for (uint32_t k = 0; k < 16; ++k) {
+#if RGP_SHUFFLE == 1
+                    const uint32_t from = 16 * f + k, to = 2 * k + f;
+#else
+                    const uint32_t from = 2 * k + f, to = 16 * f + k;
+#endif
+                    de[to] = se[from];
+                    dm[4 * to] = sm[4 * from];
+                    dm[4 * to + 1] = sm[4 * from + 1];
+                    dm[4 * to + 2] = sm[4 * from + 2];
+                    dm[4 * to + 3] = sm[4 * from + 3];
+                }
+            }
+            noc_async_write(out, dst.get_noc_addr(r / 2, (r % 2) * 32), 32);
+            noc_async_write(out + 64, dst.get_noc_addr(r / 2, 64 + (r % 2) * 512), 512);
+#else
             noc_async_write(src_l1, dst.get_noc_addr(r / 2, (r % 2) * 32), 32);
             noc_async_write(line + 64, dst.get_noc_addr(r / 2, 64 + (r % 2) * 512), 512);
+#endif
         } else if constexpr (DST_MODE == 1) {
             const uint32_t ri = r & 31u;
             const uint32_t face_off = (ri >> 4) * 2 * FACE_BYTES + (ri & 15u) * FACE_ROW_BYTES;

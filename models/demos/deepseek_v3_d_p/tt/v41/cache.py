@@ -33,6 +33,7 @@ import os
 from dataclasses import dataclass
 
 import torch
+from loguru import logger
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl, per_axis_topology
@@ -57,8 +58,17 @@ WINDOW_SLOT = 128  # >= sliding_window - 1 carried rows, tile aligned
 # ``from_bfp8_rows`` and SkQKV's kvw writer (sk_attn.py) are the only code that orders the bytes. Process-wide: a
 # tensor written with one value is read with the same. Unset or 0: the code of record, unchanged.
 KV_REGROUP_ENV = "V41_KV_REGROUP"
-assert os.environ.get(KV_REGROUP_ENV, "0") in ("0", "1"), f"{KV_REGROUP_ENV}: 0 or 1"
-KV_REGROUP = os.environ.get(KV_REGROUP_ENV, "0") == "1"
+# V41_KV_REGROUP=2: the same regrouped
+# tensors as 1, but prefill's encodes and the crossing's decode run in the baseline's order (no permute) and
+# ``pool.scatter_rows`` mode 3 reorders each 576-byte row in L1 as it writes or gathers it (``shuffle``; the define
+# RGP_SHUFFLE): ``write_window``, ``write_compressed`` (not generic), ``write_kv_rows_logical`` and ``kv_rows_logical``.
+# Every other conversion, and every reader, is 1's. V41_RGP_CHECK=1 (eager runs only: it reads the device): each such
+# write and gather is also done 1's way and compared on device, every chip; a differing value raises.
+assert os.environ.get(KV_REGROUP_ENV, "0") in ("0", "1", "2"), f"{KV_REGROUP_ENV}: 0, 1 or 2"
+KV_REGROUP = os.environ.get(KV_REGROUP_ENV, "0") in ("1", "2")
+KV_REGROUP_SHUFFLE = os.environ.get(KV_REGROUP_ENV, "0") == "2"
+RGP_CHECK = KV_REGROUP_SHUFFLE and os.environ.get("V41_RGP_CHECK", "0") == "1"
+_RGP_CHECKS = {"writes": 0, "gathers": 0}
 # the scale's marker: 2 ** 64 times the scale, exact in fp32 (the exponent field + 64); the compute kernel reads a
 # biased exponent of 127 + 32 or more as "regrouped" and takes 64 off it again, so the softmax scale it applies is
 # the caller's, bit for bit (sparse_sdpa_compute.cpp, kv_regroup). The device op only asks scale > 0.
@@ -724,8 +734,9 @@ class V41PrefillState:
         values for BF16_RM, unrounded values for SCALED_FP8) and what its ``sparse_sdpa`` reads."""
         return self.kv_format(self.config.compress_ratio(layer))
 
-    def _encode(self, rows, fmt: MlaKvCacheFormat):
-        """Logical [1, 1, n, 512] rows (any layout) -> the physical row-major rows of ``fmt``."""
+    def _encode(self, rows, fmt: MlaKvCacheFormat, regroup: bool | None = None):
+        """Logical [1, 1, n, 512] rows (any layout) -> the physical row-major rows of ``fmt`` (``regroup``: BFP8_ROWS's
+        half-tile order, default ``V41_KV_REGROUP``'s)."""
         rows = ttnn.to_layout(rows, ttnn.ROW_MAJOR_LAYOUT)
         if fmt == MlaKvCacheFormat.BF16_RM:
             return rows
@@ -734,7 +745,7 @@ class V41PrefillState:
 
             if rows.shape[2] % 2:  # the encoding packs two rows a tile; the spare row is never scattered
                 rows = ttnn.pad(rows, [(0, 0), (0, 0), (0, 1), (0, 0)], 0.0)
-            return to_bfp8_rows(rows)
+            return to_bfp8_rows(rows, regroup=regroup)
         latent, scales = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
             rows, round_scale_to_power_of_two=True
         )
@@ -776,7 +787,7 @@ class V41PrefillState:
             cluster_axis=SP_AXIS,
         )
 
-    def _write_rows(self, dst, rows, first: int, n: int | None = None, src_first: int = 0):
+    def _write_rows(self, dst, rows, first: int, n: int | None = None, src_first: int = 0, shuffle: int = 0):
         """Write ``rows`` [1, 1, n, W] (row-major) into ``dst`` rows [first, first + n) in place. A BFP8_ROWS ``dst``
         takes BFP8_ROWS ``rows`` (``_encode``; ``n`` logical rows from logical row ``src_first``, default all), scattered
         row by row through the state's sequential index (``pool.scatter_rows`` mode 3: exact, any row alignment)."""
@@ -785,13 +796,55 @@ class V41PrefillState:
         if is_bfp8_rows(dst):
             assert is_bfp8_rows(rows), ("a BFP8_ROWS state tensor takes BFP8_ROWS rows", rows.dtype, tuple(rows.shape))
             n = rows.shape[2] // 16 - src_first if n is None else n
-            scatter_rows(rows, dst, self.seq_index, src_base=src_first, dst_base=first, stride=0, rows=n)
+            scatter_rows(
+                rows, dst, self.seq_index, src_base=src_first, dst_base=first, stride=0, rows=n, shuffle=shuffle
+            )
             return
-        assert src_first == 0, src_first
+        assert src_first == 0 and not shuffle, (src_first, shuffle)
         n, width = (rows.shape[2] if n is None else n), rows.shape[3]
         if n != rows.shape[2]:
             rows = ttnn.slice(rows, [0, 0, 0, 0], [1, 1, n, width])
         ttnn.experimental.slice_write(rows, dst, [0, 0, first, 0], [1, 1, first + n, width], [1, 1, 1, 1])
+
+    def _encode_write(self, dst, rows, fmt: MlaKvCacheFormat, first: int, n: int):
+        """Logical rows ``rows`` [1, 1, >= n, 512] encoded for ``fmt`` and their first ``n`` written to ``dst`` from row
+        ``first``. Under ``V41_KV_REGROUP=2`` a BFP8_ROWS write encodes in the baseline's order and the scatter regroups
+        (checked against 1's way under ``V41_RGP_CHECK=1``)."""
+        if KV_REGROUP_SHUFFLE and fmt == MlaKvCacheFormat.BFP8_ROWS:
+            self._write_rows(dst, self._encode(rows, fmt, regroup=False), first, n=n, shuffle=1)
+            if RGP_CHECK:
+                self._rgp_check_write(dst, rows, first, n)
+            return
+        self._write_rows(dst, self._encode(rows, fmt), first, n=n)
+
+    def _rgp_differ(self, a, b, what: str) -> None:
+        """Raise unless BFP8_ROWS (or bf16) tensors ``a`` and ``b`` hold equal values on every chip (on device)."""
+        fa, fb = (ttnn.typecast(ttnn.to_layout(x, ttnn.TILE_LAYOUT), ttnn.float32) for x in (a, b))
+        ne = ttnn.ne(fa, fb)
+        total = ttnn.sum(ne)
+        per_chip = [int(ttnn.to_torch(t).float().sum()) for t in ttnn.get_device_tensors(total)]
+        for t in (fa, fb, ne, total):
+            ttnn.deallocate(t)
+        if any(per_chip):
+            raise AssertionError(f"V41_RGP_CHECK {what}: values differ per chip {per_chip}")
+
+    def _rgp_check_write(self, dst, rows, first: int, n: int) -> None:
+        """The ``n`` rows ``V41_KV_REGROUP=2`` wrote from ``first`` gathered back (plain) against ``rows`` encoded 1's way."""
+        from models.demos.deepseek_v3_d_p.tt.v41.pool import scatter_rows
+
+        m = n + n % 2
+        ref = self._encode(rows, MlaKvCacheFormat.BFP8_ROWS, regroup=True)
+        if ref.shape[2] != 16 * m:
+            part = ttnn.slice(ref, [0, 0, 0, 0], [1, 1, 16 * m, 32])
+            ttnn.deallocate(ref)
+            ref = part
+        got = bfp8_zeros(self.mesh_device, (1, 1, 16 * m, 32))
+        scatter_rows(dst, got, self.seq_index, src_base=first, dst_base=0, stride=0, rows=n)  # a spare row: 0 in both
+        self._rgp_differ(got, ref, f"write rows {first}..{first + n}")
+        ttnn.deallocate(got)
+        ttnn.deallocate(ref)
+        _RGP_CHECKS["writes"] += 1
+        logger.info(f"V41_RGP_CHECK write {first} +{n}: equal on every chip ({_RGP_CHECKS})")
 
     def write_window(self, layer: int, window_kv_local):
         """Place ``layer``'s carry and this chunk's window KV (per SP rank ``[1, 1, chunk/sp, d]``, logical
@@ -801,8 +854,7 @@ class V41PrefillState:
         self._write_rows(dst, self.window_carry[layer], 0)
         gathered = self._gather_sp(window_kv_local)
         n = gathered.shape[2]
-        rows = self._encode(gathered, self.layer_kv_format(layer))
-        self._write_rows(dst, rows, WINDOW_SLOT, n=n)
+        self._encode_write(dst, gathered, self.layer_kv_format(layer), WINDOW_SLOT, n)
         return dst
 
     def write_compressed(self, source: int, kv_rows_local, index_k_rows_local, length: int):
@@ -837,7 +889,7 @@ class V41PrefillState:
                 if cache is self.index_k[source] and source in self.index_k_tiled:
                     scatter_rows(encoded, self.index_k_tiled[source], self.tables.row_index(ratio), rows=count)
             else:
-                self._write_rows(cache, self._encode(rows, fmt), offset, n=count)
+                self._encode_write(cache, rows, fmt, offset, count)
 
     def _write_bfp8_keys(self, source: int, rows, first: int, n: int | None = None):
         """The first ``n`` (default all) of index keys ``rows`` [1, 1, m, 128] bf16 row-major into the bfp8 stores from
@@ -905,9 +957,19 @@ class V41PrefillState:
             return _owned_slice(t, first, n)
         m = n + n % 2
         tmp = bfp8_zeros(self.mesh_device, (1, 1, 16 * m, 32))
-        scatter_rows(t, tmp, self.seq_index, src_base=first, dst_base=0, stride=0, rows=n)
-        rows = from_bfp8_rows(tmp)
+        sh = 2 if KV_REGROUP_SHUFFLE else 0  # the gather reorders to the baseline's order, decoded without a permute
+        scatter_rows(t, tmp, self.seq_index, src_base=first, dst_base=0, stride=0, rows=n, shuffle=sh)
+        rows = from_bfp8_rows(tmp, regroup=False if sh else None)
         ttnn.deallocate(tmp)
+        if RGP_CHECK:
+            ref_tmp = bfp8_zeros(self.mesh_device, (1, 1, 16 * m, 32))
+            scatter_rows(t, ref_tmp, self.seq_index, src_base=first, dst_base=0, stride=0, rows=n)
+            ref = from_bfp8_rows(ref_tmp, regroup=True)
+            ttnn.deallocate(ref_tmp)
+            self._rgp_differ(rows, ref, f"gather rows {first}..{first + n}")
+            ttnn.deallocate(ref)
+            _RGP_CHECKS["gathers"] += 1
+            logger.info(f"V41_RGP_CHECK gather {first} +{n}: equal on every chip ({_RGP_CHECKS})")
         if m != n:
             part = ttnn.slice(rows, [0, 0, 0, 0], [1, 1, n, rows.shape[3]])
             ttnn.deallocate(rows)
@@ -918,9 +980,7 @@ class V41PrefillState:
         """Logical bf16 rows ``[1, 1, n, 512]`` into ``source``'s KV tensor from physical row ``first`` (the receiving
         half of a crossing), encoded for a BFP8_ROWS tensor."""
         n = rows.shape[2]
-        self._write_rows(
-            self.kv[source], self._encode(rows, self.kv_format(self.config.compress_ratio(source))), first, n=n
-        )
+        self._encode_write(self.kv[source], rows, self.kv_format(self.config.compress_ratio(source)), first, n)
 
     def write_index_k_rows(self, source: int, rows, first: int):
         """bf16 row-major keys ``[1, 1, n, 128]`` into ``source``'s index-key store from key ``first`` (the receiving

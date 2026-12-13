@@ -329,6 +329,7 @@ def scatter_rows(
     stride: int = 0,
     rows: int | None = None,
     src_pages: bool = False,
+    shuffle: int = 0,
 ):
     """Copy row ``src_base + i`` of ``src`` to logical row ``dst_base + i * stride + idx[i]`` of ``dst`` for ``i``
     below ``rows`` (default: ``idx``'s length), skipping the rows whose ``idx`` is the sentinel; in place on ``dst``.
@@ -338,7 +339,9 @@ def scatter_rows(
     its tile's faces); or row-major block pages of ``BLOCK_ROWS * width`` (row ``r`` at page ``r // BLOCK_ROWS``,
     the layout ``candidate_scores`` reads). ``src_pages``: ``src`` holds its rows as block pages of ``BLOCK_ROWS``
     rows too (``[1, 1, n / BLOCK_ROWS, BLOCK_ROWS * width]``; ``dst`` then row-major rows: the restore of a parked
-    prefix). One data-movement op."""
+    prefix). ``shuffle`` (BFP8_ROWS only): 1 reorders each row from
+    the baseline's half-tile order to D4-a's regrouped order on its way (``src`` encoded by ``to_bfp8_rows(regroup=
+    False)``, ``dst`` regrouped), 2 the reverse; 0 the program of record (no define). One data-movement op."""
     bfp8 = is_bfp8_rows(dst)
     assert bfp8 == is_bfp8_rows(src), ("bfp8 half-tile rows go to and from bfp8 half-tile rows", src.dtype, dst.dtype)
     for t, what in ((src, "src"), (dst, "dst"), (idx, "idx")):
@@ -347,6 +350,7 @@ def scatter_rows(
         if what != "dst" and not (bfp8 and what == "src"):
             assert t.layout == ttnn.ROW_MAJOR_LAYOUT, f"scatter_rows {what}: row-major, got {t.layout}"
     assert idx.dtype == ttnn.uint32 and idx.shape[2] == 1, tuple(idx.shape)
+    assert shuffle in (0, 1, 2) and (bfp8 or not shuffle), (shuffle, src.dtype)
     if bfp8:
         assert not src_pages
         width, row_bytes = 512, BFP8_ROW_STAGE
@@ -394,9 +398,10 @@ def scatter_rows(
         compile_time_args=[0, row_bytes, mode, BLOCK_ROWS, src_mode] + accessors,
         runtime_args=args,
         config=ttnn.ReaderConfigDescriptor(),
+        **({"defines": [("RGP_SHUFFLE", str(shuffle))]} if shuffle else {}),
     )
     per_core = max(count for _, count in _split(n, len(coords))) + 16  # a core's index window, line-aligned
-    buffers = max(2 * ((row_bytes + 63) // 64 * 64), (BLOCK_ROWS * row_bytes + 63) // 64 * 64 if src_pages else 0)
+    buffers = max((4 if shuffle else 2) * ((row_bytes + 63) // 64 * 64), (BLOCK_ROWS * row_bytes + 63) // 64 * 64 if src_pages else 0)
     scratch = 64 + (per_core * 4 + 63) // 64 * 64 + buffers
     page = ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=scratch)
     cbs = [ttnn.CBDescriptor(total_size=scratch, core_ranges=cores, format_descriptors=[page])]
