@@ -632,7 +632,7 @@ class StageDecoder(TtV41BatchDecoder):
                 self.fabric_out.send()
             return ttnn.clone(self.dummy)
         final = ttnn.typecast(model.blocks[-1].residual.final_collapse(x, pre), ttnn.bfloat16)
-        logits, _ = model.head(final, 0)
+        logits = model.head.decode_logits(final, check=getattr(self, "last", {}).get("mode") == "eager")  # V41_LMH
         if self.sample_on_device and self.step_sampled:
             return self.sampler(logits, self.inputs)  # every slot's sampled id (argmax without sampling parameters)
         ccl = model.blocks[0].attn.ccl

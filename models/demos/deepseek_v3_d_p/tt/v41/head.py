@@ -18,9 +18,24 @@ Device mapping:
   narrows it to the tile holding the requested row, applies the distributed RMSNorm (eps from the config)
   and the in-tree ``TtLMHead`` column-parallel over the vocabulary (the reference's split): bf16 weights
   (exact), fp32 activations, HiFi4 with fp32 accumulation, fp32 logits.
+
+``V41_LMH=8``:
+the decode step's projection (:meth:`TtV41Head.decode_logits`) split 8 ways over the stage
+instead of 4. Both SP rows of a stage hold the same 32,320-column shard today and each projects its own rank's tile;
+with the word, chip (r, c) holds vocabulary block ``2c + r`` (16,160 columns, half the bytes), the ranks' x tiles
+are gathered over SP (64 rows, rank order), each chip projects both ranks' rows on its block, and one all-to-all
+over SP (rows split to the ranks, columns joined in rank order) hands every chip today's ``[1, 1, 32, 32,320]``
+fp32 tile, bit for bit (each column's dot product is the same program's; the probe compared every word). The
+4-way weight stays for :meth:`forward` (prefill, ``rows_to_host``); the 8-way one is a second weight (+165.5 MB a
+chip). Unset or ``4``: the code as it was, no second weight. ``V41_LMH_CHECK=1``: on every eager decode step the
+4-way head is also run and both tiles read and compared on every chip (``V41_LMH check`` lines).
 """
 
+import os
+
 import torch
+
+from loguru import logger
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
@@ -32,6 +47,12 @@ from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbe
 from models.demos.deepseek_v3_d_p.tt.v41.ccl import fabric_num_links
 
 TP_AXIS, SP_AXIS = 1, 0
+
+LMH = os.environ.get("V41_LMH", "4") or "4"
+assert LMH in ("4", "8"), f"V41_LMH={LMH}: 4 (the baseline) or 8 (the decode projection split over the stage)"
+LMH_CHECK = os.environ.get("V41_LMH_CHECK", "0") == "1"
+assert not (LMH_CHECK and LMH != "8"), "V41_LMH_CHECK=1 needs V41_LMH=8"
+assert LMH != "8" or int(os.environ.get("TT_V41_PP4_SPEC_K", "0") or 0) == 0, "V41_LMH=8: not on the speculative round"
 
 HEAD_COMPUTE_CONFIG = ttnn.types.BlackholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -96,6 +117,76 @@ class TtV41Head(LightweightModule):
             is_balanced=False,
             is_column_parallel=True,
         )
+        self.w8 = None
+        if LMH == "8":
+            self.w8 = self._split_weight(head_weight, config)
+
+    def _split_weight(self, head_weight: torch.Tensor, config) -> ttnn.Tensor:
+        """The 8-way weight: chip (r, c) holds the ``[hidden, vocab / (sp * tp)]`` block ``c * sp + r`` of the
+        ``[hidden, vocab]`` weight, so column c's two blocks side by side are its 4-way shard."""
+        sp, tp, d, vocab = self.sp, self.tp, config.EMB_SIZE, config.VOCAB_SIZE
+        assert head_weight.shape == (vocab, d), (tuple(head_weight.shape), vocab, d)
+        assert vocab % (sp * tp * ttnn.TILE_SIZE) == 0, (vocab, sp, tp)
+        width = vocab // (sp * tp)
+        host = head_weight.T.contiguous().view(d, tp, sp, width).permute(2, 0, 1, 3).reshape(sp, 1, d, tp * width)
+        w8 = ttnn.from_torch(
+            host.contiguous(),
+            device=self.mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, (sp, tp), dims=(0, 3)),
+        )
+        assert tuple(w8.shape) == (1, 1, d, width), (tuple(w8.shape), d, width)
+        logger.info(f"V41_LMH 8: the decode head's 8-way weight {list(w8.shape)} a chip (block c * {sp} + r)")
+        return w8
+
+    def decode_logits(self, h: ttnn.Tensor, check: bool = False) -> ttnn.Tensor:
+        """The decode step's logits: ``self(h, 0)``'s tile (``h`` one 32-row tile a chip, row u user u of the chip's
+        rank) -> ``[1, 1, 32, vocab/tp]`` fp32 per chip. ``V41_LMH=8``: the projection split over the stage, the
+        same tile bit for bit; ``check`` (an eager step, with ``V41_LMH_CHECK=1``): the 4-way tile also made and
+        both compared on the host."""
+        if self.w8 is None:
+            return self(h, 0)[0]
+        assert h.shape[-2] == ttnn.TILE_SIZE, f"decode_logits: one tile a chip, not {h.shape}"
+        x = ttnn.typecast(self.norm(h), ttnn.float32)
+        x = ttnn.all_gather(  # the TP gather, as TtLMHead.forward's
+            x, dim=-1, cluster_axis=TP_AXIS, num_links=self.head.num_links, topology=self.head.topology
+        )
+        xs = ttnn.all_gather(  # both ranks' rows, in rank order
+            x, dim=2, cluster_axis=SP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG, num_links=fabric_num_links()
+        )
+        ttnn.deallocate(x)
+        part = ttnn.matmul(xs, self.w8, compute_kernel_config=HEAD_COMPUTE_CONFIG)  # [1, 1, 64, vocab / 8]
+        ttnn.deallocate(xs)
+        logits = ttnn.experimental.all_to_all_async_generic(  # rank r's rows; columns joined in rank order
+            part,
+            in_dim=3,
+            out_dim=2,
+            num_links=fabric_num_links(),
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            topology=per_axis_topology()[SP_AXIS],
+            cluster_axis=SP_AXIS,
+        )
+        ttnn.deallocate(part)
+        if check and LMH_CHECK:
+            self._check(h, logits)
+        return logits
+
+    def _check(self, h: ttnn.Tensor, logits: ttnn.Tensor) -> None:
+        """``V41_LMH_CHECK=1``: the 4-way tile of ``h`` against ``logits``, every chip, every row, bit for bit."""
+        want, _ = self(h, 0)
+        ttnn.synchronize_device(self.mesh_device)
+        differ, words = 0, 0
+        for a, b in zip(ttnn.get_device_tensors(logits), ttnn.get_device_tensors(want)):
+            ta, tb = ttnn.to_torch(a).contiguous(), ttnn.to_torch(b).contiguous()
+            assert ta.shape == tb.shape, (ta.shape, tb.shape)
+            differ += int((ta.view(torch.int32) != tb.view(torch.int32)).sum())
+            words += ta.numel()
+        ttnn.deallocate(want)
+        self.checks = getattr(self, "checks", 0) + 1
+        logger.info(f"V41_LMH check {self.checks}: {differ} of {words} words differ (8-way tile vs 4-way, every chip)")
+        assert differ == 0, f"V41_LMH check: {differ} of {words} words differ"
 
     def forward(self, h: ttnn.Tensor, row: int) -> tuple[ttnn.Tensor, tuple[int, int]]:
         """h ``[1, 1, S/sp, hidden/tp]`` (sequence contiguous over SP), ``row``: the row to project (the last

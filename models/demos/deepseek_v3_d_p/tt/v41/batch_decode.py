@@ -1371,7 +1371,8 @@ class TtV41BatchDecoder(TtV41Decoder):
             if on_block is not None:
                 on_block(layer, x)
         final = ttnn.typecast(model.blocks[-1].residual.final_collapse(x, pre), ttnn.bfloat16)
-        logits, _ = model.head(final, 0)  # [1, 1, ROWS, vocab/tp] fp32 per chip, row u slot u of the chip's rank
+        # [1, 1, ROWS, vocab/tp] fp32 per chip, row u slot u of the chip's rank (V41_LMH: TtV41Head.decode_logits)
+        logits = model.head.decode_logits(final, check=getattr(self, "last", {}).get("mode") == "eager")
         ccl = model.blocks[0].attn.ccl
         if self.sample_on_device:
             return self.sampler(logits, self.inputs)  # the slots' sampled ids (DeviceSampler.to_host)
