@@ -301,6 +301,9 @@ class SkQKV:
             ct_writer += [cb_xr, xr_w, xr_c]
             for t in xr_io:
                 ct_writer += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+            # V41_POOL_SPLIT=...,xrows: the selection's position in place of
+            # its word, as fused_index_rows(..., positional=True)
+            ct_writer += [int(bool(xrows.get("positional", False)))]
         ct_compute = [cb_x, cb_w, cb_xb, cb_sum, cb_ones, cb_r, cb_g, cb_scaler, cb_a, cb_t32, cb_z, cb_abs]
         ct_compute += [cb_scale, cb_sbc, cb_nn, cb_part, cb_y, cb_stat, cb_n, cb_q8, cb_rout, cb_qo]
         ct_compute += [self.KT, self.KB, self.BLK, self.NA, _f32(self.eps), _f32(1.0 / (self.NA * _TILE))]

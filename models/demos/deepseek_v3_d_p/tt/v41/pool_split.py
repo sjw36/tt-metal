@@ -29,20 +29,49 @@ only (``users == tp``): the gather's column order is then the user order.
 ``fused_index_rows(..., positional=True)`` over the selection itself, which writes selection i of user u as
 ``staging + u * INDEX_TOPK + i`` (the sentinel kept) in the one program it already is, in place of the positions' six
 tile programs (to_layout, typecast, eq, where, typecast, to_layout). The same integers, so bit-identical by
-construction."""
+construction.
+
+Recoveries of the split's cost, each its own word, off
+by default:
+
+``ownq`` (needs ``index`` and ``V41_IXL=bq,wred,w0``): the index query's one program (``indexer_kernels.q_b``) and the
+head weights' pick (``w_tiles_w0`` mode 1) write the column's own rows themselves (row j user ``j * tp + c``'s, the rows
+past its users zero; a per-chip column argument), in place of ``own_query``'s concat, two one-hot matmuls and heads.
+The same bytes moved: the one-hot matmul moves every value exactly (its rows past the users +0.0).
+
+``gtk`` (needs ``index``): ``gather_topk``'s rows of the gathered tiles put in user order, the pad rows the sentinel,
+by one program (``kernels/own_topk.cpp``) in place of the slice, the two layout moves, the permute, the reshape and the
+concat; the all-gather is the same tile all-gather (of every tile row, not the column's users' rows alone).
+
+``xrows`` (needs ``pos`` and ``V41_SK_ATTN=...,xrows``): a plain layer's index rows written by SkQKV's idle writers as
+``fused_index_rows(..., positional=True)`` writes them (``batch_decode``), the staging still run before the attention.
+
+``V41_POOL_SPLIT_CHECK=<n>``: the first n eager calls of ``ownq`` and ``gtk`` a site each compared with the adapter
+path they replace, word for word on every chip (``V41_POOL_SPLIT check ...``); ``xrows`` is ``V41_SAC_CHECK``'s."""
 
 import os
 
 import torch
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tt.v41 import indexer_kernels as _ik
 from models.demos.deepseek_v3_d_p.tt.v41.indexer_kernels import _cores
 
 POOL_SPLIT = frozenset(p for p in os.environ.get("V41_POOL_SPLIT", "").split(",") if p)
-assert POOL_SPLIT <= {"index", "kv", "pos"}, f"V41_POOL_SPLIT={sorted(POOL_SPLIT)}: index, kv, pos"
+assert POOL_SPLIT <= {"index", "kv", "pos", "ownq", "gtk", "xrows"}, (
+    f"V41_POOL_SPLIT={sorted(POOL_SPLIT)}: index, kv, pos, ownq, gtk, xrows"
+)
 assert "kv" not in POOL_SPLIT or "index" in POOL_SPLIT, "V41_POOL_SPLIT=kv needs index (the owner selects)"
 assert "pos" not in POOL_SPLIT or "kv" in POOL_SPLIT, "V41_POOL_SPLIT=pos needs kv (it indexes the staged rows)"
+assert not ({"ownq", "gtk"} & POOL_SPLIT) or "index" in POOL_SPLIT, "V41_POOL_SPLIT=ownq / gtk need index"
+assert "xrows" not in POOL_SPLIT or "pos" in POOL_SPLIT, "V41_POOL_SPLIT=xrows needs pos (SkQKV writes positions)"
+OWNQ = "ownq" in POOL_SPLIT
+GTK = "gtk" in POOL_SPLIT
+XROWS = "xrows" in POOL_SPLIT
+PS_CHECK = int(os.environ.get("V41_POOL_SPLIT_CHECK", "0") or 0)
+_ps_checked: dict = {}
 POSITIONAL = "pos" in POOL_SPLIT  # stage_rows returns no positions
+assert not OWNQ or {"bq", "wred", "w0"} <= _ik.IXL, "V41_POOL_SPLIT=ownq needs V41_IXL=bq,wred,w0 (their writers)"
 SENTINEL = 0xFFFFFFFF
 _KERNEL = "models/demos/deepseek_v3_d_p/tt/v41/kernels/own_words.cpp"
 _HIFI4 = ttnn.types.BlackholeComputeKernelConfig(
@@ -55,6 +84,36 @@ def say_once(what: str, text: str) -> None:
     if what not in _SEEN:
         _SEEN.add(what)
         print(f"V41_POOL_SPLIT {text}")
+
+
+def ps_checking(word: str, site) -> bool:
+    """Whether the next call of ``word`` at ``site`` is checked (V41_POOL_SPLIT_CHECK)."""
+    return _ps_checked.get((word, site), 0) < PS_CHECK
+
+
+def ps_check(word: str, site, new, ref):
+    """V41_POOL_SPLIT_CHECK: ``new`` (the recovery's output) against ``ref`` (the adapter path's) word for word on
+    every chip, said as ``V41_POOL_SPLIT check <word> <site> <n>: ... words differing per chip [...]`` (and, for bf16,
+    how many of them are +0.0 against -0.0)."""
+    from loguru import logger
+
+    n = _ps_checked.get((word, site), 0) + 1
+    _ps_checked[(word, site)] = n
+    words, zeros = [], []
+    for da, db in zip(ttnn.get_device_tensors(new), ttnn.get_device_tensors(ref)):
+        a, b = _ik._raw(da), _ik._raw(db)
+        if a.shape != b.shape:
+            words.append(-1)
+            zeros.append(-1)
+            continue
+        diff = a != b
+        words.append(int(diff.sum()))
+        zeros.append(int((diff & ((a & 0x7FFF) == 0) & ((b & 0x7FFF) == 0)).sum()) if a.element_size() == 2 else 0)
+    logger.info(
+        f"V41_POOL_SPLIT check {word} {site} {n}: {tuple(new.shape)} {new.dtype} {new.layout} against "
+        f"{tuple(ref.shape)} {ref.dtype} {ref.layout}: words differing per chip {words} (signed zeros {zeros})"
+    )
+    return words
 
 
 def own_words(src, tables: dict):
@@ -162,7 +221,24 @@ class SplitOwners:
             }
         return own_words(idx, self._write_tables[key])
 
-    def gather_topk(self, topk, ccl, pad):
+    def gather_topk(self, topk, ccl, pad, site=None):
+        """``gather_topk``; under ``V41_POOL_SPLIT=...,gtk`` its rows put in order by one program (``own_topk``)."""
+        if not GTK:
+            return self.gather_topk_adapters(topk, ccl, pad)
+        say_once("gtk", f"gtk: the gathered selections in user order by one program ({self.users} users)")
+        ref = self.gather_topk_adapters(topk, ccl, pad) if ps_checking("gtk", site) else None
+        tiles = ttnn.to_layout(topk, ttnn.TILE_LAYOUT)
+        gathered = ccl.tp_all_gather(tiles, dim=1)  # [1, tp, ROWS, K]: column c's tile rows
+        ttnn.deallocate(tiles)
+        rows = self.users if pad is None else self.users + int(pad.shape[2])
+        out = own_topk(gathered, self.users, self.tp, rows)
+        ttnn.deallocate(gathered)
+        if ref is not None:
+            ps_check("gtk", site, out, ref)
+            ttnn.deallocate(ref)
+        return out
+
+    def gather_topk_adapters(self, topk, ccl, pad):
         """The column's selections ``[1, 1, ROWS, K]`` uint32 row-major (row j user ``j * tp + c``'s, ``j <
         local_users``) -> the tile's ``[1, 1, ROWS, K]`` on every column (row u user u's, then ``pad``, the sentinel
         rows past the users): one all-gather over the columns."""
@@ -192,6 +268,42 @@ class SplitOwners:
             layout=ttnn.ROW_MAJOR_LAYOUT,
             mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, (sp, self.tp), dims=(0, 1)),
         )
+
+
+_OWN_TOPK = "models/demos/deepseek_v3_d_p/tt/v41/kernels/own_topk.cpp"
+
+
+def own_topk(gathered, users: int, tp: int, rows: int):
+    """``V41_POOL_SPLIT=...,gtk``: the gathered tiles ``[1, tp, R, K]`` uint32 (column c's selections, its row j user
+    ``j * tp + c``'s) -> ``[1, 1, rows, K]`` uint32 row-major: row u (u < users) column ``u % tp``'s row ``u // tp``,
+    the rows past the users the sentinel (``kernels/own_topk.cpp``, one row a core). The same words as the slice,
+    layout moves, permute, reshape and concat of ``gather_topk_adapters``."""
+    assert gathered.layout == ttnn.TILE_LAYOUT and gathered.dtype == ttnn.uint32, (gathered.layout, gathered.dtype)
+    shape = tuple(gathered.shape)
+    k = int(shape[3])
+    assert shape[:2] == (1, tp) and k % 32 == 0 and users % tp == 0 and users // tp <= int(shape[2]) and users <= rows
+    mesh = gathered.device()
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, rows, k]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+    )
+    coords, cores = _cores(mesh, rows)
+    parts = [(i * rows // len(coords), (i + 1) * rows // len(coords) - i * rows // len(coords)) for i in range(len(coords))]
+    args = ttnn.RuntimeArgs()
+    for (cx, cy), (first, count) in zip(coords, parts):
+        args[cx][cy] = [gathered.buffer_address(), out.buffer_address(), first, count]
+    kernel = ttnn.KernelDescriptor(
+        kernel_source=_OWN_TOPK,
+        core_ranges=cores,
+        compile_time_args=[0, k, users, tp, int(shape[2]) // 32]
+        + ttnn.TensorAccessorArgs(gathered).get_compile_time_args()
+        + ttnn.TensorAccessorArgs(out).get_compile_time_args(),
+        runtime_args=args,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    size = 64 + k * 4
+    fmt = ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=size)
+    cbs = [ttnn.CBDescriptor(total_size=size, core_ranges=cores, format_descriptors=[fmt])]
+    return ttnn.generic_op([gathered, out], ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=cbs))
 
 
 class NoMasks:

@@ -491,10 +491,12 @@ def w_tiles(t, mode: int, parts: int = 4):
     )
 
 
-def w_tiles_w0(t, mode: int, parts: int = 4):
+def w_tiles_w0(t, mode: int, parts: int = 4, own=None):
     """``V41_IXL=w0``: ``w_tiles`` word-wide
     (kernels/ixf_wtiles.cpp). ``mode`` 0 and 1 are ``w_tiles``' (the same words in the same places); ``mode`` 2 is
-    mode 1 into a row-major [1, 1, 32, 32] bf16 DRAM tensor, which is ``ttnn.to_layout(w_tiles(t, 1), ROW_MAJOR)``."""
+    mode 1 into a row-major [1, 1, 32, 32] bf16 DRAM tensor, which is ``ttnn.to_layout(w_tiles(t, 1), ROW_MAJOR)``.
+    ``own`` (``V41_POOL_SPLIT=...,ownq``, mode 1 only): ``(local_users, tp)``: on mesh column c the picked tile's row
+    j is row ``j * tp + c``'s, its rows past ``local_users`` zero (``own_query``'s weights)."""
     assert t.layout == ttnn.TILE_LAYOUT and t.dtype == ttnn.bfloat16 and not t.memory_config().is_sharded(), t
     assert mode in (0, 1, 2) and parts in (2, 4), (mode, parts)
     width = 32 * parts if mode == 0 else 32
@@ -504,22 +506,34 @@ def w_tiles_w0(t, mode: int, parts: int = 4):
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([1, 1, 32, width]), ttnn.bfloat16, layout, device, ttnn.DRAM_MEMORY_CONFIG
     )
+    assert own is None or mode == 1, "ownq: the tiled pick only"
     coords, cores = _cores(device, 1)
-    args = ttnn.RuntimeArgs()
-    args[coords[0][0]][coords[0][1]] = [t.buffer_address(), out.buffer_address()]
-    kernel = ttnn.KernelDescriptor(
-        kernel_source=f"{_KERNEL_DIR}/ixf_wtiles.cpp",
-        core_ranges=cores,
-        compile_time_args=[0, mode, parts]
-        + ttnn.TensorAccessorArgs(t).get_compile_time_args()
-        + ttnn.TensorAccessorArgs(out).get_compile_time_args(),
-        runtime_args=args,
-        config=ttnn.ReaderConfigDescriptor(),
-    )
     scratch = 64 + 2 * parts * _TILE_BYTES
-    return ttnn.generic_op(
-        [t, out], ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=[_cb(0, scratch, cores, page=scratch)])
-    )
+
+    def program(col):
+        args = ttnn.RuntimeArgs()
+        args[coords[0][0]][coords[0][1]] = [t.buffer_address(), out.buffer_address()] + ([col] if own else [])
+        kernel = ttnn.KernelDescriptor(
+            kernel_source=f"{_KERNEL_DIR}/ixf_wtiles.cpp",
+            core_ranges=cores,
+            compile_time_args=[0, mode, parts]
+            + ttnn.TensorAccessorArgs(t).get_compile_time_args()
+            + ttnn.TensorAccessorArgs(out).get_compile_time_args()
+            + (list(own) if own is not None else [0, 1]),
+            runtime_args=args,
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+        return ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=[_cb(0, scratch, cores, page=scratch)])
+
+    if own is None:
+        return ttnn.generic_op([t, out], program(0))
+    mpd = ttnn.MeshProgramDescriptor()
+    rows, cols = tuple(device.shape)
+    for r in range(rows):
+        for c in range(cols):
+            coord = ttnn.MeshCoordinate(r, c)
+            mpd[ttnn.MeshCoordinateRange(coord, coord)] = program(c)
+    return ttnn.generic_op([t, out], mpd)
 
 
 # V41_IXL=bq's compute config: rotary_embedding_llama's (HiFi4, approx, bf16 DST), which heads_rope.hpp reproduces
@@ -538,17 +552,54 @@ def q_b_ok(q, cos, sin, heads: int, rope_dim: int) -> bool:
     return bool(ok)
 
 
-def q_b(q, cos, sin, trans, heads: int, rope_dim: int, users: int | None = None, fp32: bool | None = None):
+def _mesh_program(device, units, kernels, cbs, tensors, per_chip):
+    """``head_layout._program`` with per-chip runtime arguments: ``per_chip(c)`` (``c`` the chip's mesh column) is
+    appended to the writer's (the second kernel's) arguments of every core (V41_POOL_SPLIT=...,ownq)."""
+    from models.demos.deepseek_v3_d_p.tt.v41 import head_layout as hl
+
+    cores, spans = hl._cores(device, units)
+    mpd = ttnn.MeshProgramDescriptor()
+    rows, cols = tuple(device.shape)
+    for r in range(rows):
+        for c in range(cols):
+            descriptors = []
+            for i, (source, ct_args, rt_args, config) in enumerate(kernels):
+                args = ttnn.RuntimeArgs()
+                for cx, cy, start, count in spans:
+                    args[cx][cy] = rt_args(start, count) + (per_chip(c) if i == 1 else [])
+                descriptors.append(
+                    ttnn.KernelDescriptor(
+                        kernel_source=f"{hl._KERNEL_DIR}/{source}",
+                        core_ranges=cores,
+                        compile_time_args=ct_args,
+                        runtime_args=args,
+                        config=config,
+                    )
+                )
+            coord = ttnn.MeshCoordinate(r, c)
+            mpd[ttnn.MeshCoordinateRange(coord, coord)] = ttnn.ProgramDescriptor(
+                kernels=descriptors, semaphores=[], cbs=hl._cbs(cores, cbs)
+            )
+    return ttnn.generic_op(tensors, mpd)
+
+
+def q_b(
+    q, cos, sin, trans, heads: int, rope_dim: int, users: int | None = None, fp32: bool | None = None, own=None
+):
     """``V41_IXL=bq``: the tiled bf16 ``wq_b`` projection ``q``
     [1, 1, S, heads * D] -> ``fp4_ue8m0_qdq(rope(nlp_create_qkv_heads(q)))`` as one program
     (kernels/ixf_qb_*.cpp): with ``users`` None the tiled [1, heads, S, D] query, else its rows 0 .. users - 1
     row-major [1, 1, users, heads * D] (``q_rows`` of it). RoPE on each head's last ``rope_dim`` channels with
     ``cos`` / ``sin`` [1, 1, S, rope_dim] tiled and ``trans`` the 32 x 32 rotation, as ``indexer._Rope`` (slices,
     ``rotary_embedding_llama``, concat). Bit-identical by construction if heads_rope.hpp and the QDQ block are; the
-    probe checks it."""
+    probe checks it. ``own`` (``V41_POOL_SPLIT=...,ownq``): ``(local_users,
+    tp)`` with ``users`` None: on the chip of mesh column c the tiled query's row j is row ``j * tp + c``'s and its rows
+    past ``local_users`` zero (``pool_split.SplitOwners.own_query``'s rows), each tile's rows moved in place by the
+    writer before its write."""
     from models.demos.deepseek_v3_d_p.tt.v41 import head_layout as hl
 
     assert q_b_ok(q, cos, sin, heads, rope_dim), (tuple(q.shape), tuple(cos.shape))
+    assert own is None or (users is None and q.shape[-2] == 32), "ownq: the tiled 32-row decode query only"
     tokens, width = q.shape[-2], q.shape[-1]
     head_dim = width // heads
     nt, rt = hl._geometry(head_dim, rope_dim, tokens)
@@ -582,7 +633,7 @@ def q_b(q, cos, sin, trans, heads: int, rope_dim: int, users: int | None = None,
         ),
         (
             "ixf_qb_writer.cpp",
-            [nt, rt, heads, rows, users or tokens, rm] + acc(out),
+            [nt, rt, heads, rows, users or tokens, rm] + acc(out) + (list(own) if own is not None else [0, 1]),
             lambda s, c: [out.buffer_address(), s, c],
             ttnn.WriterConfigDescriptor(),
         ),
@@ -593,6 +644,8 @@ def q_b(q, cos, sin, trans, heads: int, rope_dim: int, users: int | None = None,
     cbs.update({12: blk, 13: 2 * nt, 14: 2 * rt})
     if rm:
         cbs.update({16: 2 * nt, 17: 2 * rt})
+    if own is not None:
+        return _mesh_program(device, units, kernels, cbs, [q, cos, sin, trans, out], lambda c: [c])
     return hl._program(device, units, kernels, cbs, [q, cos, sin, trans, out])
 
 

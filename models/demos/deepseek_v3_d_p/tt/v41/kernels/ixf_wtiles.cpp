@@ -16,13 +16,36 @@
 // bf16 tiles of four 16 x 16 faces; element (r, c) at face (r / 16) * 2 + c / 16, row r % 16, column c % 16.
 // Data movement only.
 //
-// compile_time_args = [cb_scratch, MODE, P, TensorAccessorArgs(in)..., TensorAccessorArgs(out)...]
-// runtime args      = [in_addr, out_addr]
+// OWN > 0 (V41_POOL_SPLIT=...,ownq, MODE 1 only): the picked tile's rows put in the column's order (own_rows) before
+// its write, the column the runtime argument col.
+//
+// compile_time_args = [cb_scratch, MODE, P, TensorAccessorArgs(in)..., TensorAccessorArgs(out)..., OWN, TPO]
+// runtime args      = [in_addr, out_addr(, col if OWN)]
 
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"
+
+// V41_POOL_SPLIT=...,ownq: the
+// bf16 tile at l1, in place: row j takes row j * TPO + col for j < OWN, the rows from OWN on are zero (the one-hot
+// matmul's rows of pool_split.own_query). A row is two 32-byte face rows; row j's source is at row j or later, and the
+// zeros come after every copy, so no source is overwritten before it is read.
+template <uint32_t OWN, uint32_t TPO>
+inline void own_rows(uint32_t l1, uint32_t col) {
+    static_assert(OWN * TPO <= 32, "the column's users within one tile row");
+    volatile tt_l1_ptr uint32_t* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1);
+    for (uint32_t j = 0; j < 32; ++j) {
+        const uint32_t r = j * TPO + col;
+        for (uint32_t h = 0; h < 2; ++h) {
+            const uint32_t d = ((((j >> 4) << 1) + h) << 7) + ((j & 15) << 3);
+            const uint32_t s = ((((r >> 4) << 1) + h) << 7) + ((r & 15) << 3);
+            for (uint32_t k = 0; k < 8; ++k) {
+                w[d + k] = j < OWN ? w[s + k] : 0u;
+            }
+        }
+    }
+}
 
 void kernel_main() {
     const uint32_t in_addr = get_arg_val<uint32_t>(0);
@@ -32,6 +55,9 @@ void kernel_main() {
     constexpr uint32_t P = get_compile_time_arg_val(2);
     constexpr auto in_args = TensorAccessorArgs<3>();
     constexpr auto out_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
+    constexpr uint32_t OWN = get_compile_time_arg_val(out_args.next_compile_time_args_offset());
+    constexpr uint32_t TPO = get_compile_time_arg_val(out_args.next_compile_time_args_offset() + 1);
+    static_assert(OWN == 0 || MODE == 1, "ownq: the tiled pick only");
     constexpr uint32_t TILE_BYTES = 32 * 32 * 2;
     constexpr uint32_t TILE_WORDS = TILE_BYTES / 4;
     constexpr uint32_t W = 32 / P;   // columns a block
@@ -77,6 +103,9 @@ void kernel_main() {
                     dst[d + j] = src[s + j];
                 }
             }
+        }
+        if constexpr (OWN > 0) {
+            own_rows<OWN, TPO>(out_l1, get_arg_val<uint32_t>(2));
         }
         noc_async_write(out_l1, out.get_noc_addr(0, 0), TILE_BYTES);
     } else {

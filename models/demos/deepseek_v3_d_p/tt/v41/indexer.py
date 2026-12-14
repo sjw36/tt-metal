@@ -322,7 +322,7 @@ class TtV41Indexer(LightweightModule):
             ), "candidates are ratio-1 rows"
             assert SUPERBLOCK % config.CANDIDATE_BLOCK_SIZE == 0
 
-    def w_all_reduce(self, w, rm: bool = False):
+    def w_all_reduce(self, w, rm: bool = False, own=None):
         """``V41_IXL=wred``: ``self.ccl.tp_all_reduce(w)`` for the decode
         tile's head weights ([1, 1, 32, 32] bf16 TILE partial sums over TP), whose reduce-scatter takes ttnn's
         composite path (``composite_common::composite_reduce_scatter``: the 8-column blocks padded to tiles, the native
@@ -331,7 +331,8 @@ class TtV41Indexer(LightweightModule):
         compute config) between ``w_tiles``' pad and pick, and the native all-gather of the padded tiles: the sums
         are the composite's, the rest data movement, so bit-identical by construction (the probe checks it). ``rm``
         (with ``V41_IXL=w0``): the row-major [1, 1, 32, 32] weights the sq and cand paths
-        untilize next, written by the pick itself."""
+        untilize next, written by the pick itself. ``own`` (``V41_POOL_SPLIT=...,ownq``, with ``w0``, not ``rm``): the
+        pick writes the mesh column's own rows (``_ik.w_tiles_w0``)."""
         tp = self.ccl.tp
         if tp == 1:
             return ttnn.to_layout(w, ttnn.ROW_MAJOR_LAYOUT) if rm else w
@@ -350,10 +351,11 @@ class TtV41Indexer(LightweightModule):
         ttnn.deallocate(padded)
         gathered = self.ccl.tp_all_gather(rs, dim=3)
         ttnn.deallocate(rs)
+        assert own is None or (w0 and not rm), "ownq: w0's tiled pick"
         if w0:
-            out = _ik.w_tiles_w0(gathered, 2 if rm else 1, tp)
+            out = _ik.w_tiles_w0(gathered, 2 if rm else 1, tp, own=own)
             site = "pick-rm" if rm else "pick"
-            if _ik.ixf_checking("w0", site):
+            if own is None and _ik.ixf_checking("w0", site):
                 ref = _ik.w_tiles(gathered, 1, tp)
                 _ik.ixf_check("w0", site, out, ttnn.to_layout(ref, ttnn.ROW_MAJOR_LAYOUT) if rm else ref)
         else:
@@ -363,11 +365,11 @@ class TtV41Indexer(LightweightModule):
         ttnn.deallocate(gathered)
         return out
 
-    def q_b(self, q, cos, sin, users: int | None = None):
+    def q_b(self, q, cos, sin, users: int | None = None, own=None):
         """``V41_IXL=bq``: ``self.qdq(self.rope(
         nlp_create_qkv_heads(q), cos, sin))`` of the tiled ``wq_b`` projection as one program (``_ik.q_b``); with
         ``users`` its rows 0 .. users - 1 row-major (``_ik.q_rows`` of it)."""
-        return _ik.q_b(q, cos, sin, self.rope.trans_mat, self.heads, self.rope.rope_dim, users=users)
+        return _ik.q_b(q, cos, sin, self.rope.trans_mat, self.heads, self.rope.rope_dim, users=users, own=own)
 
     def _query_shard(self, t):
         """[1, *, S/sp, W] replicated across TP -> this chip's contiguous quarter of the SP shard."""

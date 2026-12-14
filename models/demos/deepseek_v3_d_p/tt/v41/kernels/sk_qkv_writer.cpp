@@ -35,11 +35,13 @@
 // to_layout and scatter_rows write (the QDQ'd values are exact in bf16).
 //
 // V41_SAC_XROWS defined (V41_SK_ATTN=...,xrows): compile_time_args go on
-// with [cb_xr, W, C, TensorAccessorArgs(window, compressed, out)...] and the runtime args with [has_row, u, window,
+// with [cb_xr, W, C, TensorAccessorArgs(window, compressed, out)..., XP] and the runtime args with [has_row, u, window,
 // compressed, out addresses, base, stride, users] after the kvw ones. A core with a row (one with no projection column)
 // writes, at the start, row u of the layer's sparse_sdpa index rows exactly as kernels/index_rows_fused.cpp does:
 //   out[u, j] = window[u, j] (j < W); out[u, W + j] = comp[u, j] == SENTINEL ? SENTINEL : comp[u, j] + base +
 //   min(u, users - 1) * stride (j < C).
+// XP (V41_POOL_SPLIT=...,xrows): j in place of comp[u, j], as
+// index_rows_fused.cpp's POSITIONAL (the staged rows' positions).
 
 #include <cstdint>
 
@@ -97,6 +99,8 @@ void kernel_main() {
         constexpr auto win_args = TensorAccessorArgs<XOFF + 3>();
         constexpr auto cmp_args = TensorAccessorArgs<win_args.next_compile_time_args_offset()>();
         constexpr auto xro_args = TensorAccessorArgs<cmp_args.next_compile_time_args_offset()>();
+        // V41_POOL_SPLIT=...,xrows: index_rows_fused.cpp's POSITIONAL
+        constexpr uint32_t XP = get_compile_time_arg_val(xro_args.next_compile_time_args_offset());
         static_assert((XW * 4) % 64 == 0, "the compressed part starts 64-byte aligned in L1");
         const uint32_t xa = UNITS + n_q + (KVW ? 8 : 0);
         if (get_arg_val<uint32_t>(xa) != 0) {
@@ -116,7 +120,7 @@ void kernel_main() {
             const uint32_t off = base + (u < users ? u : users - 1) * stride;
             for (uint32_t j = XW; j < XW + XC; ++j) {
                 const uint32_t v = row[j];
-                row[j] = v == SENTINEL ? SENTINEL : v + off;
+                row[j] = v == SENTINEL ? SENTINEL : (XP ? j - XW : v) + off;
             }
             noc_async_write(row_l1, xro.get_noc_addr(u, 0), (XW + XC) * 4);
             noc_async_write_barrier();

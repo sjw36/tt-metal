@@ -62,7 +62,17 @@ from models.demos.deepseek_v3_d_p.tt.v41.moe import TtV41Moe
 from models.demos.deepseek_v3_d_p.tt.v41.moe_c1 import _SENTINEL as C1_ONEHOT_SENTINEL
 from models.demos.deepseek_v3_d_p.tt.v41.moe_c1 import C1Moe
 from models.demos.deepseek_v3_d_p.tt.v41.pool import RING, V41DecodePool, pool_index_format, scatter_rows, to_bfp8_rows
-from models.demos.deepseek_v3_d_p.tt.v41.pool_split import NoMasks, say_once, stage_rows  # V41_POOL_SPLIT
+from models.demos.deepseek_v3_d_p.tt.v41.pool_split import (  # V41_POOL_SPLIT
+    OWNQ,
+    XROWS as PS_XROWS,
+    NoMasks,
+    ps_check,
+    ps_checking,
+    say_once,
+    stage_rows,
+)
+
+_PS_OWNQ_SEEN: set = set()  # V41_POOL_SPLIT=...,ownq, said once a source
 from models.demos.deepseek_v3_d_p.tt.v41.pool import copy_pages  # V41_POOL_SPLIT=kv's staging copy
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_post
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_check
@@ -1458,14 +1468,23 @@ class TtV41BatchDecoder(TtV41Decoder):
             and INDEX_ROWS == "fused"
             and selection.get("topk") is not None
             # V41_POOL_SPLIT=kv: the rows point at the staging region _index_rows fills, not at the
-            # pool's unsplit compressed rows, so the plain layer's rows are _index_rows' (no xrows)
-            and not pool.kv_split
+            # pool's unsplit compressed rows, so the plain layer's rows are _index_rows' (no xrows), unless
+            # V41_POOL_SPLIT=...,xrows: SkQKV writes the staged positions as _index_rows' pos
+            # form does (fused_index_rows(..., positional=True)), and the staging still runs before the attention
+            and (not pool.kv_split or PS_XROWS)
         ):
             # V41_SK_ATTN=...,xrows: a plain layer's selection is an earlier
             # layer's, ready before SkQKV starts, so SkQKV's idle writers write the index rows in place of
             # fused_index_rows' program (the same moves; tt/v41/sk_attn.py, kernels/sk_qkv_writer.cpp)
             window, src_x = pool.window_rows(layer), cfg.kv_source(layer)
-            if _fusable(layer, window, selection["topk"]):
+            if pool.kv_split and _fusable(layer, window, selection["topk"]):
+                assert INDEX_ROWS == "fused", "V41_POOL_SPLIT=xrows: fused index rows"
+                xrows = dict(
+                    window=window, compressed=selection["topk"], base=pool.staging_row(src_x),
+                    stride=pool.topk, users=pool.users, positional=True,
+                )
+                say_once(f"xrows{layer}", f"xrows layer {layer}: SkQKV writes the staged positions (source {src_x})")
+            elif _fusable(layer, window, selection["topk"]):
                 xrows = dict(
                     window=window, compressed=selection["topk"], base=pool.comp_row(src_x),
                     stride=pool.slots[src_x].rows, users=pool.users,
@@ -1491,9 +1510,14 @@ class TtV41BatchDecoder(TtV41Decoder):
             if xrows is not None:
                 xr_rows = outs[3]
                 if sac_checking("xrows", layer):
-                    ref = fused_index_rows(
-                        xrows["window"], xrows["compressed"], xrows["base"], xrows["stride"], xrows["users"]
-                    )
+                    if pool.kv_split:
+                        # V41_POOL_SPLIT=...,xrows: the reference is _index_rows' own (which also stages, as the
+                        # step does below; the staging is cached for the selection)
+                        ref = self._index_rows(layer, xrows["compressed"], attn.ccl)
+                    else:
+                        ref = fused_index_rows(
+                            xrows["window"], xrows["compressed"], xrows["base"], xrows["stride"], xrows["users"]
+                        )
                     sac_check("xrows", layer, xr_rows, ref)
                     ttnn.deallocate(ref)
         else:
@@ -1587,6 +1611,8 @@ class TtV41BatchDecoder(TtV41Decoder):
         if xr_rows is not None:
             assert compressed is selection["topk"], layer  # a plain layer: the selection SkQKV's rows were made from
             rows = xr_rows
+            if pool.kv_split:  # V41_POOL_SPLIT=...,xrows: the rows the positions point at, staged before the attention
+                self._kv_stage(self.config.kv_source(layer), compressed, attn.ccl)
         else:
             rows = self._index_rows(layer, compressed, attn.ccl)
 
@@ -1778,7 +1804,7 @@ class TtV41BatchDecoder(TtV41Decoder):
         split = self.pool.split
         if split is None:
             return topk, published
-        out = split.gather_topk(topk, indexer.ccl, self.pad_topk)
+        out = split.gather_topk(topk, indexer.ccl, self.pad_topk, site=source)
         ttnn.deallocate(topk)
         return out, published
 
@@ -1875,6 +1901,10 @@ class TtV41BatchDecoder(TtV41Decoder):
             rows_cand = rows_sq = rows_sq20 = False
         rows = rows_cand or rows_sq or rows_sq20
         q_rm_b = w_rm_b = None
+        # V41_POOL_SPLIT=...,ownq: bq's writer and w0's pick write the column's
+        # own rows, in place of own_query below (both or neither: V41_IXL_CHECK's emptied reference takes neither)
+        own = (split.local_users, split.tp) if split is not None and OWNQ else None
+        q_owned = w_owned = False
         q = ttnn.linear(fp8_qdq(qr), indexer.wq_b, compute_kernel_config=indexer.compute_kernel_config)
         if "bq" in _ik.IXL and _ik.q_b_ok(q, cos, sin, indexer.heads, indexer.rope.rope_dim):
             # V41_IXL=bq: heads, RoPE, FP4 QDQ (and q_rows on the sq and cand paths) as one program
@@ -1884,10 +1914,13 @@ class TtV41BatchDecoder(TtV41Decoder):
             ql = q
             if rows:
                 q_rm_b, q = indexer.q_b(ql, cos, sin, users=self.users), None
+            elif own is not None:
+                q, q_owned = indexer.q_b(ql, cos, sin, own=own), True
+                ql_own = ql
             else:
                 q = indexer.q_b(ql, cos, sin)
             site = f"{source}-{'rows' if rows else 'tiles'}"
-            if _ik.ixf_checking("bq", site):
+            if not q_owned and _ik.ixf_checking("bq", site):
                 ref, _, _ = ttnn.experimental.nlp_create_qkv_heads(
                     ql, num_heads=indexer.heads, num_kv_heads=0, transpose_k_heads=False
                 )
@@ -1902,6 +1935,8 @@ class TtV41BatchDecoder(TtV41Decoder):
             if "w0" in _ik.IXL and rows:
                 # V41_IXL=w0: the pick writes the row-major weights the sq and cand paths read
                 w_rm_b, w = indexer.w_all_reduce(ttnn.linear(x, indexer.weights_proj), rm=True), None
+            elif own is not None and "w0" in _ik.IXL:
+                w, w_owned = indexer.w_all_reduce(ttnn.linear(x, indexer.weights_proj), own=own), True
             else:
                 w = indexer.w_all_reduce(ttnn.linear(x, indexer.weights_proj))
         else:
@@ -1912,7 +1947,23 @@ class TtV41BatchDecoder(TtV41Decoder):
             # every program below on the column's users' rows (row j user j * tp + c), its own keys and pins;
             # _index_body gathers the selections over the columns
             say_once(f"index{source}", f"index source {source}: {split.local_users} of {self.users} users a column")
-            q, w = split.own_query(q, w)
+            assert q_owned == w_owned, "V41_POOL_SPLIT=ownq: the query and the weights both owned or neither"
+            if q_owned:
+                if source not in _PS_OWNQ_SEEN:
+                    _PS_OWNQ_SEEN.add(source)
+                    print(f"V41_POOL_SPLIT ownq source {source}: bq and w0 write the column's own rows")
+                if ps_checking("ownq", source):
+                    # the adapter path: the unowned query and weights, then own_query
+                    q_ref, w_ref = split.own_query(
+                        indexer.q_b(ql_own, cos, sin),
+                        indexer.w_all_reduce(ttnn.linear(x, indexer.weights_proj)),
+                    )
+                    ps_check("ownq", f"{source}-q", q, q_ref)
+                    ps_check("ownq", f"{source}-w", w, w_ref)
+                    ttnn.deallocate(q_ref)
+                    ttnn.deallocate(w_ref)
+            else:
+                q, w = split.own_query(q, w)
             pins = DecodePins(split.own_pins(pins.newest))
             masks = NoMasks()
         config = ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=min(256, cap + 32), head_group_size=0)
@@ -2215,6 +2266,19 @@ class TtV41BatchDecoder(TtV41Decoder):
             topk, published = indexer.select_split(score, pin_u, cap + 32, cfg.INDEX_TOPK, candidates)
         return c1_place(topk, self.inputs["c1put"]), published
 
+    def _kv_stage(self, src: int, compressed, ccl):
+        """``V41_POOL_SPLIT=index,kv``: the selection ``compressed``'s rows of source ``src`` staged, once a selection
+        (the last staged selection a source kept with its positions; a new selection object stages again) ->
+        ``(compressed, positions or None)``."""
+        staged = getattr(self, "_kv_staged", None)
+        if staged is None:
+            staged = self._kv_staged = {}
+        hit = staged.get(src)
+        if hit is None or hit[0] is not compressed:
+            say_once(f"kv{src}", f"kv source {src}: the selection's rows staged from the owner columns")
+            hit = staged[src] = (compressed, stage_rows(self.pool, src, compressed, ccl, copy_pages))
+        return hit
+
     def _index_rows(self, layer: int, compressed, ccl=None):
         """``sparse_sdpa`` index rows ``[1, 1, ROWS, K]`` uint32 row-major: the layer's window ring, then the selected
         compressed rows of each row's user (offset to its slot) with their sentinel tail."""
@@ -2227,13 +2291,7 @@ class TtV41BatchDecoder(TtV41Decoder):
             # V41_POOL_SPLIT=index,kv: the selection's rows staged once a step and source
             # (pool_split.stage_rows), the index rows pointing into the staging region
             assert INDEX_ROWS == "fused" and _fusable(layer, window, compressed), "V41_POOL_SPLIT=kv: fused index rows"
-            staged = getattr(self, "_kv_staged", None)
-            if staged is None:
-                staged = self._kv_staged = {}
-            hit = staged.get(src)
-            if hit is None or hit[0] is not compressed:
-                say_once(f"kv{src}", f"kv source {src}: the selection's rows staged from the owner columns")
-                hit = staged[src] = (compressed, stage_rows(pool, src, compressed, ccl, copy_pages))
+            hit = self._kv_stage(src, compressed, ccl)
             if hit[1] is None:  # V41_POOL_SPLIT=...,pos: the positions in the one program
                 return fused_index_rows(window, compressed, pool.staging_row(src), pool.topk, pool.users, positional=True)
             return fused_index_rows(window, hit[1], pool.staging_row(src), pool.topk, pool.users)
