@@ -496,7 +496,8 @@ class V41DecodePool:
         assert self.index_format in ("bf16", "bfp8"), self.index_format
         assert self.index_format == "bf16" or not parking, "bfp8 index keys: no parking"
         # V41_POOL_SPLIT=index (tt/v41/pool_split.py): the index keys and
-        # pages split by user over the TP columns, column u % tp holding slot u at local slot u // tp; bfp8 keys only
+        # pages split by user over the TP columns, column u % tp holding slot u at local slot u // tp; bf16 or bfp8 keys
+        # (bf16: the baseline's keys; no parking, the restore is not split)
         self.split = SplitOwners(mesh_device, users_per_rank, ROWS) if "index" in POOL_SPLIT else None
         key_users = users_per_rank if self.split is None else self.split.local_users
         # V41_POOL_DEAD=drop: no tiled index keys for a source no index
@@ -519,10 +520,10 @@ class V41DecodePool:
                     self.dead.add(src)
             print(f"V41_POOL_DEAD drop: no tiled index keys for sources {sorted(self.dead)} (layers {self.layers[0]}..{self.layers[-1]})")
         if self.split is not None:
-            assert self.index_format == "bfp8", "V41_POOL_SPLIT=index: bfp8 index keys only"
+            assert not parking, "V41_POOL_SPLIT=index: no parking (the restore reads the replicated keys)"
             print(
-                f"V41_POOL_SPLIT index: {key_users} of {users_per_rank} slots' index keys a column (slot u on column "
-                f"u % {self.tp})"
+                f"V41_POOL_SPLIT index: {key_users} of {users_per_rank} slots' {self.index_format} index keys a column "
+                f"(slot u on column u % {self.tp})"
             )
         for src, slot in self.slots.items():
             fmt = kv_format if src >= 0 else MlaKvCacheFormat.BF16_RM
@@ -563,9 +564,11 @@ class V41DecodePool:
                         self.index_k_blocks[src] = zeros([1, rows // BLOCK_ROWS, 32, 32])
                     assert all(t.dtype == ttnn.bfloat8_b for t in (*self.index_k.values(), *self.index_k_blocks.values()))
                 else:
-                    assert not self.dead, "V41_POOL_DEAD=drop: bfp8 index keys only"
-                    tiled = replicated_zeros(mesh_device, rows, idim, ttnn.bfloat16, ttnn.TILE_LAYOUT)
-                    self.index_k[src] = ttnn.reshape(tiled, (users_per_rank, 1, slot.cap + 32, idim))
+                    # bf16 keys: the split's key_users slots, and V41_POOL_DEAD's
+                    # dropped stores not allocated, as in the bfp8 branch above
+                    if src not in self.dead:
+                        tiled = replicated_zeros(mesh_device, rows, idim, ttnn.bfloat16, ttnn.TILE_LAYOUT)
+                        self.index_k[src] = ttnn.reshape(tiled, (key_users, 1, slot.cap + 32, idim))
                     if src == config.CANDIDATE_SOURCE_LAYER:
                         self.index_k_blocks[src] = replicated_zeros(
                             mesh_device, rows // BLOCK_ROWS, BLOCK_ROWS * idim, ttnn.bfloat16
@@ -706,10 +709,14 @@ class V41DecodePool:
         return self._offsets[source]
 
     # --- joining ----------------------------------------------------------------------------------------------
-    def write_index_keys(self, source: int, keys, idx, dst_base: int = 0, stride: int = 0, rows: int | None = None):
+    def write_index_keys(
+        self, source: int, keys, idx, dst_base: int = 0, stride: int = 0, rows: int | None = None, owned: bool = False
+    ):
         """``scatter_rows`` of row-major index keys into every representation of ``source``'s pool (the tiled slots,
         and the block pages of the candidate source): logical row ``dst_base + i * stride + idx[i]``. In a bfp8 pool the
-        keys (bf16, at most a step's tile of them) are encoded once and written by ``scatter_bfp8_keys``."""
+        keys (bf16, at most a step's tile of them) are encoded once and written by ``scatter_bfp8_keys``. Under
+        V41_POOL_SPLIT=index a step's write (row i user i's) goes to user i's owner column's local slot; ``owned``: ``idx``
+        is already per chip (the join's keys index, the sentinel off the owner) and ``dst_base`` the local slot's."""
         if self.index_format == "bfp8":
             assert keys.shape[2] <= 64, ("bfp8 index keys: the step's rows; a join copies pages", tuple(keys.shape))
             own = None
@@ -729,9 +736,18 @@ class V41DecodePool:
             if own is not None:
                 ttnn.deallocate(own)
             return
-        scatter_rows(keys, self.index_k[source], idx, dst_base=dst_base, stride=stride, rows=rows)
+        own = None
+        if self.split is not None and not owned:
+            # V41_POOL_SPLIT=index on bf16 keys: as the bfp8 branch above
+            assert dst_base == 0, dst_base
+            own = idx = self.split.own_writes(idx, stride)
+            stride = 0
+        if source in self.index_k:  # V41_POOL_DEAD=drop: a dropped store is not written
+            scatter_rows(keys, self.index_k[source], idx, dst_base=dst_base, stride=stride, rows=rows)
         if source in self.index_k_blocks:
             scatter_rows(keys, self.index_k_blocks[source], idx, dst_base=dst_base, stride=stride, rows=rows)
+        if own is not None:
+            ttnn.deallocate(own)
 
     def join_inputs(self, slot: int, state: V41PrefillState, width: int | None = None) -> dict:
         """The host index tensors of ``join``: per rank (the slot's rank gets the rows, the others the sentinel)
@@ -820,7 +836,10 @@ class V41DecodePool:
             elif self.index_format == "bfp8":
                 join_bfp8_keys(state.index_k[src], self.index_k.get(src), self.index_k_blocks.get(src), kcomp, ku, cap, n)
             else:
-                self.write_index_keys(src, state.index_k[src], comp, dst_base=u * (cap + 32), stride=1, rows=n)
+                # bf16 keys: under V41_POOL_SPLIT=index the keys index and the local slot
+                self.write_index_keys(
+                    src, state.index_k[src], kcomp, dst_base=ku * (cap + 32), stride=1, rows=n, owned=self.split is not None
+                )
         carry0 = state.window_carry[self.layers[0]]
         assert carry0.shape[2] // (16 if is_bfp8_rows(carry0) else 1) == RING, tuple(carry0.shape)  # logical rows
         for layer in self.layers:
