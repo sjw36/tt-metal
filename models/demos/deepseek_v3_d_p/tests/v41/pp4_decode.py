@@ -64,6 +64,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.batch_decode import TtV41BatchDecoder
 from models.demos.deepseek_v3_d_p.tt.v41.decode import ROWS
 from models.demos.deepseek_v3_d_p.tt.v41.indexer import CandidateBlocks
 from models.demos.deepseek_v3_d_p.tt.v41 import indexer_kernels as _ik  # V41_IXL
+from models.demos.deepseek_v3_d_p.tt.v41 import engram_kernels as _egf  # V41_ENGRAM_FUSE
 from models.demos.deepseek_v3_d_p.tt.v41.pool import from_bfp8_rows, is_bfp8_rows, to_bfp8_rows
 
 # the source rows a step writes, copied out for the next stage: id(pool.kv[src]) -> (decoder, comp key, buffer)
@@ -528,11 +529,21 @@ class StageDecoder(TtV41BatchDecoder):
         else:
             masks = {ratio: self._mask(ratio) for ratio in self.iota}
         selection = {}
+        engram_kv = {}
         if self.is_first:
             h = model.embedding(self.inputs["token"])
             x = mhc_expand(ttnn.typecast(h, ttnn.float32), self.config.HC_MULT)
             pre = self.pre_mix
         else:
+            if "h" in _egf.FUSE:
+                # V41_ENGRAM_FUSE=h: a later stage's Engram token
+                # halves (rows, QDQ, wkv: the step's inputs only) issued before the carry wait, so they run while the
+                # stage waits for the previous one; the same programs on the same inputs, reordered
+                engram_kv = {
+                    layer: model.engram[layer].kv(self.inputs["engram"][layer])
+                    for layer in model.layers
+                    if layer in model.engram
+                }
             if self.fabric_in is not None:  # V41_PP4_CARRY=fabric: the in-buffers have landed
                 self.fabric_in.wait()
             x = ttnn.clone(self.inb["x"])
@@ -576,7 +587,7 @@ class StageDecoder(TtV41BatchDecoder):
                 if counting:
                     _sk_count_begin()
                 if layer in model.engram:
-                    x = model.engram[layer](x, self.inputs["engram"][layer])
+                    x = model.engram[layer](x, self.inputs["engram"][layer], kv=engram_kv.get(layer))
                 attn_norm, ffn_norm = self.decode_norms.get(layer, (block.attn_norm, block.ffn_norm))
                 if "norm" in bd.SK_MHC:  # V41_SK_MHC=...,norm hook here too
                     block.residual._sk_norms = (attn_norm, ffn_norm)

@@ -45,6 +45,7 @@ from models.demos.deepseek_v3_d_p.reference.deepseek_v41.engram import (
     build_compressed_token_map,
     compute_hash_multipliers,
 )
+from models.demos.deepseek_v3_d_p.tt.v41 import engram_kernels as egf
 from models.demos.deepseek_v3_d_p.tt.v41.ccl import V41Collectives
 from models.demos.deepseek_v3_d_p.tt.v41.qdq import fp8_qdq
 
@@ -446,6 +447,22 @@ class TtV41Engram(LightweightModule):
         )
         self.scale_expand = _scale_expand(mesh_device, self.head_dim)
         self.b1c_rows = engram_b1c_rows()
+        # V41_ENGRAM_FUSE=t: the fused stream half reads qk_weight
+        # broadcast to the decode tile's 32 rows (a copy, built once)
+        self.qk_rows = None
+        if "t" in egf.FUSE:
+            self.qk_rows = ttnn.from_torch(
+                qk.expand(1, 1, 32, -1).contiguous(),
+                device=mesh_device,
+                dtype=ttnn.float32,
+                layout=ttnn.TILE_LAYOUT,
+                mesh_mapper=tp_cols,
+            )
+        if egf.FUSE:
+            logger.info(
+                f"TtV41Engram layer {layer}: V41_ENGRAM_FUSE={','.join(sorted(egf.FUSE))} at "
+                f"decode size, check {egf.FUSE_CHECK}"
+            )
         if self.b1c_rows:
             logger.info(
                 f"TtV41Engram layer {layer}: B1+C (the stats as one stacked sum, the tail on dim 1) at up to "
@@ -580,9 +597,28 @@ class TtV41Engram(LightweightModule):
         containers = ttnn.typecast(ttnn.to_layout(packed, ttnn.TILE_LAYOUT), ttnn.int32)
         return ttnn.bitwise_and(containers, 0xFF), ttnn.bitwise_right_shift(containers, 8)
 
+    def _rows_fusable(self, inputs: EngramChunkInputs) -> bool:
+        """V41_ENGRAM_FUSE=r applies: a host table and a decode tile (32 token rows a chip after the TP gather)."""
+        return (
+            "r" in egf.FUSE
+            and not isinstance(self.table, TtV41EngramTable)
+            and inputs.lookup.shape[2] * self.tp == 32 * self.n_hash_cols
+            and self.head_dim == 256
+        )
+
     def rows(self, inputs: EngramChunkInputs) -> ttnn.Tensor:
         """The chunk's looked-up rows ``embed(hash_ids).flatten(-2)``: [1, 1, chunk/sp, n_hash_cols * head_dim] bf16,
-        SP-sharded, replicated over TP (bit-identical to ``V41EngramTable.lookup``)."""
+        SP-sharded, replicated over TP (bit-identical to ``V41EngramTable.lookup``). V41_ENGRAM_FUSE=r at decode:
+        the packed rows gathered over TP first, then one program (``engram_kernels.egf_rows``), the same words."""
+        if self._rows_fusable(inputs):
+            out = egf.egf_rows(self.ccl.tp_all_gather(inputs.lookup, dim=2), self.n_hash_cols, self.head_dim)
+            if egf.checking(("rows", self.layer)):
+                egf.egf_check(("rows", self.layer), out, self._rows_record(inputs))
+            return out
+        return self._rows_record(inputs)
+
+    def _rows_record(self, inputs: EngramChunkInputs) -> ttnn.Tensor:
+        """``rows`` as of record (the library chain)."""
         if isinstance(self.table, TtV41EngramTable):
             ids = ttnn.reshape(inputs.lookup, (1, inputs.lookup.shape[-1]))
             gathered = ttnn.embedding(ids, self.table.rows, layout=ttnn.ROW_MAJOR_LAYOUT)
@@ -606,11 +642,32 @@ class TtV41Engram(LightweightModule):
         )  # [1, 1, lookups/sp, hd]
         return ttnn.reshape(values, (1, 1, values.shape[2] // self.n_hash_cols, self.in_features))
 
-    def forward(self, x: ttnn.Tensor, inputs: EngramChunkInputs) -> ttnn.Tensor:
-        """x [1, 1, chunk/sp, hc_mult * hidden/tp] fp32 streams -> the same after the Engram update."""
+    def kv(self, inputs: EngramChunkInputs) -> ttnn.Tensor:
+        """The token half: [1, 1, S, (hc + 1) * local] bf16 like the reference GEMM; HiFi4 + fp32 accumulation (HiFi2:
+        update PCC 0.99985). It reads the chunk's inputs only (V41_ENGRAM_FUSE=h issues it ahead of the carry)."""
+        return ttnn.linear(fp8_qdq(self.rows(inputs)), self.wkv, compute_kernel_config=ENGRAM_COMPUTE_CONFIG)
+
+    def forward(self, x: ttnn.Tensor, inputs: EngramChunkInputs, kv: ttnn.Tensor | None = None) -> ttnn.Tensor:
+        """x [1, 1, chunk/sp, hc_mult * hidden/tp] fp32 streams -> the same after the Engram update. ``kv``: this
+        chunk's ``kv(inputs)`` when the caller issued it already (V41_ENGRAM_FUSE=h)."""
+        kv = self.kv(inputs) if kv is None else kv
+        seq = kv.shape[2]
+        if "t" in egf.FUSE and seq == 32 and seq <= self.b1c_rows and inputs.mask is None:
+            # V41_ENGRAM_FUSE=t: B1+C's tail as two programs around the stats' gather
+            out = self._tail_fused(x, kv)
+            if egf.checking(("tail", self.layer)):
+                egf.egf_check(("tail", self.layer), out, self._tail_record(x, kv, inputs.mask))
+            return out
+        return self._tail_record(x, kv, inputs.mask)
+
+    def _tail_fused(self, x: ttnn.Tensor, kv: ttnn.Tensor) -> ttnn.Tensor:
+        stats = egf.egf_terms_sum(x, kv, self.qk_rows, self.hc)
+        gathered = self.ccl.tp_all_gather(stats, dim=1)
+        return egf.egf_gate_update(gathered, x, kv, self.hc, self.tp, 1.0 / self.dim, self.eps, self.dim**-0.5)
+
+    def _tail_record(self, x: ttnn.Tensor, kv: ttnn.Tensor, mask) -> ttnn.Tensor:
+        """``forward`` from ``kv`` on, as of record."""
         hc, local = self.hc, self.local
-        # [1, 1, S, (hc + 1) * local] bf16 like the reference GEMM; HiFi4 + fp32 accumulation (HiFi2: update PCC 0.99985)
-        kv = ttnn.linear(fp8_qdq(self.rows(inputs)), self.wkv, compute_kernel_config=ENGRAM_COMPUTE_CONFIG)
         seq = kv.shape[2]
         key = ttnn.typecast(ttnn.slice(kv, [0, 0, 0, 0], [1, 1, seq, hc * local]), ttnn.float32)
         value = ttnn.typecast(ttnn.slice(kv, [0, 0, 0, hc * local], [1, 1, seq, (hc + 1) * local]), ttnn.float32)
@@ -619,7 +676,7 @@ class TtV41Engram(LightweightModule):
         weighted = ttnn.multiply(ttnn.multiply(x, self.qk_weight), key)
         terms = [ttnn.multiply(x, x), ttnn.multiply(key, key), weighted]
         if seq <= self.b1c_rows:  # V41_ENGRAM_B1C: decode size takes the stacked tail
-            return self._tail_b1c(x, value, terms, inputs.mask)
+            return self._tail_b1c(x, value, terms, mask)
         stats = [self._sum(self._copy(t, c, local)) for t in terms for c in range(hc)]
         stats = ttnn.concat(stats, dim=-1)
         stats = ttnn.pad(stats, [(0, 0), (0, 0), (0, 0), (0, STAT_WIDTH - 3 * hc)], 0.0)
@@ -638,8 +695,8 @@ class TtV41Engram(LightweightModule):
         dot = ttnn.multiply(ttnn.multiply(dot, rstd), self.dim**-0.5)
         root = ttnn.sqrt(ttnn.maximum(ttnn.abs(dot), GATE_CLAMP))
         gate = ttnn.sigmoid(ttnn.where(ttnn.ltz(dot), ttnn.neg(root), root))  # [1, 1, S, hc]
-        if inputs.mask is not None:
-            gate = ttnn.multiply(gate, inputs.mask)
+        if mask is not None:
+            gate = ttnn.multiply(gate, mask)
         update = ttnn.concat([ttnn.multiply(self._copy(gate, c, 1), value) for c in range(hc)], dim=-1)
         return ttnn.add(x, update)
 
