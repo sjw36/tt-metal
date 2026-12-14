@@ -504,6 +504,8 @@ class TtV41Engram(LightweightModule):
             lookup = self._per_chip(self.table.shard_ids(hash_ids.flatten(), lookups)[:, None], ttnn.uint32)
         else:
             lookup, keep = self._packed_shards(hash_ids, lookups, live_rows)
+            if "r" in egf.FUSE and chunk * self.n_hash_cols * self.tp == 32 * self.n_hash_cols * self.chips:
+                egf.check_scale_codes(keep, self.layer)
         mask = None
         if token_mask is not None:
             full = torch.ones(chunk, 1)

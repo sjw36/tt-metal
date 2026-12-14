@@ -21,6 +21,8 @@ and compare word for word on every chip (``egf_check``, said in the log as ``V41
 import os
 import struct
 
+import torch
+
 import ttnn
 
 _KERNEL_DIR = "models/demos/deepseek_v3_d_p/tt/v41/kernels"
@@ -93,6 +95,26 @@ def _interleaved(t, dtype, layout, what: str, l1: bool = False) -> None:
     memory = t.memory_config()
     assert t.dtype == dtype and t.layout == layout, f"{what}: {t.dtype} {t.layout}, not {dtype} {layout}"
     assert not memory.is_sharded() and (l1 or memory.buffer_type == ttnn.BufferType.DRAM), f"{what}: {memory}"
+
+
+# The e8m0 scale codes at which the code of record's decode (``_decode_packed``) is not the exact product that R
+# computes: codes 1 to 8 (the record's scale is off by about
+# 2^-127 there; R is exact) and 255 (e8m0 NaN: the record gives inf for every value). R is bitwise to the record on
+# every other code; a row carrying one of these raises (check_scale_codes) rather than differ.
+RECORD_INEXACT_SCALES = frozenset([*range(1, 9), 255])
+
+
+def check_scale_codes(packed, layer) -> None:
+    """V41_ENGRAM_FUSE=r: ``packed`` (a decode step's host rows, uint16 [N, 160]) holds no scale code at which R and
+    the code of record differ; raises otherwise. A byte compare over the step's own rows (a few microseconds)."""
+    words = packed[:, 128:132].view(torch.int16).to(torch.int32) & 0xFFFF
+    codes = torch.cat([(words & 0xFF).flatten(), (words >> 8).flatten()])
+    bad = ((codes >= 1) & (codes <= 8)) | (codes == 255)
+    if bool(bad.any()):
+        raise RuntimeError(
+            f"V41_ENGRAM_FUSE=r: Engram layer {layer} looked up a row with e8m0 scale code(s) "
+            f"{sorted(set(codes[bad].tolist()))}, where R is not the code of record's word; run without r"
+        )
 
 
 def stream_ok(x) -> bool:

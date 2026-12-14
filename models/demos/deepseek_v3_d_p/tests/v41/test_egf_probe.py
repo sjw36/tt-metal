@@ -7,7 +7,7 @@ A probe: nothing here is on the served path.
 
 * (a) R on every (e4m3, e8m0) code pair: the chunk's first 256 lookups have all 8 scales equal to their row number and
   the values 0..255; the rest random bytes. ``rows()`` fused against ``_rows_record`` word for word; every differing
-  element named by its codes and classed by whether the record's result is a normal bf16 (field 1..254).
+  element named by its codes and classed by whether its scale code is in R's domain (all but egf.RECORD_INEXACT_SCALES).
 * (b) R on real rows: ``STEPS`` decode steps a layer of random tokens through the real hash, ``USERS`` live users a
   rank, layers 1 and 14 (their real tables, mapped). Bar: 0 words.
 * (c) T: ``_tail_fused`` against ``_tail_record`` word for word: real kv (from (b)) and random x; random kv; x and kv
@@ -85,14 +85,13 @@ def codes(packed: torch.Tensor, cols: int, sp: int, tp: int):
     return out
 
 
-def normal_field(v: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
-    """Whether the record's result for codes (v, s) is a zero or a normal bf16 (what R is bound to reproduce)."""
-    mag = v & 0x7F
-    e, m = mag >> 3, mag & 7
-    p = torch.where(m >= 4, 2, torch.where(m >= 2, 1, 0))
-    field = torch.where(e > 0, e + s - 7, p + s - 9)
-    zero = (mag == 0) | (s == 0)
-    return zero | ((field >= 1) & (field <= 254))
+def in_domain(v: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    """The codes R is bound to reproduce the record on: every scale code but ``egf.RECORD_INEXACT_SCALES`` (there
+    the record's decode is not the exact product, and R raises on such a row)."""
+    bad = torch.zeros_like(s, dtype=torch.bool)
+    for code in egf.RECORD_INEXACT_SCALES:
+        bad |= s == code
+    return ~bad
 
 
 def host_inputs(m: TtV41Engram, packed: torch.Tensor, mesh) -> EngramChunkInputs:
@@ -165,15 +164,15 @@ def _run(mesh, result: dict) -> None:
         for (v, s), a, b in zip(codes(packed, cols, sp, tp), per_chip(new), per_chip(ref)):
             d = a.view(ROWS, -1) != b.view(ROWS, -1)
             diffs.append(int(d.sum()))
-            normal_diffs += int((d & normal_field(v, s)).sum())
+            normal_diffs += int((d & in_domain(v, s)).sum())
             aw, bw = a.view(ROWS, -1).to(torch.int64) & 0xFFFF, b.view(ROWS, -1).to(torch.int64) & 0xFFFF
             for vv, ss, nn, aa, bb in zip(
-                v[d].tolist(), s[d].tolist(), normal_field(v, s)[d].tolist(), aw[d].tolist(), bw[d].tolist()
+                v[d].tolist(), s[d].tolist(), in_domain(v, s)[d].tolist(), aw[d].tolist(), bw[d].tolist()
             ):
                 listed.setdefault((vv, ss), [aa, bb, nn])
         res["a"] = {
             "words_per_chip": diffs,
-            "normal_domain_words": normal_diffs,
+            "in_domain_words": normal_diffs,
             "differing_pairs": len(listed),
             "differing_scales": sorted({s for _, s in listed}),
             "differing_values": sorted({v for v, _ in listed}),
@@ -182,13 +181,14 @@ def _run(mesh, result: dict) -> None:
             "pairs": [[v, s, *listed[(v, s)]] for v, s in sorted(listed)],
         }
         # the scale codes the layer's table holds (what R can meet in service)
-        held = m.table.table.rows[:, 128:132].view(torch.int16).to(torch.int64) & 0xFFFF
+        held = getattr(m.table, "table", m.table).rows[:, 128:132].view(torch.int16).to(torch.int64) & 0xFFFF
         held = torch.bincount(torch.cat([(held & 0xFF).flatten(), (held >> 8).flatten()]), minlength=256)
         res["table_scale_codes"] = {int(k): int(held[k]) for k in torch.nonzero(held).flatten().tolist()}
+        verdict[f"L{layer} table"] = not set(res["table_scale_codes"]) & egf.RECORD_INEXACT_SCALES
         logger.info(f"EGF L{layer} table scale codes {res['table_scale_codes']}")
-        verdict[f"L{layer} a normal"] = normal_diffs == 0
+        verdict[f"L{layer} a in domain"] = normal_diffs == 0
         logger.info(
-            f"EGF L{layer} (a): {res['a']['words_per_chip']} words; normal domain {normal_diffs}; "
+            f"EGF L{layer} (a): {res['a']['words_per_chip']} words; in domain {normal_diffs}; "
             f"{len(listed)} pairs, scales {res['a']['differing_scales'][:40]}"
         )
 
