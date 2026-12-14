@@ -1824,7 +1824,9 @@ class TtV41BatchDecoder(TtV41Decoder):
         # predicates are the paths' own conditions below without the query's (the composite's query is always a tiled
         # bf16 interleaved tensor); with neither word they are not read and the code is the code of record.
         rows_cand = rows_sq = False
-        if "bq" in _ik.IXL or "w0" in _ik.IXL:
+        # V41_POOL_SPLIT=index: the predicates are not read under the split (the column holds its own
+        # users' candidates alone, and the split takes the tiled query: see below)
+        if split is None and ("bq" in _ik.IXL or "w0" in _ik.IXL):
             rows_cand = (
                 "cand" in _ik.IXL
                 and CANDIDATE_BATCH
@@ -1842,6 +1844,7 @@ class TtV41BatchDecoder(TtV41Decoder):
                 and not in_blocks
                 and not indexer.is_candidate_source
                 and not indexer.uses_candidates
+                and k is not None  # V41_POOL_DEAD=drop: a dropped store takes no dense path
                 and k.layout == ttnn.TILE_LAYOUT
                 and (k.dtype == ttnn.bfloat16 or ("sq8" in _ik.IXL and k.dtype == ttnn.bfloat8_b))
             )
@@ -1979,17 +1982,17 @@ class TtV41BatchDecoder(TtV41Decoder):
                 # own query, its key tiles past the pin unwritten), read by the same selection
                 if source not in _IXF_SQ20_SEEN:
                     _IXF_SQ20_SEEN.add(source)
-                    print(f"V41_IXL sq20 source {source}: {self.users} users' one-row scores (sq_scores)")
-                q_rm = _ik.q_rows(q, self.users) if q_rm_b is None else q_rm_b
+                    print(f"V41_IXL sq20 source {source}: {users} users' one-row scores (sq_scores)")
+                q_rm = _ik.q_rows(q, users) if q_rm_b is None else q_rm_b
                 w_rm = ttnn.to_layout(w, ttnn.ROW_MAJOR_LAYOUT) if w_rm_b is None else w_rm_b
                 if "lm" in _ik.IXL:
                     # V41_IXL=lm: the superblock maxima by the same program
-                    shared, sb_max = _ik.sq_scores(q_rm, w_rm, k, pins.newest, self.users, maxima=True)
+                    shared, sb_max = _ik.sq_scores(q_rm, w_rm, k, pins.newest, users, maxima=True)
                 else:
-                    shared = _ik.sq_scores(q_rm, w_rm, k, pins.newest, self.users)
+                    shared = _ik.sq_scores(q_rm, w_rm, k, pins.newest, users)
                 ttnn.deallocate(q_rm)
                 ttnn.deallocate(w_rm)
-                scores = [shared] * self.users
+                scores = [shared] * users
             elif (
                 "row" in _ik.IXL and bound and score_bound and "imask" in SK_ATTN and "irows" in SK_ATTN
                 and _ska_rr_ok(q, k, {"b": 1})
