@@ -652,7 +652,7 @@ class TtV41Engram(LightweightModule):
         chunk's ``kv(inputs)`` when the caller issued it already (V41_ENGRAM_FUSE=h)."""
         kv = self.kv(inputs) if kv is None else kv
         seq = kv.shape[2]
-        if "t" in egf.FUSE and seq == 32 and seq <= self.b1c_rows and inputs.mask is None:
+        if "t" in egf.FUSE and seq == 32 and seq <= self.b1c_rows and inputs.mask is None and egf.stream_ok(x):
             # V41_ENGRAM_FUSE=t: B1+C's tail as two programs around the stats' gather
             out = self._tail_fused(x, kv)
             if egf.checking(("tail", self.layer)):

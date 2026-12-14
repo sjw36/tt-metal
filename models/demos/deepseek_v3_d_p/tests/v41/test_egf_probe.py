@@ -166,8 +166,11 @@ def _run(mesh, result: dict) -> None:
             d = a.view(ROWS, -1) != b.view(ROWS, -1)
             diffs.append(int(d.sum()))
             normal_diffs += int((d & normal_field(v, s)).sum())
-            for vv, ss, nn in zip(v[d].tolist(), s[d].tolist(), (~normal_field(v, s))[d].tolist()):
-                listed.setdefault((vv, ss), nn)
+            aw, bw = a.view(ROWS, -1).to(torch.int64) & 0xFFFF, b.view(ROWS, -1).to(torch.int64) & 0xFFFF
+            for vv, ss, nn, aa, bb in zip(
+                v[d].tolist(), s[d].tolist(), normal_field(v, s)[d].tolist(), aw[d].tolist(), bw[d].tolist()
+            ):
+                listed.setdefault((vv, ss), [aa, bb, nn])
         res["a"] = {
             "words_per_chip": diffs,
             "normal_domain_words": normal_diffs,
@@ -175,7 +178,14 @@ def _run(mesh, result: dict) -> None:
             "differing_scales": sorted({s for _, s in listed}),
             "differing_values": sorted({v for v, _ in listed}),
             "sample": [[v, s] for v, s in sorted(listed)[:64]],
+            # every differing pair, [value code, scale code, fused word, record word, normal?]
+            "pairs": [[v, s, *listed[(v, s)]] for v, s in sorted(listed)],
         }
+        # the scale codes the layer's table holds (what R can meet in service)
+        held = m.table.table.rows[:, 128:132].view(torch.int16).to(torch.int64) & 0xFFFF
+        held = torch.bincount(torch.cat([(held & 0xFF).flatten(), (held >> 8).flatten()]), minlength=256)
+        res["table_scale_codes"] = {int(k): int(held[k]) for k in torch.nonzero(held).flatten().tolist()}
+        logger.info(f"EGF L{layer} table scale codes {res['table_scale_codes']}")
         verdict[f"L{layer} a normal"] = normal_diffs == 0
         logger.info(
             f"EGF L{layer} (a): {res['a']['words_per_chip']} words; normal domain {normal_diffs}; "

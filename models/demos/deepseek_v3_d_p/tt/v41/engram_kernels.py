@@ -88,10 +88,17 @@ def _acc(t) -> list:
     return list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
 
 
-def _interleaved(t, dtype, layout, what: str) -> None:
+def _interleaved(t, dtype, layout, what: str, l1: bool = False) -> None:
+    """``t`` is ``dtype`` / ``layout`` and interleaved in DRAM (or, with ``l1``, in DRAM or L1)."""
     memory = t.memory_config()
     assert t.dtype == dtype and t.layout == layout, f"{what}: {t.dtype} {t.layout}, not {dtype} {layout}"
-    assert memory.buffer_type == ttnn.BufferType.DRAM and not memory.is_sharded(), f"{what} must be DRAM-interleaved"
+    assert not memory.is_sharded() and (l1 or memory.buffer_type == ttnn.BufferType.DRAM), f"{what}: {memory}"
+
+
+def stream_ok(x) -> bool:
+    """Whether the fused tail takes this stream tensor: interleaved, in DRAM or L1 (its output goes where x is, as the
+    record's ``ttnn.add(x, update)`` does); a sharded stream keeps the code of record."""
+    return not x.memory_config().is_sharded()
 
 
 def _compute_config(fp32_roles) -> ttnn.ComputeConfigDescriptor:
@@ -141,7 +148,7 @@ def egf_terms_sum(x, kv, qk_rows, hc: int):
     """T, first program: x ``[1, 1, 32, hc * L]`` fp32, kv ``[1, 1, 32, (hc + 1) * L]`` bf16 (TILE, DRAM), qk_rows the
     qk weight broadcast to 32 rows (fp32, x's shape) -> the stacked stats ``[1, 3 * hc, 32, 1]`` fp32 TILE, bit for bit
     ``_tail_b1c``'s ``_sum(concat([_copy(t, c, L) for t in terms for c in range(hc)], dim=1))``."""
-    _interleaved(x, ttnn.float32, ttnn.TILE_LAYOUT, "x")
+    _interleaved(x, ttnn.float32, ttnn.TILE_LAYOUT, "x", l1=True)
     _interleaved(kv, ttnn.bfloat16, ttnn.TILE_LAYOUT, "kv")
     _interleaved(qk_rows, ttnn.float32, ttnn.TILE_LAYOUT, "qk rows")
     assert x.shape[2] == 32 and tuple(qk_rows.shape) == tuple(x.shape), (tuple(x.shape), tuple(qk_rows.shape))
@@ -202,8 +209,9 @@ def egf_gate_update(gathered, x, kv, hc: int, tp: int, inv_dim: float, eps: floa
     assert wt % cores_per_copy == 0, (wt, cores_per_copy)
     per = wt // cores_per_copy
     device = x.device()
+    _interleaved(x, ttnn.float32, ttnn.TILE_LAYOUT, "x", l1=True)
     out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(list(x.shape)), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+        ttnn.Shape(list(x.shape)), ttnn.float32, ttnn.TILE_LAYOUT, device, x.memory_config()
     )
     coords, cores = _cores(device, hc * cores_per_copy)
     bits = [f32_bits(inv_dim), f32_bits(eps), f32_bits(scale)]
