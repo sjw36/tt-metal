@@ -1952,7 +1952,7 @@ class TtV41BatchDecoder(TtV41Decoder):
                 if source not in _PS_OWNQ_SEEN:
                     _PS_OWNQ_SEEN.add(source)
                     print(f"V41_POOL_SPLIT ownq source {source}: bq and w0 write the column's own rows")
-                if ps_checking("ownq", source):
+                if ps_checking("ownq", f"{source}-q"):  # the key ps_check counts (not source)
                     # the adapter path: the unowned query and weights, then own_query
                     q_ref, w_ref = split.own_query(
                         indexer.q_b(ql_own, cos, sin),
