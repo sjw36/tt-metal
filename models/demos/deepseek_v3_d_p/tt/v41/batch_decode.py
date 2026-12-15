@@ -64,6 +64,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.moe_c1 import C1Moe
 from models.demos.deepseek_v3_d_p.tt.v41.pool import RING, V41DecodePool, pool_index_format, scatter_rows, to_bfp8_rows
 from models.demos.deepseek_v3_d_p.tt.v41.pool_split import (  # V41_POOL_SPLIT
     OWNQ,
+    OWNW as PS_OWNW,
     XROWS as PS_XROWS,
     NoMasks,
     ps_check,
@@ -1583,9 +1584,27 @@ class TtV41BatchDecoder(TtV41Decoder):
                 if pool.kv_split:
                     # V41_POOL_SPLIT=kv: user i's row on its owner column's local slot (export_idx: the pp4 harness
                     # exports the step's rows on the step's own index)
-                    own = pool.split.own_writes(idx, pool.slots[src].cap)
-                    scatter_rows(rows, pool.kv[src], own, dst_base=pool.comp_row(src), stride=0, rows=n, export_idx=idx)
-                    ttnn.deallocate(own)
+                    cap = pool.slots[src].cap
+                    if PS_OWNW:
+                        # V41_POOL_SPLIT=...,ownw: scatter_rows keeps the owner's rows itself (own_tp)
+                        say_once("ownw", "ownw: the compressed rows' writes filtered to their owner by scatter_rows")
+                        ref = None
+                        if ps_checking("ownw", src):
+                            ref = ttnn.clone(pool.kv[src])
+                            own = pool.split.own_writes(idx, cap)
+                            scatter_rows(rows, ref, own, dst_base=pool.comp_row(src), stride=0, rows=n, export_idx=idx)
+                            ttnn.deallocate(own)
+                        scatter_rows(
+                            rows, pool.kv[src], idx, dst_base=pool.comp_row(src), stride=cap, rows=n, export_idx=idx,
+                            own_tp=pool.split.tp,
+                        )
+                        if ref is not None:
+                            ps_check("ownw", src, pool.kv[src], ref)
+                            ttnn.deallocate(ref)
+                    else:
+                        own = pool.split.own_writes(idx, cap)
+                        scatter_rows(rows, pool.kv[src], own, dst_base=pool.comp_row(src), stride=0, rows=n, export_idx=idx)
+                        ttnn.deallocate(own)
                 else:
                     scatter_rows(
                         rows, pool.kv[src], idx, dst_base=pool.comp_row(src), stride=pool.slot_rows(layer), rows=n

@@ -10,7 +10,12 @@
 // scatter_rows.cpp's mode 3 (a DRAM read starts 64-byte aligned: the tile's exponent line and the row's mantissas;
 // writes 16-byte aligned). Data movement only.
 //
-// compile_time_args = [cb_scratch, K, TensorAccessorArgs(kv)..., TensorAccessorArgs(sel)..., TensorAccessorArgs(out)...]
+// PACK > 0 (V41_POOL_SPLIT=...,agpg): ``out`` is uint32 tiles of PACK
+// bytes holding the bfp8 pages packed end to end (page q at byte q * 1088 of the tiles' stream): each write goes to its
+// stream position, in two pieces where it crosses a tile (every piece 64-byte aligned, 1,088 being 17 lines).
+//
+// compile_time_args = [cb_scratch, K, TensorAccessorArgs(kv)..., TensorAccessorArgs(sel)..., TensorAccessorArgs(out)...,
+//                      PACK]
 // runtime args      = [kv_addr, sel_addr, out_addr, user, base, first, count]
 
 #include <cstdint>
@@ -32,6 +37,7 @@ void kernel_main() {
     constexpr auto kv_args = TensorAccessorArgs<2>();
     constexpr auto sel_args = TensorAccessorArgs<kv_args.next_compile_time_args_offset()>();
     constexpr auto out_args = TensorAccessorArgs<sel_args.next_compile_time_args_offset()>();
+    constexpr uint32_t PACK = get_compile_time_arg_val(out_args.next_compile_time_args_offset());
     constexpr uint32_t SENTINEL = 0xFFFFFFFFu;
     constexpr uint32_t SEL_BYTES = (K * 4 + 63) & ~63u;
 
@@ -60,8 +66,22 @@ void kernel_main() {
         noc_async_read(kv.get_noc_addr(r / 2, 0), l1, 64);
         noc_async_read(kv.get_noc_addr(r / 2, 64 + (r % 2) * 512), l1 + 64, 512);
         noc_async_read_barrier();
-        noc_async_write(l1 + (r % 2) * 32, out.get_noc_addr(i / 2, (i % 2) * 32), 32);
-        noc_async_write(l1 + 64, out.get_noc_addr(i / 2, 64 + (i % 2) * 512), 512);
+        if constexpr (PACK > 0) {
+            // the stream bytes of page i / 2: the exponent line never crosses a tile, the mantissas may
+            const uint32_t b = (i / 2) * 1088;
+            const uint32_t e = b + (i % 2) * 32;
+            noc_async_write(l1 + (r % 2) * 32, out.get_noc_addr(e / PACK, e % PACK), 32);
+            const uint32_t m = b + 64 + (i % 2) * 512;
+            const uint32_t o = m % PACK;
+            const uint32_t n0 = PACK - o < 512 ? PACK - o : 512;
+            noc_async_write(l1 + 64, out.get_noc_addr(m / PACK, o), n0);
+            if (n0 < 512) {
+                noc_async_write(l1 + 64 + n0, out.get_noc_addr(m / PACK + 1, 0), 512 - n0);
+            }
+        } else {
+            noc_async_write(l1 + (r % 2) * 32, out.get_noc_addr(i / 2, (i % 2) * 32), 32);
+            noc_async_write(l1 + 64, out.get_noc_addr(i / 2, 64 + (i % 2) * 512), 512);
+        }
         b ^= 1;
     }
     noc_async_write_barrier();

@@ -179,7 +179,7 @@ def scatter_bfp8_keys(src, dst, idx, dst_base: int = 0, stride: int = 0, rows: i
     kernel = ttnn.KernelDescriptor(
         kernel_source=_KERNEL,
         core_ranges=cores,
-        compile_time_args=[0, BFP8_TILE_BYTES, mode, BLOCK_ROWS, 4] + accessors,
+        compile_time_args=[0, BFP8_TILE_BYTES, mode, BLOCK_ROWS, 4] + accessors + [0],  # OWN_TP 0
         runtime_args=args,
         config=ttnn.ReaderConfigDescriptor(),
     )
@@ -190,17 +190,25 @@ def scatter_bfp8_keys(src, dst, idx, dst_base: int = 0, stride: int = 0, rows: i
     return ttnn.generic_op([src, idx, dst], ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=cbs))
 
 
-def copy_pages(src, dst, idx, dst_page: int, row0: int, pages_per_group: int, rows_per_group: int):
+def copy_pages(
+    src, dst, idx, dst_page: int, row0: int, pages_per_group: int, rows_per_group: int, src_stream=None, n_pages=None
+):
     """Copy every page ``j`` of ``src`` (bfloat8_b tiles, DRAM-interleaved) to page ``dst_page + j`` of ``dst`` unless
     ``idx[row0 + (j // pages_per_group) * rows_per_group]`` is the sentinel (``kernels/copy_pages.cpp``): the bfp8
     join's whole tiles (``pages_per_group`` 4, ``rows_per_group`` 32) and block pages (1 and 8), skipped on the ranks
-    whose comp index is the sentinel, as ``scatter_rows`` skips rows. In place on ``dst``."""
-    assert src.dtype == dst.dtype == ttnn.bfloat8_b and src.layout == dst.layout == ttnn.TILE_LAYOUT
+    whose comp index is the sentinel, as ``scatter_rows`` skips rows. In place on ``dst``. ``src_stream`` (``(LPC,
+    T)``, V41_POOL_SPLIT=...,agpg): ``src`` is uint32 tiles of 4 KB holding
+    the bfp8 pages packed end to end, ``LPC`` pages a column in ``T`` tiles a column (``pool_split.kv_gather``
+    packed, all-gathered): page j at byte ``(j // LPC) * T * 4096 + (j % LPC) * 1088`` of the tiles' stream;
+    ``n_pages`` the bfp8 pages to copy."""
+    assert dst.dtype == ttnn.bfloat8_b and src.layout == dst.layout == ttnn.TILE_LAYOUT
+    assert src.dtype == (ttnn.uint32 if src_stream else ttnn.bfloat8_b), (src.dtype, src_stream)
     assert idx.dtype == ttnn.uint32 and idx.layout == ttnn.ROW_MAJOR_LAYOUT and idx.shape[2] == 1
-    total = 1
-    for d in src.shape:
-        total *= d
-    n_pages = total // 1024
+    if src_stream is None:
+        total = 1
+        for d in src.shape:
+            total *= d
+        n_pages = total // 1024
     assert n_pages % pages_per_group == 0, (n_pages, pages_per_group)
     groups = n_pages // pages_per_group
     assert row0 + (groups - 1) * rows_per_group < idx.shape[3], (row0, groups, rows_per_group, tuple(idx.shape))
@@ -216,7 +224,9 @@ def copy_pages(src, dst, idx, dst_page: int, row0: int, pages_per_group: int, ro
     kernel = ttnn.KernelDescriptor(
         kernel_source=_COPY_KERNEL,
         core_ranges=cores,
-        compile_time_args=[0, BFP8_TILE_BYTES, pages_per_group, rows_per_group] + accessors,
+        compile_time_args=[0, BFP8_TILE_BYTES, pages_per_group, rows_per_group]
+        + accessors
+        + (list(src_stream) if src_stream else [0, 0]),
         runtime_args=args,
         config=ttnn.ReaderConfigDescriptor(),
     )
@@ -337,6 +347,7 @@ def scatter_rows(
     src_pages: bool = False,
     shuffle: int = 0,
     export_idx=None,
+    own_tp: int = 0,
 ):
     """Copy row ``src_base + i`` of ``src`` to logical row ``dst_base + i * stride + idx[i]`` of ``dst`` for ``i``
     below ``rows`` (default: ``idx``'s length), skipping the rows whose ``idx`` is the sentinel; in place on ``dst``.
@@ -350,7 +361,9 @@ def scatter_rows(
     the baseline's half-tile order to D4-a's regrouped order on its way (``src`` encoded by ``to_bfp8_rows(regroup=
     False)``, ``dst`` regrouped), 2 the reverse; 0 the baseline program (no define). One data-movement op.
     ``export_idx``: unused here (the pp4 harness's export hook reads it: the step's index of a write made through
-    another, V41_POOL_SPLIT=kv)."""
+    another, V41_POOL_SPLIT=kv). ``own_tp`` (V41_POOL_SPLIT=...,ownw): row i
+    written only on mesh column ``i % own_tp``, at ``dst_base + (i // own_tp) * stride + idx[i]`` (``own_writes``'
+    words, without their program); a per-chip column argument."""
     del export_idx
     bfp8 = is_bfp8_rows(dst)
     assert bfp8 == is_bfp8_rows(src), ("bfp8 half-tile rows go to and from bfp8 half-tile rows", src.dtype, dst.dtype)
@@ -384,38 +397,52 @@ def scatter_rows(
     n = idx.shape[3] if rows is None else rows
     assert 0 < n <= idx.shape[3] and src_base + n <= src_rows, (n, tuple(idx.shape), src_base, tuple(src.shape))
     coords, cores = _cores(src.device(), min(n, 64))
-    args = ttnn.RuntimeArgs()
-    for (cx, cy), (first, count) in zip(coords, _split(n, len(coords))):
-        args[cx][cy] = [
-            src.buffer_address(),
-            dst.buffer_address(),
-            idx.buffer_address(),
-            src_base,
-            dst_base,
-            stride,
-            first,
-            count,
-            n,
-        ]
+    assert own_tp == 0 or (shuffle == 0 and int(src.device().shape[1]) == own_tp), (own_tp, shuffle)
     accessors = (
         ttnn.TensorAccessorArgs(src).get_compile_time_args()
         + ttnn.TensorAccessorArgs(dst).get_compile_time_args()
         + ttnn.TensorAccessorArgs(idx).get_compile_time_args()
     )
-    kernel = ttnn.KernelDescriptor(
-        kernel_source=_KERNEL,
-        core_ranges=cores,
-        compile_time_args=[0, row_bytes, mode, BLOCK_ROWS, src_mode] + accessors,
-        runtime_args=args,
-        config=ttnn.ReaderConfigDescriptor(),
-        **({"defines": [("RGP_SHUFFLE", str(shuffle))]} if shuffle else {}),
-    )
+
+    def kernel_for(col):
+        args = ttnn.RuntimeArgs()
+        for (cx, cy), (first, count) in zip(coords, _split(n, len(coords))):
+            args[cx][cy] = [
+                src.buffer_address(),
+                dst.buffer_address(),
+                idx.buffer_address(),
+                src_base,
+                dst_base,
+                stride,
+                first,
+                count,
+                n,
+            ] + ([col] if own_tp else [])
+        return ttnn.KernelDescriptor(
+            kernel_source=_KERNEL,
+            core_ranges=cores,
+            compile_time_args=[0, row_bytes, mode, BLOCK_ROWS, src_mode] + accessors + [own_tp],
+            runtime_args=args,
+            config=ttnn.ReaderConfigDescriptor(),
+            **({"defines": [("RGP_SHUFFLE", str(shuffle))]} if shuffle else {}),
+        )
+
     per_core = max(count for _, count in _split(n, len(coords))) + 16  # a core's index window, line-aligned
     buffers = max((4 if shuffle else 2) * ((row_bytes + 63) // 64 * 64), (BLOCK_ROWS * row_bytes + 63) // 64 * 64 if src_pages else 0)
     scratch = 64 + (per_core * 4 + 63) // 64 * 64 + buffers
     page = ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=scratch)
     cbs = [ttnn.CBDescriptor(total_size=scratch, core_ranges=cores, format_descriptors=[page])]
-    return ttnn.generic_op([src, idx, dst], ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=cbs))
+    if not own_tp:
+        return ttnn.generic_op([src, idx, dst], ttnn.ProgramDescriptor(kernels=[kernel_for(0)], semaphores=[], cbs=cbs))
+    mpd = ttnn.MeshProgramDescriptor()
+    mesh_rows, mesh_cols = tuple(src.device().shape)
+    for r in range(mesh_rows):
+        for c in range(mesh_cols):
+            coord = ttnn.MeshCoordinate(r, c)
+            mpd[ttnn.MeshCoordinateRange(coord, coord)] = ttnn.ProgramDescriptor(
+                kernels=[kernel_for(c)], semaphores=[], cbs=cbs
+            )
+    return ttnn.generic_op([src, idx, dst], mpd)
 
 
 @dataclass(frozen=True)

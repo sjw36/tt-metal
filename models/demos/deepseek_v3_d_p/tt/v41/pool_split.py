@@ -58,8 +58,8 @@ from models.demos.deepseek_v3_d_p.tt.v41 import indexer_kernels as _ik
 from models.demos.deepseek_v3_d_p.tt.v41.indexer_kernels import _cores
 
 POOL_SPLIT = frozenset(p for p in os.environ.get("V41_POOL_SPLIT", "").split(",") if p)
-assert POOL_SPLIT <= {"index", "kv", "pos", "ownq", "gtk", "xrows"}, (
-    f"V41_POOL_SPLIT={sorted(POOL_SPLIT)}: index, kv, pos, ownq, gtk, xrows"
+assert POOL_SPLIT <= {"index", "kv", "pos", "ownq", "gtk", "xrows", "ownw", "agpg", "agwk"}, (
+    f"V41_POOL_SPLIT={sorted(POOL_SPLIT)}: index, kv, pos, ownq, gtk, xrows, ownw, agpg, agwk"
 )
 assert "kv" not in POOL_SPLIT or "index" in POOL_SPLIT, "V41_POOL_SPLIT=kv needs index (the owner selects)"
 assert "pos" not in POOL_SPLIT or "kv" in POOL_SPLIT, "V41_POOL_SPLIT=pos needs kv (it indexes the staged rows)"
@@ -68,6 +68,19 @@ assert "xrows" not in POOL_SPLIT or "pos" in POOL_SPLIT, "V41_POOL_SPLIT=xrows n
 OWNQ = "ownq" in POOL_SPLIT
 GTK = "gtk" in POOL_SPLIT
 XROWS = "xrows" in POOL_SPLIT
+# further recoveries, each needing kv:
+# ownw: the compressed rows' writes filtered to their owner column by scatter_rows itself (pool.scatter_rows own_tp),
+#   in place of own_writes' own_words program;
+# agpg: the staged rows gathered as uint32 tiles of 4 KB (the 1,088-byte bfp8 pages packed end to end per column, the
+#   same bytes in about a quarter of the pages): kv_gather writes the packed stream, copy_pages reads it;
+# agwk: the staging all-gather with num_workers_per_link = V41_POOL_SPLIT_AG_WORKERS (default 4).
+# The TP axis' ring topology and a third link are not offered: per_axis_topology gives Ring only on an axis the fabric
+# wraps (the stage's 2x4 mesh rows do not), and fabric_num_links() is already the Blackhole fabric's 2.
+OWNW = "ownw" in POOL_SPLIT
+AGPG = "agpg" in POOL_SPLIT
+AGWK = "agwk" in POOL_SPLIT
+AG_WORKERS = int(os.environ.get("V41_POOL_SPLIT_AG_WORKERS", "4") or 4)
+assert not (OWNW or AGPG or AGWK) or "kv" in POOL_SPLIT, "V41_POOL_SPLIT=ownw / agpg / agwk need kv"
 PS_CHECK = int(os.environ.get("V41_POOL_SPLIT_CHECK", "0") or 0)
 # V41_POOL_SPLIT_X2=<words> (timing only): each named program of the kv staging
 # and write path issued twice, the first result discarded, to measure its own cost in the stage step by difference
@@ -334,14 +347,31 @@ class NoMasks:
 _GATHER = "models/demos/deepseek_v3_d_p/tt/v41/kernels/kv_gather.cpp"
 
 
-def kv_gather(kv, sel, base_of, k: int):
+_PACK = 4096  # agpg: a uint32 tile's bytes
+_BFP8_PAGE = 1088  # a bfloat8_b tile's bytes (two half-tile rows)
+
+
+def packed_tiles(k: int) -> int:
+    """agpg: the 4 KB uint32 tiles a column's ``k / 2`` packed bfp8 pages fill."""
+    return -(-(k // 2) * _BFP8_PAGE // _PACK)
+
+
+def kv_gather(kv, sel, base_of, k: int, packed: bool = False):
     """``kernels/kv_gather.cpp`` on every chip: column ``c``'s user ``c``'s selected rows (row ``c`` of ``sel``) from
     ``kv`` (its compressed rows from row ``base_of[c]``) -> a new bfp8 half-tile row tensor ``[1, 1, 16 * k, 32]``,
-    row i selection i's row (rows of sentinel selections unwritten)."""
+    row i selection i's row (rows of sentinel selections unwritten). ``packed`` (``agpg``): the same pages packed end
+    to end in a uint32 tile tensor ``[1, 1, 32, 32 * packed_tiles(k)]`` (bfp8 page q at byte ``q * 1088`` of the
+    tiles' stream)."""
     mesh = kv.device()
-    out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape([1, 1, 16 * k, 32]), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
-    )
+    assert k % 2 == 0, k
+    if packed:
+        out = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, 32, 32 * packed_tiles(k)]), ttnn.uint32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+        )
+    else:
+        out = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, 16 * k, 32]), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+        )
     coords, cores = _cores(mesh, 32)
     parts = [(i * k // len(coords), (i + 1) * k // len(coords) - i * k // len(coords)) for i in range(len(coords))]
     accessors = (
@@ -362,7 +392,7 @@ def kv_gather(kv, sel, base_of, k: int):
             kernel = ttnn.KernelDescriptor(
                 kernel_source=_GATHER,
                 core_ranges=cores,
-                compile_time_args=[0, k] + list(accessors),
+                compile_time_args=[0, k] + list(accessors) + [_PACK if packed else 0],
                 runtime_args=args,
                 config=ttnn.ReaderConfigDescriptor(),
             )
@@ -371,28 +401,52 @@ def kv_gather(kv, sel, base_of, k: int):
     return ttnn.generic_op([kv, sel, out], mpd)
 
 
+def _stage(pool, src: int, sel, ccl, copy_pages, kv, packed: bool, workers):
+    """``stage_rows``' three programs into ``kv`` (the source's KV tensor, or under the check its copy)."""
+    split = pool.split
+    k = int(sel.shape[3])
+    base_of = [pool.comp_row(src) + split.local(split.user(c, 0)) * pool.slots[src].cap for c in range(split.tp)]
+    extra = {} if workers is None else {"num_workers_per_link": workers}
+    if X2:
+        say_once("x2", f"X2 {sorted(X2)}: issued twice (timing only)")
+    if "gather" in X2:
+        ttnn.deallocate(kv_gather(kv, sel, base_of, k, packed=packed))
+    mine = kv_gather(kv, sel, base_of, k, packed=packed)
+    if "ag" in X2:
+        ttnn.deallocate(ccl.tp_all_gather(mine, dim=2, **extra))
+    # [1, 1, 16 * tp * K, 32]: column c's user c's rows, c in order (agpg: [1, 1, 32 * tp, 32 * T], the same per column)
+    gathered = ccl.tp_all_gather(mine, dim=2, **extra)
+    ttnn.deallocate(mine)
+    staging = pool.staging_row(src)
+    assert staging % 2 == 0, staging
+    stream = (k // 2, packed_tiles(k)) if packed else None
+    for _ in range(2 if "copy" in X2 else 1):
+        copy_pages(
+            gathered, kv, pool.zero_page(), dst_page=staging // 2, row0=0, pages_per_group=4, rows_per_group=0,
+            src_stream=stream, n_pages=(split.tp * k // 2) if packed else None,
+        )
+    ttnn.deallocate(gathered)
+
+
 def stage_rows(pool, src: int, sel, ccl, copy_pages):
     """``V41_POOL_SPLIT=index,kv``: stage the rows of the tile's selection ``sel`` (``[1, 1, ROWS, K]`` uint32
     row-major, row u user u's, the gathered selection every column holds) of source ``src`` into the KV tensor's
     staging region on every column -> the selection's positions ``[1, 1, ROWS, K]`` uint32 row-major (i where
     selection i is a row, the sentinel where it is not), which ``fused_index_rows`` offsets by ``staging + u * K``."""
-    split, kv = pool.split, pool.kv[src]
+    kv = pool.kv[src]
     k = int(sel.shape[3])
-    base_of = [pool.comp_row(src) + split.local(split.user(c, 0)) * pool.slots[src].cap for c in range(split.tp)]
-    if X2:
-        say_once("x2", f"X2 {sorted(X2)}: issued twice (timing only)")
-    if "gather" in X2:
-        ttnn.deallocate(kv_gather(kv, sel, base_of, k))
-    mine = kv_gather(kv, sel, base_of, k)
-    if "ag" in X2:
-        ttnn.deallocate(ccl.tp_all_gather(mine, dim=2))
-    gathered = ccl.tp_all_gather(mine, dim=2)  # [1, 1, 16 * tp * K, 32]: column c's user c's rows, c in order
-    ttnn.deallocate(mine)
-    staging = pool.staging_row(src)
-    assert staging % 2 == 0, staging
-    for _ in range(2 if "copy" in X2 else 1):
-        copy_pages(gathered, kv, pool.zero_page(), dst_page=staging // 2, row0=0, pages_per_group=4, rows_per_group=0)
-    ttnn.deallocate(gathered)
+    if ps_checking("stage", src) and (AGPG or AGWK):
+        # V41_POOL_SPLIT_CHECK: the baseline staging into a copy of the KV tensor, then the switched one
+        # into the tensor, the two compared whole
+        ref = ttnn.clone(kv)
+        _stage(pool, src, sel, ccl, copy_pages, ref, packed=False, workers=None)
+        _stage(pool, src, sel, ccl, copy_pages, kv, packed=AGPG, workers=AG_WORKERS if AGWK else None)
+        ps_check("stage", src, kv, ref)
+        ttnn.deallocate(ref)
+    else:
+        if AGPG or AGWK:
+            say_once("ag", f"staging all-gather: {'packed 4 KB pages' if AGPG else 'bfp8 pages'}, workers {AG_WORKERS if AGWK else 'default'}")
+        _stage(pool, src, sel, ccl, copy_pages, kv, packed=AGPG, workers=AG_WORKERS if AGWK else None)
     if POSITIONAL:  # V41_POOL_SPLIT=...,pos: the positions are fused_index_rows' (positional=True)
         return None
     comp = ttnn.typecast(ttnn.to_layout(sel, ttnn.TILE_LAYOUT), ttnn.int32)

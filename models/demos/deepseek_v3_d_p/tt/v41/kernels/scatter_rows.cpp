@@ -44,9 +44,14 @@
 // pages of eight rows, and come out of them here). A block-page source is read a whole page at a time (a DRAM
 // read must start 64-byte aligned, and a row inside a page is not), and the rows are written from that L1 page.
 //
+// OWN_TP > 0 (V41_POOL_SPLIT=...,ownw):
+// row i is written only on the chip of mesh column i % OWN_TP (the runtime argument col), to
+// row dst_base + (i / OWN_TP) * stride + idx[i] (the column's local slot i / OWN_TP): pool_split.own_writes' words in
+// place of the index (SRC_MODE 0, 2, 3 only). OWN_TP 0 is the baseline program.
+//
 // compile_time_args = [cb_scratch, ROW_BYTES, DST_MODE, ROWS_PER_PAGE, SRC_MODE, TensorAccessorArgs(src)...,
-//                      TensorAccessorArgs(dst)..., TensorAccessorArgs(idx)...]
-// runtime args      = [src_addr, dst_addr, idx_addr, src_base, dst_base, stride, row_start, row_count, rows]
+//                      TensorAccessorArgs(dst)..., TensorAccessorArgs(idx)..., OWN_TP]
+// runtime args      = [src_addr, dst_addr, idx_addr, src_base, dst_base, stride, row_start, row_count, rows(, col)]
 // (``rows``: the length of idx. Each core reads its own window of the indices, from the 64-byte line holding
 // row_start, so an index of any length fits: a DRAM read must start at an aligned address)
 
@@ -74,6 +79,8 @@ void kernel_main() {
     constexpr auto src_args = TensorAccessorArgs<5>();
     constexpr auto dst_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
     constexpr auto idx_args = TensorAccessorArgs<dst_args.next_compile_time_args_offset()>();
+    constexpr uint32_t OWN_TP = get_compile_time_arg_val(idx_args.next_compile_time_args_offset());
+    static_assert(OWN_TP == 0 || SRC_MODE != 4, "ownw: the row sources only");
     constexpr uint32_t SENTINEL = 0xFFFFFFFFu;
     constexpr uint32_t ROW_L1 = (ROW_BYTES + 63) & ~63u;
     constexpr uint32_t TILES_PER_ROW = ROW_BYTES / 64;  // bf16: 32 columns of 2 bytes per tile
@@ -184,7 +191,13 @@ void kernel_main() {
             continue;
         }
         const uint32_t i = row_start + n;
-        const uint32_t r = dst_base + i * stride + target;
+        uint32_t r = dst_base + i * stride + target;
+        if constexpr (OWN_TP > 0) {
+            if (i % OWN_TP != get_arg_val<uint32_t>(9)) {
+                continue;  // another column's user
+            }
+            r = dst_base + (i / OWN_TP) * stride + target;
+        }
         uint32_t src_l1 = row_l1[buf];
         if constexpr (SRC_MODE == 2) {
             const uint32_t s = src_base + i;

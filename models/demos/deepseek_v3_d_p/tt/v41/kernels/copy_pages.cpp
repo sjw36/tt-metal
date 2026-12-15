@@ -8,8 +8,13 @@
 // slot's rank gets its rows, every other rank the sentinel). ``src`` and ``dst`` DRAM-interleaved tensors of
 // PAGE_BYTES pages (bfloat8_b tiles); ``idx`` one uint32 row-major page. Data movement only.
 //
+// LPC > 0 (V41_POOL_SPLIT=...,agpg):
+// ``src`` is uint32 tiles of 4 KB holding the bfp8 pages packed end to end, LPC pages a column in
+// T tiles a column: page j is read from byte (j / LPC) * T * 4096 + (j % LPC) * PAGE_BYTES of the tiles' stream, in
+// up to two pieces where it crosses a tile (every piece 64-byte aligned: PAGE_BYTES is 17 lines). LPC 0: as before.
+//
 // compile_time_args = [cb_scratch, PAGE_BYTES, PPG, RPG, TensorAccessorArgs(src)..., TensorAccessorArgs(dst)...,
-//                      TensorAccessorArgs(idx)...]
+//                      TensorAccessorArgs(idx)..., LPC, T]
 // runtime args      = [src_addr, dst_addr, idx_addr, dst_page, row0, first, count]
 
 #include <cstdint>
@@ -33,6 +38,9 @@ void kernel_main() {
     constexpr auto src_args = TensorAccessorArgs<4>();
     constexpr auto dst_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
     constexpr auto idx_args = TensorAccessorArgs<dst_args.next_compile_time_args_offset()>();
+    constexpr uint32_t LPC = get_compile_time_arg_val(idx_args.next_compile_time_args_offset());
+    constexpr uint32_t T = get_compile_time_arg_val(idx_args.next_compile_time_args_offset() + 1);
+    constexpr uint32_t PACK = 4096;
     constexpr uint32_t SENTINEL = 0xFFFFFFFFu;
     constexpr uint32_t BATCH = 8 / PPG;  // groups in flight: eight pages of L1
     static_assert(PPG == 1 || PPG == 4);
@@ -64,8 +72,19 @@ void kernel_main() {
                 continue;
             }
             for (uint32_t p = 0; p < PPG; ++p) {
-                noc_async_read(
-                    src.get_noc_addr(g * PPG + p, 0), pages_l1 + (n_live * PPG + p) * PAGE_BYTES, PAGE_BYTES);
+                const uint32_t l1 = pages_l1 + (n_live * PPG + p) * PAGE_BYTES;
+                if constexpr (LPC > 0) {
+                    const uint32_t j = g * PPG + p;
+                    const uint32_t b = (j / LPC) * T * PACK + (j % LPC) * PAGE_BYTES;
+                    const uint32_t o = b % PACK;
+                    const uint32_t n0 = PACK - o < PAGE_BYTES ? PACK - o : PAGE_BYTES;
+                    noc_async_read(src.get_noc_addr(b / PACK, o), l1, n0);
+                    if (n0 < PAGE_BYTES) {
+                        noc_async_read(src.get_noc_addr(b / PACK + 1, 0), l1 + n0, PAGE_BYTES - n0);
+                    }
+                } else {
+                    noc_async_read(src.get_noc_addr(g * PPG + p, 0), l1, PAGE_BYTES);
+                }
             }
             live[n_live++] = g;
         }

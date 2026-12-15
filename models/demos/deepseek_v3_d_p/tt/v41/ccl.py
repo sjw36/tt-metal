@@ -45,9 +45,12 @@ class V41Collectives:
             cluster_axis=TP_AXIS,
         )
 
-    def tp_all_gather(self, t, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG):
+    def tp_all_gather(self, t, dim=3, memory_config=ttnn.DRAM_MEMORY_CONFIG, num_workers_per_link=None):
+        """``num_workers_per_link`` (V41_POOL_SPLIT=...,agwk): passed to
+        all_gather_async when given; unset, the call of record."""
         if self.tp == 1:
             return t
+        extra = {} if num_workers_per_link is None else {"num_workers_per_link": num_workers_per_link}
         return ttnn.experimental.all_gather_async(
             t,
             dim=dim,
@@ -57,6 +60,7 @@ class V41Collectives:
             memory_config=memory_config,
             topology=self.tp_topology,
             cluster_axis=TP_AXIS,
+            **extra,
         )
 
     def tp_all_reduce(self, t):
