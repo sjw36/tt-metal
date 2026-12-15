@@ -198,6 +198,7 @@ class SkQKV:
         if self.dnw:
             _dnw_safe()
             assert not self.qunits[0], "the hub (core 0) reads no wq_b: its gsem_rx word is the exchange's"
+            logger.info(f"V41_DNW: SkQKV dnw={self.dnw} ({'qkv' if self.dnw == 1 else 'qkv.n'}) on mesh {id(mesh_device)}")
         self.timer = None
         if timers:  # the hub's phase timestamps (sk_qkv_reader.cpp), one DRAM page a chip
             import torch
@@ -615,6 +616,7 @@ class SkOut:
         if self.dnw:
             _dnw_safe()
             assert self.hub_index == 0 and not self.bunits[0], "V41_DNW=out: the hub on core 0, with no wo_b unit"
+            logger.info(f"V41_DNW: SkOut dnw=1 (out) on mesh {id(mesh_device)}")
         self.fidelity = fidelity or os.environ.get("V41_SK_FIDELITY", "hifi4")
         math = {"hifi2": ttnn.MathFidelity.HiFi2, "hifi4": ttnn.MathFidelity.HiFi4}[self.fidelity]
         self.compute = ttnn.ComputeConfigDescriptor(math_fidelity=math, fp32_dest_acc_en=True, math_approx_mode=False)
