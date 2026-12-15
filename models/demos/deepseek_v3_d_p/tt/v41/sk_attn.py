@@ -74,6 +74,21 @@ _TILE = 32
 X_TILE, W_TILE, F_TILE = 2048, 1088, 4096  # bf16, bfp8, fp32 tiles
 SENTINEL = 0xFFFFFFFF  # pool.py's: a ring index that writes nothing
 NONE = 0xFFFF
+# V41_DNW: a weight stream read
+# by the writer (NoC 1) instead of the reader (NoC 0), into the same cb_w slots, the hand-off one L1 word (the shared
+# gsem_rx's, used only on the hub, core 0, which reads no such weight). Off when unset; the baseline programs otherwise.
+#   qkv    SkQKV's wq_b on every core's writer, issued at its start
+#   qkv.n  SkQKV's wq_b on the writers of the cores with no projection column; the owners as V41_SK_WQB says
+#   out    SkOut's wo_b on every core's writer, issued at its start; wo_a stays on the reader
+DNW = frozenset(p for p in os.environ.get("V41_DNW", "").split(",") if p)
+assert not DNW - {"qkv", "qkv.n", "out"}, f"V41_DNW: unknown words {sorted(DNW - {'qkv', 'qkv.n', 'out'})}"
+assert not {"qkv", "qkv.n"} <= DNW, "V41_DNW: qkv or qkv.n, not both"
+
+
+def _dnw_safe():
+    """The flag word is gsem_rx's on a non-hub core: only SkOut's and SkQKV's hubs (core 0 standalone) take a peer's
+    increment there. A segment (V41_SK_SEG) may move SkOut's hub, so the words refuse it."""
+    assert not sk_seg.SK_SEG, f"V41_DNW: not with V41_SK_SEG={sorted(sk_seg.SK_SEG)} (the flag word)"
 # kvw's RoPE roundings, "<products>,<sum>": 0 none (the packer's), 1
 # nearest even, 2 truncate, 3 half away (kernels/ska_round.hpp); products 4: rotary_embedding_llama's own HiFi4
 # bf16-DST product, fitted, computed in the SFPU; a kvw dict's "rnd" overrides it (the probe's)
@@ -118,7 +133,8 @@ def sac_check(word: str, site, new, ref):
 
 class SkQKV:
     def __init__(
-        self, wq_a, wkv, wq_b, q_norm, kv_norm, eps: float, mesh_device, tp: int = 4, wqb_late=None, timers=False, fidelity=None
+        self, wq_a, wkv, wq_b, q_norm, kv_norm, eps: float, mesh_device, tp: int = 4, wqb_late=None, timers=False, fidelity=None,
+        dnw=None,
     ):
         for w in (wq_a, wkv, wq_b):
             assert w.dtype == ttnn.bfloat8_b and w.layout == ttnn.TILE_LAYOUT, (w.dtype, w.layout)
@@ -174,6 +190,14 @@ class SkQKV:
         modes = {"early": 0, "late": 1, "after": 2}
         mode = os.environ.get("V41_SK_WQB", "after") if wqb_late is None else wqb_late
         self.wqb_late = modes[mode] if isinstance(mode, str) else int(mode)
+        # V41_DNW=qkv (1) or qkv.n (2): wq_b's reads on the writer; 0 off
+        if dnw is None:
+            dnw = 1 if "qkv" in DNW else (2 if "qkv.n" in DNW else 0)
+        self.dnw = int(dnw)
+        assert self.dnw in (0, 1, 2), self.dnw
+        if self.dnw:
+            _dnw_safe()
+            assert not self.qunits[0], "the hub (core 0) reads no wq_b: its gsem_rx word is the exchange's"
         self.timer = None
         if timers:  # the hub's phase timestamps (sk_qkv_reader.cpp), one DRAM page a chip
             import torch
@@ -307,6 +331,12 @@ class SkQKV:
             # V41_POOL_SPLIT=...,xrows: the selection's position in place of
             # its word, as fused_index_rows(..., positional=True)
             ct_writer += [int(bool(xrows.get("positional", False)))]
+        # V41_DNW=qkv / qkv.n: the writer's wq_b words appended last, at offset V41_DNW_CTO; its runtime words
+        # [wq_b address, flag address] after every other (V41_DNW_RTX words past the units)
+        dnw_cto = len(ct_writer)
+        if self.dnw:
+            ct_writer += [cb_w, self.NBK, self.NBB, self.BLK, self.NQ, W_TILE]
+            ct_writer += list(ttnn.TensorAccessorArgs(wb).get_compile_time_args())
         ct_compute = [cb_x, cb_w, cb_xb, cb_sum, cb_ones, cb_r, cb_g, cb_scaler, cb_a, cb_t32, cb_z, cb_abs]
         ct_compute += [cb_scale, cb_sbc, cb_nn, cb_part, cb_y, cb_stat, cb_n, cb_q8, cb_rout, cb_qo]
         ct_compute += [self.KT, self.KB, self.BLK, self.NA, _f32(self.eps), _f32(1.0 / (self.NA * _TILE))]
@@ -406,6 +436,8 @@ class SkQKV:
                         # built here and assigned once: an entry of RuntimeArgs reads back as a VectorUInt32, which
                         # takes no += of a list
                         w_args += [int(i >= xr_first), max(i - xr_first, 0)] + xr_addrs
+                    if self.dnw:  # [wq_b, the flag word]
+                        w_args += [wb.buffer_address(), grx]
                     wr[cx][cy] = w_args
                     cm[cx][cy] = [int(i == 0), p, len(units)]
                 kernels = [
@@ -415,6 +447,8 @@ class SkQKV:
                         compile_time_args=ct_reader,
                         runtime_args=rd,
                         config=ttnn.ReaderConfigDescriptor(),
+                        # V41_DNW=qkv / qkv.n; no define otherwise
+                        **({"defines": [("V41_DNW_WQB", str(self.dnw))]} if self.dnw else {}),
                     ),
                     ttnn.KernelDescriptor(
                         kernel_source=f"{_KERNELS}/sk_qkv_writer.cpp",
@@ -429,6 +463,7 @@ class SkQKV:
                         # V41_SK_ATTN=...,kvw16: bf16 rows, never the regroup (bf16 rows
                         # have no exponent groups); no define otherwise
                         # V41_L1R_DEADW: qr's / kv's write skipped; no define otherwise
+                        # V41_DNW=qkv / qkv.n: the writer's wq_b reads; no define otherwise
                         **(
                             {
                                 "defines": [("V41_KV_REGROUP", "1")] * (KVW and KV_REGROUP and not K16)
@@ -436,8 +471,14 @@ class SkQKV:
                                 + [("V41_SAC_XROWS", "1")] * XR
                                 + [("V41_L1R_DEADW_QR", "1")] * int(bool(dead[0]))
                                 + [("V41_L1R_DEADW_KV", "1")] * int(bool(dead[1]))
+                                + (
+                                    [("V41_DNW_WQB", str(self.dnw)), ("V41_DNW_CTO", str(dnw_cto))]
+                                    + [("V41_DNW_RTX", str((8 if KVW else 0) + (8 if XR else 0)))]
+                                    if self.dnw
+                                    else []
+                                )
                             }
-                            if (KVW and KV_REGROUP and not K16) or K16 or XR or any(dead)
+                            if (KVW and KV_REGROUP and not K16) or K16 or XR or any(dead) or self.dnw
                             else {}
                         ),
                     ),
@@ -494,7 +535,7 @@ class SkOut:
 
     def __init__(
         self, wo_a, wo_b, mesh_device, tp: int = 4, wob_late=None, fidelity=None, timers=False, wa_late=None, recv_dram=False,
-        links=None, nb_send=None, hub_index: int = 0,
+        links=None, nb_send=None, hub_index: int = 0, dnw=None,
     ):
         from models.demos.deepseek_v3_d_p.tt.v41.decode_dense import is_column_sharded
 
@@ -569,6 +610,11 @@ class SkOut:
         # SkOut's five semaphores as global semaphores on its cores (GO,
         # XREADY, GGO, QR, PARTS) and the reader's epoch word; the kernels take the addresses as compile-time words
         self.gsem_out = [ttnn.create_global_semaphore(mesh_device, self.cores, 0) for _ in range(6)]
+        # V41_DNW=out: wo_b's reads on the writer; the standalone program only
+        self.dnw = int("out" in DNW if dnw is None else dnw)
+        if self.dnw:
+            _dnw_safe()
+            assert self.hub_index == 0 and not self.bunits[0], "V41_DNW=out: the hub on core 0, with no wo_b unit"
         self.fidelity = fidelity or os.environ.get("V41_SK_FIDELITY", "hifi4")
         math = {"hifi2": ttnn.MathFidelity.HiFi2, "hifi4": ttnn.MathFidelity.HiFi4}[self.fidelity]
         self.compute = ttnn.ComputeConfigDescriptor(math_fidelity=math, fp32_dest_acc_en=True, math_approx_mode=False)
@@ -669,6 +715,15 @@ class SkOut:
         ct_writer += [int(post is not None), cb_new, F_TILE]
         ct_writer += list(ttnn.TensorAccessorArgs(streams if streams is not None else y).get_compile_time_args())
         ct_writer += [GO_[3], GO_[4]]  # QR, PARTS
+        # V41_DNW=out: the writer's wo_b words appended last, at offset V41_DNW_CTO (standalone: CTO = 0);
+        # its runtime words [wo_b address, flag address] after every other
+        dnw_cto = len(ct_writer)
+        dnw = bool(self.dnw)
+        if dnw:
+            assert cb_map is None and not wres_tag, "V41_DNW=out: the standalone program, no wpf"
+            ct_writer += [cb_w, self.NBA, self.NBB, self.BLK, self.NB, W_TILE, self.col[1]]
+            ct_writer += list(ttnn.TensorAccessorArgs(wb).get_compile_time_args())
+        self._dnw_cto = dnw_cto
         ct_compute = [cb_x, cb_w, cb_xb, cb_sum, cb_scaler, cb_abs, cb_scale, cb_sbc, cb_nn, cb_t32, cb_a8, cb_bo, cb_y]
         ct_compute += [self.KA, self.KB, self.BLK, self.tp]
         ct_compute += [int(post is not None), cb_res, cb_coef, cb_h, cb_new]
@@ -719,6 +774,8 @@ class SkOut:
                     + (post_rd if fin else [])  # never the hub's: its index word and fabric args follow its units
                 )
                 wr[(cx, cy)] = [y.buffer_address(), h.x, h.y, g, a_col, pos, fin[0] if fin else NONE, len(units)] + units + post_wr
+                if dnw:  # [wo_b, the flag word]
+                    wr[(cx, cy)] = wr[(cx, cy)] + [wb.buffer_address(), grx]
                 cm[(cx, cy)] = [a_col, len(units), int(bool(fin))]
             return {"out": {"reader": rd, "writer": wr, "compute": cm}}
 
@@ -787,6 +844,10 @@ class SkOut:
                         dl = skx_defines(self, exchange=True) if name in ("sk_out_reader", "sk_out_writer") else []
                         if name == "sk_out_writer" and l1r.DEADW and post is not None:  # y unread: the streams are
                             dl = list(dl) + [("V41_L1R_DEADW_Y", "1")]
+                        if self.dnw and name in ("sk_out_reader", "sk_out_writer"):  # V41_DNW=out
+                            dl = list(dl) + [("V41_DNW_WOB", "1")]
+                            if name == "sk_out_writer":
+                                dl = dl + [("V41_DNW_CTO", str(self._dnw_cto))]
                         kernels.append(ttnn.KernelDescriptor(kernel_source=f"{_KERNELS}/{name}.cpp", core_ranges=pieces.roles[role]["cores"],
                                                              compile_time_args=ct, runtime_args=ra, config=config, **({"defines": dl} if dl else {})))
                 sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=cores, initial_value=0) for s, cores in pieces.sems]

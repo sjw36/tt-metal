@@ -23,6 +23,12 @@
 // V41_L1R_DEADW_Y defined (V41_L1R_DEADW with the post epilogue): a final
 // owner pops its sum without writing it to y (the streams are the output read); the streams' write is unchanged.
 // runtime args      = [y_addr, hub_nx, hub_ny, g, a_col (0xFFFF: none), my_pos, fin (0xFFFF: none), n_b, j * n_b]
+// V41_DNW_WOB defined (V41_DNW=out):
+// this writer reads its core's wo_b blocks into the reader's cb_w ring slots (after wo_a's NBA blocks on an owner),
+// exactly sk_out_reader.hpp's issue_wob on this RISC's NoC, issued at its start and waited on trid 7 once the owner's
+// wo_a hand-off is done; then it sets the flag word (gsem_rx's on this core) the reader waits for. compile_time_args at
+// V41_DNW_CTO (the standalone program's CTO is 0): [cb_w, NBA, NBB, BLK, NB, W_TILE, COL_B, TensorAccessorArgs(wo_b)...];
+// runtime args [wo_b address, flag address] after the units and the post word.
 
 #include <cstdint>
 
@@ -64,6 +70,51 @@ inline void phase_sk_out_writer(const uint32_t RT0) {
 
     const auto y = TensorAccessor(y_args, y_addr, X_TILE);
     DataflowBuffer a8(cb_a8), bo(cb_bo), yb(cb_y), xbb(cb_xb), sum(cb_sum), info(cb_info);
+#ifdef V41_DNW_WOB
+    static_assert(CTO == 0, "V41_DNW_WOB: the standalone program");
+    constexpr uint32_t DNW_TRID = 7;
+    const bool dnw_mine = n_b > 0;
+    uint32_t dnw_flag = 0;
+    if (dnw_mine) {  // sk_out_reader.hpp's issue_wob, on this RISC
+        constexpr uint32_t D = V41_DNW_CTO;
+        constexpr uint32_t cb_w = get_compile_time_arg_val(D + 0);
+        constexpr uint32_t NBA = get_compile_time_arg_val(D + 1);
+        constexpr uint32_t NBB = get_compile_time_arg_val(D + 2);
+        constexpr uint32_t BLK = get_compile_time_arg_val(D + 3);
+        constexpr uint32_t NB = get_compile_time_arg_val(D + 4);
+        constexpr uint32_t W_TILE = get_compile_time_arg_val(D + 5);
+        constexpr uint32_t COL_B = get_compile_time_arg_val(D + 6);
+        constexpr auto wb_args = TensorAccessorArgs<D + 7>();
+        constexpr uint32_t POST_W = get_compile_time_arg_val(y_args.next_compile_time_args_offset()) != 0 ? 1 : 0;
+        const uint32_t ra = RT0 + UNITS + n_b + POST_W;
+        const auto wb = TensorAccessor(wb_args, get_arg_val<uint32_t>(ra), W_TILE);
+        dnw_flag = get_arg_val<uint32_t>(ra + 1);
+        const uint32_t w_l1 = DataflowBuffer(cb_w).get_write_ptr();  // the ring's base: no push or pop before this
+        uint32_t slot = a_col != SK_NO_COL ? NBA : 0;
+        noc_async_read_set_trid(DNW_TRID);
+        for (uint32_t u = 0; u < n_b; ++u) {
+            const uint32_t j = get_arg_val<uint32_t>(RT0 + UNITS + u);
+            for (uint32_t b = 0; b < NBB; ++b, ++slot) {
+                if constexpr (COL_B) {
+                    noc_async_read(wb.get_noc_addr(b * BLK * NB + j), w_l1 + slot * BLK * W_TILE, BLK * W_TILE);
+                } else {
+                    for (uint32_t t = 0; t < BLK; ++t) {
+                        noc_async_read(wb.get_noc_addr((b * BLK + t) * NB + j), w_l1 + (slot * BLK + t) * W_TILE, W_TILE);
+                    }
+                }
+            }
+        }
+        noc_async_read_set_trid(0);
+    }
+    auto dnw_done = [&]() {
+        if (dnw_mine) {
+            noc_async_read_barrier_with_trid(DNW_TRID);
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dnw_flag) = 1;
+        }
+    };
+#else
+    auto dnw_done = []() {};
+#endif
 
     if (a_col != SK_NO_COL) {
         a8.wait_front(1);
@@ -72,6 +123,7 @@ inline void phase_sk_out_writer(const uint32_t RT0) {
         noc_semaphore_inc(get_noc_addr(hub_nx, hub_ny, G_QR), 1);
         a8.pop_front(1);
     }
+    dnw_done();
     for (uint32_t u = 0; u < n_b; ++u) {
         const uint32_t j = get_arg_val<uint32_t>(RT0 + UNITS + u);
         const uint32_t c = j / NF;

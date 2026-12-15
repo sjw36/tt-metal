@@ -43,6 +43,13 @@
 // XP (V41_POOL_SPLIT=...,xrows): j in place of comp[u, j], as
 // index_rows_fused.cpp's POSITIONAL (the staged rows' positions).
 //
+// V41_DNW_WQB defined (V41_DNW=qkv: 1, qkv.n: 2):
+// this writer reads its core's wq_b blocks (every core with units, or under 2 those with no
+// projection column) into the reader's cb_w ring slots (after the projection column's NBK blocks on an owner), exactly
+// sk_qkv_reader.cpp's issue_wqb on this RISC's NoC, issued after the xrows row (its plain barrier) and waited on trid 7
+// once the core's hand-offs to the hub are done; then it sets the flag word (gsem_rx's on this core) the reader waits
+// for. compile_time_args at V41_DNW_CTO: [cb_w, NBK, NBB, BLK, NQ, W_TILE, TensorAccessorArgs(wq_b)...]; runtime args
+// [wq_b address, flag address] at UNITS + n_q + V41_DNW_RTX.
 // V41_L1R_DEADW_QR / V41_L1R_DEADW_KV defined (V41_L1R_DEADW): an owner's
 // normalized tile is popped without its write to qr (p < NA) or kv (p >= NA): the layer has no reader of that output.
 // The hub hand-off (q8, QR + 1) and the KVW epilogue are unchanged.
@@ -132,6 +139,45 @@ void kernel_main() {
     }
 #endif
 
+#ifdef V41_DNW_WQB
+    constexpr uint32_t DNW_TRID = 7;
+    const bool dnw_mine = n_q > 0 && (V41_DNW_WQB == 1 || p == SK_NO_COL);
+    uint32_t dnw_flag = 0;
+    if (dnw_mine) {  // sk_qkv_reader.cpp's issue_wqb, on this RISC
+        constexpr uint32_t D = V41_DNW_CTO;
+        constexpr uint32_t cb_w = get_compile_time_arg_val(D + 0);
+        constexpr uint32_t NBK = get_compile_time_arg_val(D + 1);
+        constexpr uint32_t NBB = get_compile_time_arg_val(D + 2);
+        constexpr uint32_t BLK = get_compile_time_arg_val(D + 3);
+        constexpr uint32_t NQ = get_compile_time_arg_val(D + 4);
+        constexpr uint32_t W_TILE = get_compile_time_arg_val(D + 5);
+        constexpr auto wb_args = TensorAccessorArgs<D + 6>();
+        const uint32_t ra = UNITS + n_q + V41_DNW_RTX;
+        const auto wb = TensorAccessor(wb_args, get_arg_val<uint32_t>(ra), W_TILE);
+        dnw_flag = get_arg_val<uint32_t>(ra + 1);
+        const uint32_t w_l1 = DataflowBuffer(cb_w).get_write_ptr();  // the ring's base: no push or pop before this
+        uint32_t slot = p != SK_NO_COL ? NBK : 0;
+        noc_async_read_set_trid(DNW_TRID);
+        for (uint32_t u = 0; u < n_q; ++u) {
+            const uint32_t j = get_arg_val<uint32_t>(UNITS + u);
+            for (uint32_t b = 0; b < NBB; ++b, ++slot) {
+                for (uint32_t t = 0; t < BLK; ++t) {
+                    noc_async_read(wb.get_noc_addr((b * BLK + t) * NQ + j), w_l1 + (slot * BLK + t) * W_TILE, W_TILE);
+                }
+            }
+        }
+        noc_async_read_set_trid(0);
+    }
+    auto dnw_done = [&]() {
+        if (dnw_mine) {
+            noc_async_read_barrier_with_trid(DNW_TRID);
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dnw_flag) = 1;
+        }
+    };
+#else
+    auto dnw_done = []() {};
+#endif
+
     const auto qr = TensorAccessor(qr_args, qr_addr, X_TILE);
     const auto kv = TensorAccessor(kv_args, kv_addr, X_TILE);
     const auto q = TensorAccessor(q_args, q_addr, X_TILE);
@@ -190,6 +236,7 @@ void kernel_main() {
             q8.pop_front(1);
         }
     }
+    dnw_done();  // before the kvw epilogue's plain read barrier
     if constexpr (KVW) {
         if (p != SK_NO_COL && p >= NA) {
             static_assert(NK == 16, "a 512-wide kv row: 16 owners, one exponent byte each a face row");

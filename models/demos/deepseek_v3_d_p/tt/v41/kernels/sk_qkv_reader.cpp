@@ -25,6 +25,10 @@
 //                      cb_rout, KT, KB, NA, NK, NQ, BLK, RING, GRID_N, X_SENDERS, X_TILE, W_TILE, TP, NP, PAYLOAD,
 //                      WQB_LATE, TIMER_ADDR, TensorAccessorArgs(x, wa, wk, wb, gq, gk)..., KVW, cb_cos, cb_sin,
 //                      cb_trans, TensorAccessorArgs(cos, sin, trans)...]
+// V41_DNW_WQB defined (V41_DNW=qkv: 1, qkv.n: 2):
+// this core's wq_b blocks are read by its writer (NoC 1) into the same ring slots (every core with
+// units, or under 2 those with no projection column); the reader issues none of them and, at GO >= 5, waits for the
+// writer's flag (gsem_rx's word on this core, never the hub's) in place of its trid 2, resets it and pushes the blocks.
 // KVW (V41_SK_ATTN=...,kvw): the kv owners of the last two columns (the
 // RoPE dims) read their cos / sin tile and the rotation tile; their addresses follow the units.
 // runtime args      = [x, wa, wk, wb, gq, gk addresses, is_hub, hub_nx, hub_ny, gx0, gy0, gx1, gy1, x_sender, x_first,
@@ -119,6 +123,11 @@ void kernel_main() {
     static_assert(NA + NK == NP, "the projection columns");
 
     const bool owner = p != SK_NO_COL;
+#ifdef V41_DNW_WQB
+    const bool dnw_mine = n_q > 0 && (V41_DNW_WQB == 1 || !owner);  // the writer reads this core's wq_b
+#else
+    constexpr bool dnw_mine = false;
+#endif
     uint32_t ts[12] = {0};
     uint32_t nts = 0;
     auto stamp = [&]() {
@@ -180,6 +189,9 @@ void kernel_main() {
         }
     }
     auto issue_wqb = [&]() {
+        if (dnw_mine) {
+            return;  // the writer's
+        }
         noc_async_read_set_trid(2);
         for (uint32_t u = 0; u < n_q; ++u) {
             const uint32_t j = get_arg_val<uint32_t>(NQ_ARG + 1 + u);
@@ -408,7 +420,13 @@ void kernel_main() {
     }
     noc_semaphore_wait_min(go, 5);
     xbb.push_back(KB);
-    noc_async_read_barrier_with_trid(2);
+    if (dnw_mine) {  // the writer's flag, then this core's own word again
+        volatile tt_l1_ptr uint32_t* flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gsem_rx_addr);
+        noc_semaphore_wait_min(flag, 1);
+        *flag = 0;
+    } else {
+        noc_async_read_barrier_with_trid(2);
+    }
     if (n_q) {
         wbuf.push_back(n_q * NBB * BLK);
     }

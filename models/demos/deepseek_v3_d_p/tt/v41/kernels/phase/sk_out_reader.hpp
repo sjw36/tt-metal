@@ -12,6 +12,10 @@
 // offsets c * SKX_FOFF (faces 0-1 rows 0-15: one chunk of 1,024; rows 0-3: two of 128 at 0 and 512), packed
 // SKX_NCH * SKX_CH bytes a tile in the send and receive areas; the final owners zero the rest of a received slot
 // while the exchange runs. Undefined: the code as it was.
+// V41_DNW_WOB defined (V41_DNW=out):
+// wo_b's blocks of every core with units are read by its writer (NoC 1) into the same ring slots; issue_wob issues none
+// and, where the reader waited for trid 2, it waits for the writer's flag (gsem_rx's word on this core; the hub, core
+// 0, has no unit), resets it and pushes the blocks. wo_a stays here. The standalone program only (sk_attn.py).
 // Reader of the attention's output chain (tt/v41/sk_attn.py SkOut). The class
 // docstring has the phases. Semaphores (program, on every core): GO (set by the chip hub, core 0: 2 = wo_b's row
 // multicast, 3 = the reduce-scatter's exchange done), XREADY (on a group hub: its row's senders), GGO (set by a
@@ -213,9 +217,14 @@ inline void phase_sk_out_reader(const uint32_t RT0, SegConns* sc = nullptr) {
             }
         }
     };
+#ifdef V41_DNW_WOB
+    const bool dnw_mine = n_b > 0;  // the writer reads this core's wo_b
+#else
+    constexpr bool dnw_mine = false;
+#endif
     auto issue_wob = [&]() {
-        if (w_res) {
-            return;  // resident
+        if (w_res || dnw_mine) {
+            return;  // resident; the writer's
         }
         noc_async_read_set_trid(2);
         uint32_t slot = a_col != SK_NO_COL ? NBA : 0;
@@ -403,7 +412,13 @@ inline void phase_sk_out_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     if (SK_UNITS && n_b) {  // pushed where the compute pops it
         xbb.push_back(KB);
     }
-    noc_async_read_barrier_with_trid(2);
+    if (dnw_mine) {  // the writer's flag, then this core's own word again
+        volatile tt_l1_ptr uint32_t* flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gsem_rx_addr);
+        noc_semaphore_wait_min(flag, 1);
+        *flag = 0;
+    } else {
+        noc_async_read_barrier_with_trid(2);
+    }
     stamp();  // wo_b's blocks in
     if (SK_UNITS && n_b) {
         wbuf.push_back(n_b * NBB * BLK);
