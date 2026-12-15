@@ -75,6 +75,7 @@ from models.demos.deepseek_v3_d_p.tt.v41.pool_split import (  # V41_POOL_SPLIT
 
 _PS_OWNQ_SEEN: set = set()  # V41_POOL_SPLIT=...,ownq, said once a source
 from models.demos.deepseek_v3_d_p.tt.v41.pool import copy_pages  # V41_POOL_SPLIT=kv's staging copy
+from models.demos.deepseek_v3_d_p.tt.v41 import l1r  # V41_L1R_DEADW
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_post
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_check
 from models.demos.deepseek_v3_d_p.tt.v41.sk_mhc import SK_MHC, take_prenormed, take_qdq
@@ -209,6 +210,7 @@ _SKA_IROWS_SEEN: set = set()  # V41_SK_ATTN=...,irows: said once a source
 _SKA_KVW_SEEN: set = set()  # V41_SK_ATTN=...,kvw: said once a layer
 _SAC_KVW16_SEEN: set = set()  # V41_SK_ATTN=...,kvw16: said once a layer
 _SAC_XROWS_SEEN: set = set()  # V41_SK_ATTN=...,xrows: said once a layer
+_L1R_DEADW_SEEN: set = set()  # V41_L1R_DEADW: said once a layer
 _IXL_CAND_SEEN: set = set()  # V41_IXL=cand: said once a source
 _IXL_SQ_SEEN: set = set()  # V41_IXL=sq: said once a source
 _IXF_BQ_SEEN: set = set()  # V41_IXL=bq said once a source
@@ -1496,10 +1498,20 @@ class TtV41BatchDecoder(TtV41Decoder):
         if "qkv" in SK_ATTN:
             # the three lines below as one program a chip (tt/v41/sk_attn.py)
             sk = sk_qkv_for(attn)
-            if kvw is None and xrows is None:
+            dead = (False, False)
+            if l1r.DEADW:
+                # V41_L1R_DEADW: qr's one reader is the indexer of an index
+                # source (below); kv's is the chain below, which runs only without kvw / kvw16 or when kvw16 is
+                # checked (kv16_scratch)
+                dead = (not (attn.ratio and attn.is_index_source), kvw is not None and kv16_scratch is None)
+                if layer not in _L1R_DEADW_SEEN:
+                    _L1R_DEADW_SEEN.add(layer)
+                    print(f"V41_L1R_DEADW layer {layer}: SkQKV's qr write {'dropped' if dead[0] else 'kept'}, kv write "
+                          f"{'dropped' if dead[1] else 'kept'}")
+            if kvw is None and xrows is None and not any(dead):
                 fn = sk
             else:
-                fn = lambda t: sk(t, kvw=kvw, xrows=xrows)
+                fn = lambda t: sk(t, kvw=kvw, xrows=xrows, dead=dead)
             outs = sk_check.run(attn, "qkv", fn, [xq])
             qr, kv, q = outs[:3]
             if L1Q and sac_checking("l1q", layer):

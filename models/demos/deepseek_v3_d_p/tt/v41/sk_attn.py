@@ -35,6 +35,7 @@ import struct
 import ttnn
 from loguru import logger
 
+from models.demos.deepseek_v3_d_p.tt.v41 import l1r  # V41_L1R_DEADW, V41_L1R_VIEW
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_seg  # V41_SK_SEG=b
 from models.demos.deepseek_v3_d_p.tt.v41.cache import KV_REGROUP  # V41_KV_REGROUP: kvw
 
@@ -56,6 +57,7 @@ assert SK_ATTN <= {
     "qkv", "o", "itopk", "iscore", "imask", "kvw", "irows", "isplit", "xrows", "kvw16", "l1q", "l1o"
 }, SK_ATTN
 L1Q, L1O = "l1q" in SK_ATTN, "l1o" in SK_ATTN
+assert not l1r.DEADW or {"qkv", "o"} <= SK_ATTN, "V41_L1R_DEADW: SkQKV's and SkOut's writes (V41_SK_ATTN=qkv,o)"
 
 
 def interleaved_dram_or_l1(t) -> bool:
@@ -241,7 +243,8 @@ class SkQKV:
         assert self.n_cores - r > self.NP, (self.n_cores, r, self.NP)  # the row cores have no projection column
         return r, w, c, users
 
-    def __call__(self, xq, kvw=None, xrows=None, q_l1=None):
+    def __call__(self, xq, kvw=None, xrows=None, q_l1=None, dead=(False, False)):
+        """``dead``: (qr, kv), whose writes are skipped (``V41_L1R_DEADW``; the caller knows which has no reader)."""
         assert xq.dtype == ttnn.bfloat16 and xq.layout == ttnn.TILE_LAYOUT, (xq.dtype, xq.layout)
         assert tuple(int(d) for d in xq.padded_shape) == (1, 1, _TILE, self.KT * _TILE), xq.padded_shape
         assert not xq.memory_config().is_sharded()
@@ -425,13 +428,16 @@ class SkQKV:
                         # otherwise
                         # V41_SK_ATTN=...,kvw16: bf16 rows, never the regroup (bf16 rows
                         # have no exponent groups); no define otherwise
+                        # V41_L1R_DEADW: qr's / kv's write skipped; no define otherwise
                         **(
                             {
                                 "defines": [("V41_KV_REGROUP", "1")] * (KVW and KV_REGROUP and not K16)
                                 + [("V41_SAC_KVW16", "1")] * K16
                                 + [("V41_SAC_XROWS", "1")] * XR
+                                + [("V41_L1R_DEADW_QR", "1")] * int(bool(dead[0]))
+                                + [("V41_L1R_DEADW_KV", "1")] * int(bool(dead[1]))
                             }
-                            if (KVW and KV_REGROUP and not K16) or K16 or XR
+                            if (KVW and KV_REGROUP and not K16) or K16 or XR or any(dead)
                             else {}
                         ),
                     ),
@@ -632,6 +638,7 @@ class SkOut:
                 ttnn.DRAM_MEMORY_CONFIG,
             )
             post_t = (res, pst, cmb)
+            l1r.view(self.mesh, "SkOut")  # V41_L1R_VIEW
         else:
             post_t = (o, o, o)
         gready = ttnn.get_global_semaphore_address(self.gsem_ready)
@@ -778,6 +785,8 @@ class SkOut:
                         from models.demos.deepseek_v3_d_p.tt.v41.sk_carry import skx_defines
 
                         dl = skx_defines(self, exchange=True) if name in ("sk_out_reader", "sk_out_writer") else []
+                        if name == "sk_out_writer" and l1r.DEADW and post is not None:  # y unread: the streams are
+                            dl = list(dl) + [("V41_L1R_DEADW_Y", "1")]
                         kernels.append(ttnn.KernelDescriptor(kernel_source=f"{_KERNELS}/{name}.cpp", core_ranges=pieces.roles[role]["cores"],
                                                              compile_time_args=ct, runtime_args=ra, config=config, **({"defines": dl} if dl else {})))
                 sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=cores, initial_value=0) for s, cores in pieces.sems]

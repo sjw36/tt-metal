@@ -25,6 +25,7 @@ The dispatch still places the x rows (the pipe reads them from the regions); the
 import os
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tt.v41 import l1r  # V41_L1R_C, V41_L1R_VIEW
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_moe
 from models.demos.deepseek_v3_d_p.tt.v41.ccl import fabric_num_links
 from models.demos.deepseek_v3_d_p.tt.v41.layout import SP_AXIS
@@ -102,8 +103,8 @@ class SkEpFfn(EpFfnDecode):
             assert tuple(x_rm.shape)[-2:] == (self.rows, self.hidden), (tuple(x_rm.shape), self.rows, self.hidden)
         device = x_rm.device()
         m = (lambda i: i) if cb_map is None else (lambda i: cb_map[i])
-        out = ttnn.allocate_tensor_on_device(
-            ttnn.Shape([1, 1, _TILE, self.hidden]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+        out = ttnn.allocate_tensor_on_device(  # V41_L1R_C=ffn: L1-interleaved
+            ttnn.Shape([1, 1, _TILE, self.hidden]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, l1r.mc("ffn")
         )
         X_TILE, RM_TILE, W_TILE, ACT_TILE = 2048, 2048, 576, 2048
         cb_x, cb_gate, cb_up, cb_down, cb_act, cb_actf, cb_scr, cb_done, cb_stage = (m(i) for i in range(9))
@@ -310,6 +311,8 @@ class SkEpFfn(EpFfnDecode):
             assert sk._node(0, 0)[1:] == self._node(0, 0)[1:], "one stage mesh a segment"
             pieces = self._pieces(x_rm, counts, region, gathered, wg, xg, hub_role=True, early=sk_moe.EARLY)
             mrows, mcols = tuple(self.device.shape)
+            last = run_phases.__dict__.get("last_pool") or {}
+            l1r.view(self.device, "tf", f"; tf's arena at the last call {last.get('arena')} B")  # V41_L1R_VIEW
             try:
                 run_phases([pt, pieces], "tf", self.device, mrows, mcols, self._node, hub=ttnn.CoreCoord(0, 0), sem_bar=sk_moe.SEG1_BAR, finish=False)
             finally:

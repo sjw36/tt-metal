@@ -109,8 +109,12 @@ inline void phase_sk_tail_writer(const uint32_t RT0) {
         noc_semaphore_inc(get_noc_addr(G_OWN), TPC);
         for (uint32_t jj = 0; jj < TPC; ++jj) {
             yb.wait_front(1);
+#ifndef V41_L1R_DEADW_Y  // V41_L1R_DEADW with the post epilogue: y unread
             noc_async_write(yb.get_read_ptr(), y.get_noc_addr((j0 + jj) % NF), X_TILE);
             noc_async_write_barrier();
+#else
+            (void)y;
+#endif
             yb.pop_front(1);
         }
         if constexpr (POST) {  // stream j's tile of column c at page j * NF + c, unit-major as computed

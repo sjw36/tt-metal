@@ -20,6 +20,8 @@
 // output's page fin.
 //
 // compile_time_args = [cb_a8, cb_bo, cb_y, cb_xb, cb_sum, cb_info, X_TILE, NA, NF, TP, TensorAccessorArgs(y)...]
+// V41_L1R_DEADW_Y defined (V41_L1R_DEADW with the post epilogue): a final
+// owner pops its sum without writing it to y (the streams are the output read); the streams' write is unchanged.
 // runtime args      = [y_addr, hub_nx, hub_ny, g, a_col (0xFFFF: none), my_pos, fin (0xFFFF: none), n_b, j * n_b]
 
 #include <cstdint>
@@ -95,8 +97,12 @@ inline void phase_sk_out_writer(const uint32_t RT0) {
     }
     if (fin != SK_NO_COL) {
         yb.wait_front(1);
+#ifndef V41_L1R_DEADW_Y
         noc_async_write(yb.get_read_ptr(), y.get_noc_addr(fin), X_TILE);
         noc_async_write_barrier();
+#else
+        (void)y;
+#endif
         yb.pop_front(1);
         // hc_post's new streams, stream j's tile of column fin at page j * NF + fin
         constexpr uint32_t PW = y_args.next_compile_time_args_offset();

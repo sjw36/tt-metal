@@ -166,8 +166,12 @@ SEL_SERVED = os.environ.get("V41_SKM_SEL_SERVED", "")
 SEL = bool(os.environ.get("V41_SKM_SEL", "") or SEL_SERVED)
 SEL_SKS = []  # (mesh id, layer, SkTopk) in first-call order
 TIMERS = []  # (kind, mesh id, tensor) in creation order
+from models.demos.deepseek_v3_d_p.tt.v41 import l1r  # noqa: E402
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_post  # noqa: E402
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_seg  # noqa: E402  (V41_SK_SEG=b)
+
+assert not l1r.DEADW or "tail" in SK_MOE, "V41_L1R_DEADW: the tail's y (V41_SK_MOE=...,tail)"
+assert not l1r.C or {"one", "ep", "epx", "shared", "rmout", "wgx", "tail"} <= SK_MOE, "V41_L1R_C: the baseline's tf"
 
 _KERNELS = "models/demos/deepseek_v3_d_p/tt/v41/kernels"
 _TILE = 32
@@ -319,9 +323,8 @@ class SkMoeTail:
             assert table.dtype == ttnn.int32 and table.layout == ttnn.ROW_MAJOR_LAYOUT, (table.dtype, table.layout)
         assert shared.dtype == ttnn.bfloat16 and shared.layout == ttnn.TILE_LAYOUT, (shared.dtype, shared.layout)
         assert int(shared.padded_shape[-1]) == H, tuple(shared.padded_shape)
-        for t in (combine, scores, indices, table, shared):
-            mc = t.memory_config()
-            assert not mc.is_sharded() and mc.buffer_type == ttnn.BufferType.DRAM, mc
+        for t in (combine, scores, indices, table, shared):  # V41_L1R_C: or L1-interleaved (the accessors say which)
+            assert l1r.dram_or_l1(t), t.memory_config()
         m = (lambda i: i) if cb_map is None else (lambda i: cb_map[i])
         K1 = K + 1
         table_words = int(table.shape[-1]) if ep is None else 1
@@ -345,6 +348,7 @@ class SkMoeTail:
                 ttnn.DRAM_MEMORY_CONFIG,
             )
             post_t = (res, pst, cmb)
+            l1r.view(self.mesh, "SkMoeTail")  # V41_L1R_VIEW
         else:
             post_t = (shared, shared, shared)
         gready = ttnn.get_global_semaphore_address(self.gsem_ready)
@@ -507,6 +511,8 @@ class SkMoeTail:
 
         pieces = TailPieces(self, roles, rt, connections, cbs, sems, io, (y, streams) if post is not None else (y,), sem_base)
         pieces.cb_specs = cb_specs_of(cbs, fmt_of)
+        if l1r.DEADW and post is not None:  # y unread (the streams are the output)
+            wdl = wdl + [("V41_L1R_DEADW_Y", "1")]
         pieces.defines = {("tail", "writer"): wdl}
         return pieces
 
@@ -697,8 +703,8 @@ class SkTailReduce:
         assert weights is not None and indices is not None and expert_dispatch_table is not None
         shared, self.pending = self.pending, None
         assert shared is not None, "V41_SK_MOE=tail needs its shared partial (SkSharedPartial)"
-        if shared.memory_config() != ttnn.DRAM_MEMORY_CONFIG:
-            s2 = ttnn.to_memory_config(shared, ttnn.DRAM_MEMORY_CONFIG)
+        if shared.memory_config() != ttnn.DRAM_MEMORY_CONFIG and not ("ffn" in l1r.C and shared.memory_config() == ttnn.L1_MEMORY_CONFIG):
+            s2 = ttnn.to_memory_config(shared, ttnn.DRAM_MEMORY_CONFIG)  # V41_L1R_C=ffn: the router's L1 partial read in place
             ttnn.deallocate(shared)
             shared = s2
         ep = None
@@ -1128,11 +1134,11 @@ class SkTopk:
         for t in (logits, bias, weights, indices, pad):
             ct_dm += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         virtual = ttnn.allocate_tensor_on_device(
-            ttnn.Shape([rows, self.K]), ttnn.uint16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
+            ttnn.Shape([rows, self.K]), ttnn.uint16, ttnn.TILE_LAYOUT, self.mesh, l1r.mc("rt")  # V41_L1R_C=rt
         )
         pages = [
             ttnn.allocate_tensor_on_device(
-                ttnn.Shape([1, self.EV]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
+                ttnn.Shape([1, self.EV]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh, l1r.mc("rt")
             )
             for _ in range(3)
         ]
@@ -1154,11 +1160,11 @@ class SkTopk:
         vrm = vg = None
         if self.rmout:
             vrm = ttnn.allocate_tensor_on_device(
-                ttnn.Shape([rows, self.K]), ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
+                ttnn.Shape([rows, self.K]), ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, l1r.mc("rt")
             )
             vg = ttnn.allocate_tensor_on_device(
                 ttnn.Shape([1, 1, self.sp * rows, self.K]), ttnn.uint16, ttnn.TILE_LAYOUT, self.mesh,
-                ttnn.DRAM_MEMORY_CONFIG,
+                l1r.mc("rt"),
             )
             ct_dm += [1, cb_vrm] + list(ttnn.TensorAccessorArgs(vrm).get_compile_time_args())
             ct_dm += list(ttnn.TensorAccessorArgs(vg).get_compile_time_args())
@@ -1169,7 +1175,7 @@ class SkTopk:
         if self.wgx:  # SkEpRouted.gather_weights's output, made by the out core
             wgt = ttnn.allocate_tensor_on_device(
                 ttnn.Shape([1, 1, self.sp * rows, self.K]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh,
-                ttnn.DRAM_MEMORY_CONFIG,
+                l1r.mc("rt"),
             )
             ct_dm += [1] + list(ttnn.TensorAccessorArgs(wgt).get_compile_time_args())
         else:
@@ -1244,11 +1250,11 @@ class SkTopk:
             assert xs[-1] == self.XQ * _TILE and xs[-2] == rows, xs
             xg = ttnn.allocate_tensor_on_device(
                 ttnn.Shape(list(xq.shape)[:-1] + [self.HT * _TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh,
-                xq.memory_config(),
+                l1r.mc("ffn") if "ffn" in l1r.C else xq.memory_config(),  # V41_L1R_C=ffn: L1 whatever xq's
             )
             sp = ttnn.allocate_tensor_on_device(
                 ttnn.Shape([1, 1, _TILE, self.HT * _TILE]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh,
-                ttnn.DRAM_MEMORY_CONFIG,
+                l1r.mc("ffn"),
             )
             sio = [xq, xg, sp, self.wg, self.wu, self.wd]
             srole, shared_rt, scbs, ssems, sfmt = self._shared_pieces(xq, xg, sp, m, S0)

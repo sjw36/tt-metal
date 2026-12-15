@@ -42,6 +42,10 @@
 //   min(u, users - 1) * stride (j < C).
 // XP (V41_POOL_SPLIT=...,xrows): j in place of comp[u, j], as
 // index_rows_fused.cpp's POSITIONAL (the staged rows' positions).
+//
+// V41_L1R_DEADW_QR / V41_L1R_DEADW_KV defined (V41_L1R_DEADW): an owner's
+// normalized tile is popped without its write to qr (p < NA) or kv (p >= NA): the layer has no reader of that output.
+// The hub hand-off (q8, QR + 1) and the KVW epilogue are unchanged.
 
 #include <cstdint>
 
@@ -157,8 +161,25 @@ void kernel_main() {
         stat.pop_front(1);
 
         nb.wait_front(1);
+#if defined(V41_L1R_DEADW_QR) || defined(V41_L1R_DEADW_KV)
+#ifdef V41_L1R_DEADW_QR
+        constexpr bool drop_qr = true;
+#else
+        constexpr bool drop_qr = false;
+#endif
+#ifdef V41_L1R_DEADW_KV
+        constexpr bool drop_kv = true;
+#else
+        constexpr bool drop_kv = false;
+#endif
+        if (!(p < NA ? drop_qr : drop_kv)) {
+            noc_async_write(nb.get_read_ptr(), p < NA ? qr.get_noc_addr(p) : kv.get_noc_addr(p - NA), X_TILE);
+            noc_async_write_barrier();
+        }
+#else
         noc_async_write(nb.get_read_ptr(), p < NA ? qr.get_noc_addr(p) : kv.get_noc_addr(p - NA), X_TILE);
         noc_async_write_barrier();
+#endif
         nb.pop_front(1);
 
         if (p < NA) {
