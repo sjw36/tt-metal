@@ -40,6 +40,16 @@ SKZ = os.environ.get("V41_SKZ", "")
 assert SKZ in ("", "all", "alt"), f"V41_SKZ={SKZ!r}: all or alt"
 assert not SKZ or not sk_seg.SEG_B, "V41_SKZ: the standalone SkSplit only (V41_SK_SEG unset)"
 _SKZ_N = [0]
+# V41_SK_STAT2=1 exchanges the projection's chip sum over the TP group without waiting for
+# the norm statistic; the statistic follows in a second round to each chip's head collapse core, which sums the four
+# tiles (the hub's sum_tiles) and broadcasts the sum in the hub's place (-DSKSZ_STAT2 in the hub reader and the
+# collapse kernels; unset, the descriptors are the baseline's). V41_SK_STAT2_CHECK=<n>: the first n calls of each
+# SkSplit (eager) also run a twin without it on the same inputs and compare every output word for word.
+STAT2 = os.environ.get("V41_SK_STAT2", "0") == "1"
+assert os.environ.get("V41_SK_STAT2", "0") in ("0", "1"), "V41_SK_STAT2: 0 or 1"
+assert not STAT2 or ("split" in SK_MHC and "norm" in SK_MHC), "V41_SK_STAT2: the split with the norm (V41_SK_MHC=split,norm)"
+assert not STAT2 or not sk_seg.SEG_B, "V41_SK_STAT2: the standalone SkSplit only (V41_SK_SEG unset)"
+STAT2_CHECK = int(os.environ.get("V41_SK_STAT2_CHECK", "0") or 0)
 
 
 def _f32(v: float) -> int:
@@ -47,7 +57,7 @@ def _f32(v: float) -> int:
 
 
 class SkSplit:
-    def __init__(self, site, timers: bool = False, sfpu=None, norm=None, qdq=False, out_rows=32):
+    def __init__(self, site, timers: bool = False, sfpu=None, norm=None, qdq=False, out_rows=32, stat2=None, twin=False):
         """``norm``: ``(gamma, eps)``, the sublayer norm's full-width weight (a torch vector of n_tp * C) and epsilon;
         then the program also collapses the streams with the previous site's ``pre`` and norms the result:
         ``__call__(x, pre_prev)`` returns ``(pre, post, comb, h)``."""
@@ -104,8 +114,12 @@ class SkSplit:
         self.gsem_split = [ttnn.create_global_semaphore(self.mesh, self.cores, 0) for _ in range(3)]
         # the Sinkhorn on the SFPU (mhc_sinkhorn_sfpu.h; V41_SK_MHC=split,sfpu) or in its matmul form (bit-identical)
         self.sfpu = ("sfpu" in SK_MHC) if sfpu is None else bool(sfpu)
-        self.zones = SKZ == "all" or (SKZ == "alt" and (_SKZ_N[0] // 2) % 2 == 0)
-        if SKZ:
+        self.zones = not twin and (SKZ == "all" or (SKZ == "alt" and (_SKZ_N[0] // 2) % 2 == 0))
+        # form A (V41_SK_STAT2): only with the norm (the collapse cores carry the second round)
+        self.stat2 = (STAT2 if stat2 is None else bool(stat2)) and norm is not None
+        self.gsem_t = ttnn.create_global_semaphore(self.mesh, self.cores, 0) if self.stat2 else None
+        self._twin, self._stat2_checked = None, 0
+        if SKZ and not twin:
             from loguru import logger
 
             logger.info(f"V41_SKZ={SKZ}: SkSplit {_SKZ_N[0]} on mesh {id(self.mesh)} zones {int(self.zones)}")
@@ -276,6 +290,8 @@ class SkSplit:
             cmodes = [ttnn.UnpackToDestMode.Default] * 64
             for i in (cb_x, cb_w, cb_p, cb_lo, cb_t):
                 cmodes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+            if self.stat2:  # form A: the head's copies of the second round's tiles, exact fp32 (as the hub's cb_t)
+                cmodes[cb_consts] = ttnn.UnpackToDestMode.UnpackToDestFp32
             cn_compute.unpack_to_dest_mode = cmodes
             cn_rd_ct = [cb_x, cb_w, cb_const, cb_t, cb_p, cb_hi, cb_lo, self.C // 32, n, self.NU, self.NCN, SCOL]
             cn_rd_ct += acc(x) + acc(pre_prev) + acc(gamma) + acc(self.E)
@@ -331,6 +347,8 @@ class SkSplit:
                                       this.E.buffer_address(), j, GA[2]] + cn_xy
                     cw[(c.x, c.y)] = [h_out.buffer_address(), col0, j, head.x, head.y, hubxy.x, hubxy.y, int(j == 0), GA[0], GA[1]]
                     cw[(c.x, c.y)] = cw[(c.x, c.y)] + ([q_out.buffer_address()] if q_out is not None else [])
+                    if this.stat2:  # form A: the head's broadcast list (SKSZ_XY0 = the index of its first word)
+                        cw[(c.x, c.y)] = cw[(c.x, c.y)] + cn_xy
                     cc[(c.x, c.y)] = [int(j == 0)]
                 out["cn"] = {"reader": cr, "writer": cw, "compute": cc}
             return out
@@ -350,9 +368,22 @@ class SkSplit:
                            "reader": ("sk_cn_reader", cn_rd_ct, ttnn.ReaderConfigDescriptor()),
                            "writer": ("sk_cn_writer", cn_wr_ct, ttnn.WriterConfigDescriptor()),
                            "compute": ("sk_cn_compute", cn_cp_ct, cn_compute)}
+        # the defines a role and RISC carries (none on the baseline's path: its descriptors unchanged)
+        defs = {}
+        for role in ("proj", "hub", "cn"):
+            for risc in ("reader", "writer", "compute"):
+                d = [("SKZ_ZONES", "1")] if self.zones else []
+                if self.stat2 and (role == "cn" or (role, risc) == ("hub", "reader")):
+                    gt = ttnn.get_global_semaphore_address(self.gsem_t)
+                    d += [("SKSZ_STAT2", "1"), ("SKSZ_SEM_T", str(gt)), ("SKSZ_TP", str(self.tp)), ("SKSZ_CB_TS", str(cb_consts)),
+                          ("SKSZ_CB_TR", str(cb_r2)), ("SKSZ_CB_NR", str(cb_hi)), ("SKSZ_NCN", str(self.NCN)),
+                          ("SKSZ_XY0", str(10 + (1 if (NORM and q_out is not None) else 0)))]
+                if d:
+                    defs[(role, risc)] = d
         sems = []  # no program semaphores (the window S0 is only the word the segment kernels are told)
         pieces = SplitPieces(self, roles, rt, cbs, sems, split_io, outputs, norm_t)
         pieces.cb_specs = cb_specs_of(cbs, fmt_of)
+        pieces.defines = defs
         pieces.sem_base = sem_base  # the window the segment kernels are told (unused by these headers)
         return pieces
 
@@ -378,7 +409,8 @@ class SkSplit:
                         ra = ttnn.RuntimeArgs()
                         for (cx, cy), args in rt[role][risc].items():
                             ra[cx][cy] = list(args)
-                        zd = {"defines": [("SKZ_ZONES", "1")]} if self.zones else {}  # sksplit-zones
+                        dl = pieces.defines.get((role, risc), [])  # V41_SKZ's zones, V41_SK_STAT2's exchange
+                        zd = {"defines": dl} if dl else {}
                         kernels.append(ttnn.KernelDescriptor(kernel_source=f"{_KERNELS}/{name}.cpp", core_ranges=pieces.roles[role]["cores"],
                                                              compile_time_args=ct, runtime_args=ra, config=config, **zd))
                 sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=self.cores, initial_value=0) for s in pieces.sems]
@@ -393,7 +425,34 @@ class SkSplit:
                 coord = ttnn.MeshCoordinate(r, col)
                 mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
         ttnn.generic_op(pieces.io, mpd)
+        if self.stat2 and self._stat2_checked < STAT2_CHECK:
+            self._stat2_check(x, pre_prev, pieces.outputs)
         return pieces.outputs
+
+    def _stat2_check(self, x, pre_prev, outs):
+        """Form A's in-model check (V41_SK_STAT2_CHECK, eager calls): a twin SkSplit without it, on the same inputs,
+        every output word for word (h and its QDQ: the first 32 rows, the only ones written)."""
+        import torch
+        from loguru import logger
+
+        self._stat2_checked += 1
+        if self._twin is None:
+            self._twin = SkSplit(self.site, sfpu=self.sfpu, norm=self.norm, qdq=self.qdq, out_rows=self.out_rows, stat2=False, twin=True)
+        ref = self._twin(x, pre_prev, standalone=True)
+        names = ["pre", "post", "comb", "h", "q"]
+        diff = {}
+        for k, (a_t, b_t) in enumerate(zip(outs, ref, strict=True)):
+            n = 0
+            for da, db in zip(ttnn.get_device_tensors(a_t), ttnn.get_device_tensors(b_t), strict=True):
+                ta, tb = ttnn.to_torch(da), ttnn.to_torch(db)
+                ta, tb = ta.reshape(-1, ta.shape[-1])[:32].contiguous(), tb.reshape(-1, tb.shape[-1])[:32].contiguous()
+                iv = torch.int32 if ta.dtype == torch.float32 else torch.int16
+                n += int((ta.view(iv) != tb.view(iv)).sum())
+            diff[names[k]] = n
+        for t in ref:
+            ttnn.deallocate(t)
+        logger.info(f"V41_SK_STAT2 check SkSplit {id(self)} rows {self.out_rows} call {self._stat2_checked}: words differing {diff}"
+                    f"{' EXACT' if not any(diff.values()) else ' DIFFER'}")
 
 
 def cb_specs_of(cbs, fmt_of) -> list:

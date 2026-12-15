@@ -117,6 +117,23 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
             conn.send_payload_flush_blocking_from_address((uint32_t)h, sizeof(PACKET_HEADER_TYPE));
         }
     };
+#ifdef SKSZ_STAT2
+    // form A: the second round, the tile with the statistic to a peer's head collapse core (slot my_pos
+    // of its cb_consts, the same L1 address on every core of the program), with the increment of that core's sem_t
+    auto send2 = [&](uint32_t p, uint32_t src, uint64_t dst_noc, uint64_t sem_noc) {
+        const uint32_t chip = get_arg_val<uint32_t>(RT0 + PEERS + 3 * p), mesh = get_arg_val<uint32_t>(RT0 + PEERS + 3 * p + 1);
+        const bool fwd = get_arg_val<uint32_t>(RT0 + PEERS + 3 * p + 2) != 0;
+        auto& conn = fwd ? fp->get_forward_connection() : fp->get_backward_connection();
+        volatile PACKET_HEADER_TYPE* h = hdr[fwd ? 0 : 1];
+        fabric_set_unicast_route(h, chip, mesh);
+        h->to_noc_fused_unicast_write_atomic_inc(
+            tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{dst_noc, sem_noc, 1, true}, F_TILE);
+        conn.wait_for_empty_write_slot();
+        conn.send_payload_without_header_non_blocking_from_address(src, F_TILE);
+        conn.send_payload_flush_blocking_from_address((uint32_t)h, sizeof(PACKET_HEADER_TYPE));
+    };
+    uint32_t ts_base = 0, s2 = 0;  // the head's receive slots (cb_consts' base), the round-2 tile (cb_s's page)
+#endif
     if constexpr (TP > 1) { SKZ("SKZ-HR-OPEN");
         if (sc != nullptr && sc->open[0]) {
             fp = &sc->m[0];
@@ -150,6 +167,9 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
         DataflowBuffer cc(cb_consts);
         cc.reserve_back(NCONST);
         const uint32_t base = cc.get_write_ptr();
+#ifdef SKSZ_STAT2
+        ts_base = base;
+#endif
         for (uint32_t i = 0; i < NCONST; ++i) {
             noc_async_read(s_consts.get_noc_addr(i), base + i * F_TILE, F_TILE);
         }
@@ -180,7 +200,12 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
         noc_async_write(src, get_noc_addr(my_nx, my_ny, mine), F_TILE);
         noc_async_write_barrier();
         sb.pop_front(1);
+#ifdef SKSZ_STAT2
+        s2 = src;  // the chip sum stays in cb_s's page (nothing writes cb_s again this call): round 2's tile
+        if constexpr (false) {
+#else
         if constexpr (NORM) {
+#endif
             // the chip's norm statistic (bf16, column 0 of the head collapse core's tile) into the projection's
             // spare column SCOL, so the TP exchange and sum carry it; the projection's columns are untouched
             volatile tt_l1_ptr uint32_t* sem_n = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_n_id);
@@ -226,7 +251,11 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
             }
         }
         kb.push_back(1);
+#ifdef SKSZ_STAT2
+        if constexpr (false) {  // form A: the head collapse core broadcasts its own TP sum of the second round
+#else
         if constexpr (NORM) { SKZ("SKZ-HR-BCAST");
+#endif
             // the TP-summed tile (its column SCOL the full width's sum of squares) to every collapse core
             const uint32_t src = rb.get_read_ptr(), dst = get_write_ptr(cb_nr);
             for (uint32_t i = 0; i < NCN; ++i) {
@@ -242,6 +271,35 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
         rb.pop_front(1);
     }
     stamp(3);
+#ifdef SKSZ_STAT2
+    // form A's second round: the statistic into column SCOL of the chip sum (as the baseline puts it into its tile), that
+    // tile to this chip's head collapse core and to each peer's, slot my_pos. Not before the Sinkhorn's input permute,
+    // which is what the hub path waits for: after it if the statistic is in by then, else after the output permute.
+    volatile tt_l1_ptr uint32_t* sem_n2 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_n_id);
+    bool sent2 = false;
+    auto round2 = [&]() {
+        { SKZ("SKZ-HR-NWAIT2"); noc_semaphore_wait_min(sem_n2, 1); }
+        *sem_n2 = 0;
+        SKZ("SKZ-HR-SEND2");
+        volatile tt_l1_ptr uint16_t* st = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_nsb));
+        volatile tt_l1_ptr uint32_t* m = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(s2);
+        for (uint32_t row = 0; row < 32; ++row) {
+            const uint32_t fr = row / 16, rr = row % 16;
+            m[(fr * 2 + SCOL / 16) * 256 + rr * 16 + SCOL % 16] = ((uint32_t)st[fr * 2 * 256 + rr * 16]) << 16;
+        }
+        const uint32_t hx = get_arg_val<uint32_t>(RT0 + 8), hy = get_arg_val<uint32_t>(RT0 + 9);
+        const uint32_t slot = ts_base + my_pos * F_TILE;
+        noc_async_write(s2, get_noc_addr(hx, hy, slot), F_TILE);
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(hx, hy, SKSZ_SEM_T), 1);
+        if constexpr (TP > 1) {
+            for (uint32_t p = 0; p < TP - 1; ++p) {
+                send2(p, s2, safe_get_noc_addr(hx, hy, slot, 0), safe_get_noc_addr(hx, hy, SKSZ_SEM_T, 0));
+            }
+        }
+        sent2 = true;
+    };
+#endif
 
     // 5. with the SFPU Sinkhorn: mhc_sinkhorn_permute.h's two permutes (token rows <-> the SFPU layout), unchanged but
     //    for the CB ids
@@ -270,6 +328,11 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
             lb.pop_front(1);
             ib.push_back(1);
         }
+#ifdef SKSZ_STAT2
+        if (*sem_n2 >= 1) {
+            round2();
+        }
+#endif
         {
             DataflowBuffer ob(cb_skout), cbb(cb_comb);
             cbb.reserve_back(1);
@@ -293,6 +356,11 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
         }
     }
 
+#ifdef SKSZ_STAT2
+    if (!sent2) {
+        round2();
+    }
+#endif
     if constexpr (TP > 1) {
         if (own_c) {
             fabric.close();

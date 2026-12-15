@@ -161,6 +161,18 @@ inline void phase_sk_cn_reader(const uint32_t RT0, SegConns* sc = nullptr) {
         pb.push_back(NCORES);
     }
 
+#ifdef SKSZ_STAT2
+    // form A: the head, the TP group's second-round tiles (written into its cb_consts slots by the hubs, sem_t counted)
+    if (is_head) {
+        SKZ("SKZ-CR-TWAIT");
+        DataflowBuffer ts(SKSZ_CB_TS);
+        ts.reserve_back(SKSZ_TP);
+        volatile tt_l1_ptr uint32_t* sem_t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SKSZ_SEM_T);
+        noc_semaphore_wait_min(sem_t, SKSZ_TP);
+        *sem_t = 0;
+        ts.push_back(SKSZ_TP);
+    }
+#endif
     // 5. the full width's sum of squares, from the hub
     {
         DataflowBuffer rb(cb_nr), cb(cb_nc); SKZ("SKZ-CR-NC");

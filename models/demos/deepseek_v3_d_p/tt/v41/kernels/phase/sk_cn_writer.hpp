@@ -72,6 +72,26 @@ inline void phase_sk_cn_writer(const uint32_t RT0) {
         ns.pop_front(1);
     }
 
+#ifdef SKSZ_STAT2
+    // form A: the head, the TP-summed second-round tile to every collapse core's cb_nr, then their sem_c (the hub's
+    // broadcast in the baseline, moved here); the collapse cores' noc x, y from runtime arg SKSZ_XY0 on
+    if (is_head) {
+        SKZ("SKZ-CW-BC2");
+        DataflowBuffer tr(SKSZ_CB_TR);
+        tr.wait_front(1);
+        const uint32_t src = tr.get_read_ptr(), dst = get_write_ptr(SKSZ_CB_NR);
+        for (uint32_t i = 0; i < SKSZ_NCN; ++i) {
+            const uint32_t x = get_arg_val<uint32_t>(RT0 + SKSZ_XY0 + 2 * i), y = get_arg_val<uint32_t>(RT0 + SKSZ_XY0 + 2 * i + 1);
+            noc_async_write(src, get_noc_addr(x, y, dst), F_TILE);
+        }
+        noc_async_write_barrier();
+        for (uint32_t i = 0; i < SKSZ_NCN; ++i) {
+            const uint32_t x = get_arg_val<uint32_t>(RT0 + SKSZ_XY0 + 2 * i), y = get_arg_val<uint32_t>(RT0 + SKSZ_XY0 + 2 * i + 1);
+            noc_semaphore_inc(get_noc_addr(x, y, sem_n_id), 1);  // sem_c on a collapse core: the same global semaphore
+        }
+        tr.pop_front(1);
+    }
+#endif
     // 3. the normed tiles
     {
         const auto s_out = TensorAccessor(out_args, out_addr, B_TILE); SKZ("SKZ-CW-OUT");

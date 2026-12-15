@@ -197,6 +197,32 @@ inline void phase_sk_cn_compute(const uint32_t RT0) {
         pp.pop_front(NCORES);
     }
 
+#ifdef SKSZ_STAT2
+    // form A: the head, the TP sum of the second round's tiles in chip order (the hub's sum_tiles: exact fp32 copies,
+    // SFPU adds in order), packed fp32 for the writer's broadcast
+    if (is_head) {
+        SKZ("SKZ-CC-T2");
+        DataflowBuffer ts(SKSZ_CB_TS), tr(SKSZ_CB_TR);
+        ts.wait_front(SKSZ_TP);
+        skp::reconf_a(SKSZ_CB_TS);
+        skp::copy_init(SKSZ_CB_TS);
+        skp::pack_reconf(SKSZ_CB_TR);
+        tr.reserve_back(1);
+        tile_regs_acquire();
+        skp::copy_tile(SKSZ_CB_TS, 0, 0);
+        add_binary_tile_init();
+        for (uint32_t i = 1; i < SKSZ_TP; ++i) {
+            skp::copy_tile(SKSZ_CB_TS, i, 1);
+            add_binary_tile(0, 1, 0);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, SKSZ_CB_TR);
+        tile_regs_release();
+        tr.push_back(1);
+        ts.pop_front(SKSZ_TP);
+    }
+#endif
     // D. the norm
     { SKZ("SKZ-CC-NCWAIT"); nc.wait_front(1); }
     { SKZ("SKZ-CC-D");
