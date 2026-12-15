@@ -12,7 +12,8 @@ op-level probe of ``V41_DNW=qkv`` / ``qkv.n`` (``SkQKV``'s wq_b read by the writ
 * time under trace (``test_sk_chain._trace_us``), two passes in the order served, candidates, served, candidates;
 * the hub's phase timestamps (and ``SkOut``'s core 1), the last traced call of each form.
 
-``V41_DNW_PARTS`` (default ``qkv,out``) selects the parts. Results: ``V41_DNW_SK`` in the log and ``V41_DNW_OUT``."""
+``V41_DNW_PARTS`` (default ``qkv,out``) selects the parts; ``qkvs`` and ``outs`` (correction) are
+the two programs in the served short arm's form, run under the baseline's words. Results: ``V41_DNW_SK`` in the log and ``V41_DNW_OUT``."""
 
 import json
 import os
@@ -154,6 +155,163 @@ def _out(sub, rows, tp, calls, replays, result, failures):
         result[f"out_{n}_core1_cycles"] = _timer(m, OUT_CORE1, 21, 20)
 
 
+def _qkvs(sub, rows, tp, calls, replays, result, failures):
+    """SkQKV as the served short arm runs it (correction): built as ``sk_qkv_for`` builds it (the env's
+    defaults; run under the baseline's words), called as ``batch_decode._attention`` calls it: ``kvw`` (BFP8_ROWS pool,
+    the compressed layers) with ``xrows`` (their index rows, written by the writers of the cores with no projection
+    column, which are ``qkv.n``'s), and ``kvw16`` (a BF16_RM pool, layers 0 and 1, no ``xrows``); q where ``l1q``
+    puts it. Each form writes its own copy of the pool; every output and the whole pool compared, every chip."""
+    from models.demos.deepseek_v3_d_p.reference.deepseek_v41_flash_config import DeepSeekV41FlashConfig
+    from models.demos.deepseek_v3_d_p.tt.mla.rope import get_rot_transformation_mat
+    from models.demos.deepseek_v3_d_p.tt.v41.rope import cos_sin
+
+    torch.manual_seed(683)
+    shard = lambda dim: ttnn.ShardTensor2dMesh(sub, (rows, tp), dims=(None, dim))
+    rep = ttnn.ReplicateTensorToMesh(sub)
+    dram = ttnn.DRAM_MEMORY_CONFIG
+
+    def weight(k, n, dim):
+        w = torch.randn(1, 1, k, n) / k**0.5
+        return ttnn.from_torch(w, device=sub, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, mesh_mapper=shard(dim))
+
+    wq_a, wkv = weight(HIDDEN, Q_LORA, 2), weight(HIDDEN, HEAD_DIM, 2)
+    wq_b = weight(Q_LORA, HEADS * HEAD_DIM, 3)
+    gamma = lambda n: ttnn.from_torch(
+        (1 + 0.1 * torch.randn(1, 1, 1, n)).to(torch.bfloat16), device=sub, dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT, mesh_mapper=rep,
+    )
+    q_norm, kv_norm = gamma(Q_LORA), gamma(HEAD_DIM)
+    forms = {n: SkQKV(wq_a, wkv, wq_b, q_norm, kv_norm, EPS, sub, tp=tp, timers=True, dnw=d) for n, d in
+             (("served", 0), ("qkv_n", 2))}
+    sk = forms["served"]
+    result["qkvs_shape"] = {"wqb_late": sk.wqb_late, "cores": sk.n_cores, "NP": sk.NP,
+                            "units": [len(u) for u in sk.qunits]}
+    x = ttnn.from_torch(
+        torch.randn(1, 1, 32, HIDDEN).to(torch.bfloat16), device=sub, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+        mesh_mapper=shard(3),
+    )
+    xq = fp8_qdq(x)
+    trans = ttnn.from_torch(get_rot_transformation_mat(), device=sub, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                            mesh_mapper=rep)
+    cos, sin = (
+        ttnn.from_torch(t.to(torch.bfloat16), device=sub, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep)
+        for t in cos_sin(DeepSeekV41FlashConfig, True, torch.randint(0, 266240, (32,)))
+    )
+    stride, dst_base, pool_rows = 64, 130, 2304
+    ring = ttnn.from_torch(torch.randperm(stride)[:32].to(torch.int32).view(1, 1, 1, 32), device=sub,
+                           dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=dram, mesh_mapper=rep)
+    # xrows: test_v41_index_rows' shapes and draws (32 rows, a 128-wide window, 512 selected, the sentinel)
+    S = 0xFFFFFFFF
+    g = torch.Generator().manual_seed(683)
+    window = torch.randint(0, 1 << 20, (1, 1, 32, 128), generator=g, dtype=torch.int64)
+    window[torch.rand(window.shape, generator=g) < 0.1] = S
+    comp = torch.randint(0, 2176, (1, 1, 32, 512), generator=g, dtype=torch.int64)
+    comp[torch.rand(comp.shape, generator=g) < 0.2] = S
+    u32 = lambda t: ttnn.from_torch(t.where(t < (1 << 31), t - (1 << 32)).to(torch.int32), device=sub,
+                                    dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=dram,
+                                    mesh_mapper=rep)
+    xrows = dict(window=u32(window), compressed=u32(comp), base=4096, stride=2176, users=32)
+    pool8 = torch.randn(1, 1, 16 * pool_rows, 32)
+    pool16 = torch.randn(1, 1, pool_rows, 512).to(torch.bfloat16)
+    pools = {
+        (case, n): ttnn.from_torch(
+            pool8 if case == "kvw" else pool16, device=sub, dtype=ttnn.bfloat8_b if case == "kvw" else ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT if case == "kvw" else ttnn.ROW_MAJOR_LAYOUT, memory_config=dram, mesh_mapper=rep)
+        for case in ("kvw", "kvw16") for n in forms
+    }
+
+    def call(case, n):
+        kw = dict(kvw=dict(cos=cos, sin=sin, trans=trans, pool=pools[(case, n)], ring=ring, dst_base=dst_base,
+                           stride=stride, users=32))
+        if case == "kvw":
+            kw["xrows"] = xrows
+        return forms[n](xq, **kw)
+
+    for case in ("kvw", "kvw16"):
+        ref = [_raw(t) for t in call(case, "served")]
+        for rep_i in range(3):  # three eager calls: the flag word is reset every call
+            got = [_raw(t) for t in call(case, "qkv_n")]
+            d = {o: _differ(a, b) for o, a, b in zip(("qr", "kv", "q", "xr"), got, ref)}
+            result[f"qkvs_{case}_call{rep_i}_differ"] = {o: v for o, v in d.items() if v}
+            if any(d.values()):
+                failures.append(f"SkQKV {case} qkv_n call {rep_i} differs from served: {d}")
+        dp = _differ(_raw(pools[(case, "qkv_n")]), _raw(pools[(case, "served")]))
+        result[f"qkvs_{case}_pool_differ"] = dp
+        if dp:
+            failures.append(f"SkQKV {case}: the qkv_n pool differs from served: {dp}")
+
+        def fn(c, n):
+            def f():
+                outs = call(c, n)
+                for t in outs[:2] + outs[3:]:
+                    ttnn.deallocate(t)
+                return outs[2]
+
+            return f
+
+        _times(sub, [(f"qkvs_{case}_{n}", fn(case, n)) for n in forms], calls, replays, result)
+        for n, m in forms.items():
+            result[f"qkvs_{case}_{n}_hub_cycles"] = _timer(m, QKV_STAMPS, 5, 4)
+
+
+def _outs(sub, rows, tp, calls, replays, result, failures):
+    """SkOut as the served short arm runs it (correction): built as ``sk_out_for`` builds it (column copies,
+    the env's defaults, ``recv_dram`` the env's), o L1-interleaved (``l1o``), called with the attention site's
+    ``hc_post`` as its epilogue (``post``; test_sk_out_post's inputs): ``y`` and the streams compared, every chip."""
+    from models.demos.deepseek_v3_d_p.tt.v41.sk_attn import RECV_DRAM, _column_copy
+
+    torch.manual_seed(684)
+    shard = lambda dim: ttnn.ShardTensor2dMesh(sub, (rows, tp), dims=(None, dim))
+    wo_a = ttnn.from_torch(
+        torch.randn(1, GROUPS, IN_PER_GROUP, RANK) / IN_PER_GROUP**0.5,
+        device=sub, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, mesh_mapper=shard(1),
+    )
+    wo_b = ttnn.from_torch(
+        torch.randn(1, 1, GROUPS * RANK, HIDDEN) / (GROUPS * RANK) ** 0.5,
+        device=sub, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, mesh_mapper=shard(2),
+    )
+    wa, wb = _column_copy(wo_a, sub), _column_copy(wo_b, sub)
+    forms = {n: SkOut(wa, wb, sub, tp=tp, recv_dram=RECV_DRAM, timers=True, dnw=d) for n, d in (("served", 0),
+                                                                                                ("out", 1))}
+    sk = forms["served"]
+    result["outs_shape"] = {"recv_dram": RECV_DRAM, "units": [len(u) for u in sk.bunits]}
+    W = 4 * HIDDEN // tp
+    put = lambda t: ttnn.from_torch(
+        t, device=sub, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensor2dMesh(sub, (rows, tp), dims=(0, 1)),
+    )
+    g = torch.Generator().manual_seed(684)
+    o = ttnn.from_torch(
+        torch.randn(1, GROUPS, 32, IN_PER_GROUP, generator=g).to(torch.bfloat16), device=sub, dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT, mesh_mapper=shard(1), memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+    post = (
+        put(torch.randn(rows, tp, 32, W, generator=g)),
+        put(torch.rand(rows, tp, 32, 4, generator=g) * 2),
+        put(torch.rand(rows, tp, 32, 16, generator=g)),
+    )
+    ref = [_raw(t) for t in sk(o, post=post)]
+    for rep_i in range(3):
+        got = [_raw(t) for t in forms["out"](o, post=post)]
+        d = {n: _differ(a, b) for n, a, b in zip(("y", "streams"), got, ref)}
+        result[f"outs_call{rep_i}_differ"] = {n: v for n, v in d.items() if v}
+        if any(d.values()):
+            failures.append(f"SkOut out (served form) call {rep_i} differs from served: {d}")
+
+    def fn(m):
+        def f():
+            y, st = m(o, post=post)
+            ttnn.deallocate(y)
+            return st
+
+        return f
+
+    _times(sub, [(f"outs_{n}", fn(m)) for n, m in forms.items()], calls, replays, result)
+    for n, m in forms.items():
+        result[f"outs_{n}_hub_cycles"] = _timer(m, OUT_HUB, 5, 4)
+        result[f"outs_{n}_core1_cycles"] = _timer(m, OUT_CORE1, 21, 20)
+
+
 @pytest.mark.timeout(3600)
 @pytest.mark.parametrize("mesh_device, device_params", galaxy_meshes(trace_region_size=64 * 1024 * 1024), indirect=True)
 def test_dnw_sk(mesh_device, device_params):
@@ -167,7 +325,7 @@ def test_dnw_sk(mesh_device, device_params):
     result = {"submesh": [rows, tp], "grid": [grid.x, grid.y], "parts": parts, "calls": calls, "replays": replays}
     failures = []
     for part in parts:
-        {"qkv": _qkv, "out": _out}[part](sub, rows, tp, calls, replays, result, failures)
+        {"qkv": _qkv, "out": _out, "qkvs": _qkvs, "outs": _outs}[part](sub, rows, tp, calls, replays, result, failures)
     result["failures"] = failures
     logger.info(f"V41_DNW_SK {json.dumps(result)}")
     out = os.environ.get("V41_DNW_OUT")
