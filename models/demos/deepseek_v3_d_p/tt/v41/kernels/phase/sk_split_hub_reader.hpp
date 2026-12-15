@@ -133,6 +133,33 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
         conn.send_payload_flush_blocking_from_address((uint32_t)h, sizeof(PACKET_HEADER_TYPE));
     };
     uint32_t ts_base = 0, s2 = 0;  // the head's receive slots (cb_consts' base), the round-2 tile (cb_s's page)
+    // form A's second round: the statistic into column SCOL of the chip sum (as the baseline puts it into its tile), that
+    // tile to this chip's head collapse core and to each peer's, slot my_pos. Sent at the first point the statistic is
+    // in: polled after the TP exchange, after the coefficient and while the reader waits for the Sinkhorn.
+    volatile tt_l1_ptr uint32_t* sem_n2 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_n_id);
+    bool sent2 = false;
+    auto round2 = [&]() {
+        { SKZ("SKZ-HR-NWAIT2"); noc_semaphore_wait_min(sem_n2, 1); }
+        *sem_n2 = 0;
+        SKZ("SKZ-HR-SEND2");
+        volatile tt_l1_ptr uint16_t* st = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_nsb));
+        volatile tt_l1_ptr uint32_t* m = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(s2);
+        for (uint32_t row = 0; row < 32; ++row) {
+            const uint32_t fr = row / 16, rr = row % 16;
+            m[(fr * 2 + SCOL / 16) * 256 + rr * 16 + SCOL % 16] = ((uint32_t)st[fr * 2 * 256 + rr * 16]) << 16;
+        }
+        const uint32_t hx = get_arg_val<uint32_t>(RT0 + 8), hy = get_arg_val<uint32_t>(RT0 + 9);
+        const uint32_t slot = ts_base + my_pos * F_TILE;
+        noc_async_write(s2, get_noc_addr(hx, hy, slot), F_TILE);
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(hx, hy, SKSZ_SEM_T), 1);
+        if constexpr (TP > 1) {
+            for (uint32_t p = 0; p < TP - 1; ++p) {
+                send2(p, s2, safe_get_noc_addr(hx, hy, slot, 0), safe_get_noc_addr(hx, hy, SKSZ_SEM_T, 0));
+            }
+        }
+        sent2 = true;
+    };
 #endif
     if constexpr (TP > 1) { SKZ("SKZ-HR-OPEN");
         if (sc != nullptr && sc->open[0]) {
@@ -231,6 +258,11 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
     }
     tb.push_back(TP);
     stamp(2);
+#ifdef SKSZ_STAT2
+    if (!sent2 && *sem_n2 >= 1) {
+        round2();
+    }
+#endif
 
     // 4. the coefficient: row r of every column = R[r, MIX_COL]
     {
@@ -270,36 +302,12 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
         }
         rb.pop_front(1);
     }
-    stamp(3);
 #ifdef SKSZ_STAT2
-    // form A's second round: the statistic into column SCOL of the chip sum (as the baseline puts it into its tile), that
-    // tile to this chip's head collapse core and to each peer's, slot my_pos. Not before the Sinkhorn's input permute,
-    // which is what the hub path waits for: after it if the statistic is in by then, else after the output permute.
-    volatile tt_l1_ptr uint32_t* sem_n2 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_n_id);
-    bool sent2 = false;
-    auto round2 = [&]() {
-        { SKZ("SKZ-HR-NWAIT2"); noc_semaphore_wait_min(sem_n2, 1); }
-        *sem_n2 = 0;
-        SKZ("SKZ-HR-SEND2");
-        volatile tt_l1_ptr uint16_t* st = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_nsb));
-        volatile tt_l1_ptr uint32_t* m = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(s2);
-        for (uint32_t row = 0; row < 32; ++row) {
-            const uint32_t fr = row / 16, rr = row % 16;
-            m[(fr * 2 + SCOL / 16) * 256 + rr * 16 + SCOL % 16] = ((uint32_t)st[fr * 2 * 256 + rr * 16]) << 16;
-        }
-        const uint32_t hx = get_arg_val<uint32_t>(RT0 + 8), hy = get_arg_val<uint32_t>(RT0 + 9);
-        const uint32_t slot = ts_base + my_pos * F_TILE;
-        noc_async_write(s2, get_noc_addr(hx, hy, slot), F_TILE);
-        noc_async_write_barrier();
-        noc_semaphore_inc(get_noc_addr(hx, hy, SKSZ_SEM_T), 1);
-        if constexpr (TP > 1) {
-            for (uint32_t p = 0; p < TP - 1; ++p) {
-                send2(p, s2, safe_get_noc_addr(hx, hy, slot, 0), safe_get_noc_addr(hx, hy, SKSZ_SEM_T, 0));
-            }
-        }
-        sent2 = true;
-    };
+    if (!sent2 && *sem_n2 >= 1) {
+        round2();
+    }
 #endif
+    stamp(3);
 
     // 5. with the SFPU Sinkhorn: mhc_sinkhorn_permute.h's two permutes (token rows <-> the SFPU layout), unchanged but
     //    for the CB ids
@@ -314,7 +322,15 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
             for (uint32_t i = 0; i < F_TILE / 4; ++i) {
                 z[i] = 0;
             }
-            { SKZ("SKZ-HR-LWAIT"); lb.wait_front(1); }
+            { SKZ("SKZ-HR-LWAIT");
+#ifdef SKSZ_STAT2
+                while (!sent2 && !lb.pages_available_at_front(1)) {
+                    if (*sem_n2 >= 1) {
+                        round2();
+                    }
+                }
+#endif
+                lb.wait_front(1); }
             volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lb.get_read_ptr());
             for (uint32_t e = 0; e < N_ELEM; ++e) {
                 for (uint32_t tb = 0; tb < T / 8; ++tb) {
@@ -329,7 +345,7 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
             ib.push_back(1);
         }
 #ifdef SKSZ_STAT2
-        if (*sem_n2 >= 1) {
+        if (!sent2 && *sem_n2 >= 1) {
             round2();
         }
 #endif
@@ -340,7 +356,15 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
             for (uint32_t i = 0; i < F_TILE / 4; ++i) {
                 d0[i] = 0;
             }
-            { SKZ("SKZ-HR-KWAIT"); ob.wait_front(1); }
+            { SKZ("SKZ-HR-KWAIT");
+#ifdef SKSZ_STAT2
+                while (!sent2 && !ob.pages_available_at_front(1)) {
+                    if (*sem_n2 >= 1) {
+                        round2();
+                    }
+                }
+#endif
+                ob.wait_front(1); }
             volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ob.get_read_ptr());
             for (uint32_t e = 0; e < N_ELEM; ++e) {
                 for (uint32_t tb = 0; tb < T / 8; ++tb) {
