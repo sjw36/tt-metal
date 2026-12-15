@@ -160,6 +160,11 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
         }
         sent2 = true;
     };
+    // the statistic polled densely (every coefficient row, every 128 words of a zero fill, every element of a
+    // permute, before each wait), so a chip sends round two within about half a us of the statistic's arrival
+#define SKSZ_POLL2() do { if (!sent2 && *sem_n2 >= 1) { round2(); } } while (0)
+#else
+#define SKSZ_POLL2() do { } while (0)
 #endif
     if constexpr (TP > 1) { SKZ("SKZ-HR-OPEN");
         if (sc != nullptr && sc->open[0]) {
@@ -267,12 +272,19 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
     // 4. the coefficient: row r of every column = R[r, MIX_COL]
     {
         DataflowBuffer rb(cb_r), kb(cb_coef);
-        { SKZ("SKZ-HR-RWAIT"); rb.wait_front(1); }
+        { SKZ("SKZ-HR-RWAIT");
+#ifdef SKSZ_STAT2
+            while (!rb.pages_available_at_front(1)) {  // polled while the TP sum is computed
+                SKSZ_POLL2();
+            }
+#endif
+            rb.wait_front(1); }
         kb.reserve_back(1);
         volatile tt_l1_ptr uint32_t* r = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rb.get_read_ptr());
         volatile tt_l1_ptr uint32_t* k = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kb.get_write_ptr());
         constexpr uint32_t cf = MIX_COL / 16, cc = MIX_COL % 16;
         for (uint32_t row = 0; row < 32; ++row) {
+            SKSZ_POLL2();
             const uint32_t fr = row / 16, rr = row % 16;
             const uint32_t v = r[(fr * 2 + cf) * 256 + rr * 16 + cc];
             for (uint32_t fc = 0; fc < 2; ++fc) {
@@ -320,10 +332,14 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
             ib.reserve_back(1);
             volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ib.get_write_ptr());
             for (uint32_t i = 0; i < F_TILE / 4; ++i) {
+                if ((i & 127u) == 0) {
+                    SKSZ_POLL2();
+                }
                 z[i] = 0;
             }
             { SKZ("SKZ-HR-LWAIT");
 #ifdef SKSZ_STAT2
+                SKSZ_POLL2();
                 while (!sent2 && !lb.pages_available_at_front(1)) {
                     if (*sem_n2 >= 1) {
                         round2();
@@ -333,6 +349,7 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
                 lb.wait_front(1); }
             volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lb.get_read_ptr());
             for (uint32_t e = 0; e < N_ELEM; ++e) {
+                SKSZ_POLL2();
                 for (uint32_t tb = 0; tb < T / 8; ++tb) {
                     volatile tt_l1_ptr uint32_t* s = src + row_base(e, tb);
                     volatile tt_l1_ptr uint32_t* d = z + sk_base(e, tb);
@@ -354,10 +371,14 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
             cbb.reserve_back(1);
             volatile tt_l1_ptr uint32_t* d0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbb.get_write_ptr());
             for (uint32_t i = 0; i < F_TILE / 4; ++i) {
+                if ((i & 127u) == 0) {
+                    SKSZ_POLL2();
+                }
                 d0[i] = 0;
             }
             { SKZ("SKZ-HR-KWAIT");
 #ifdef SKSZ_STAT2
+                SKSZ_POLL2();
                 while (!sent2 && !ob.pages_available_at_front(1)) {
                     if (*sem_n2 >= 1) {
                         round2();
@@ -367,6 +388,7 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
                 ob.wait_front(1); }
             volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ob.get_read_ptr());
             for (uint32_t e = 0; e < N_ELEM; ++e) {
+                SKSZ_POLL2();
                 for (uint32_t tb = 0; tb < T / 8; ++tb) {
                     volatile tt_l1_ptr uint32_t* s = src + sk_base(e, tb);
                     volatile tt_l1_ptr uint32_t* d = d0 + row_base(e, tb);
