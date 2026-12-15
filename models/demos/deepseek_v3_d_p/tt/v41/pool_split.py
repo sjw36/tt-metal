@@ -69,6 +69,14 @@ OWNQ = "ownq" in POOL_SPLIT
 GTK = "gtk" in POOL_SPLIT
 XROWS = "xrows" in POOL_SPLIT
 PS_CHECK = int(os.environ.get("V41_POOL_SPLIT_CHECK", "0") or 0)
+# V41_POOL_SPLIT_X2=<words> (timing only): each named program of the kv staging
+# and write path issued twice, the first result discarded, to measure its own cost in the stage step by difference
+# (gather: kv_gather; ag: the staging all-gather; copy: copy_pages into the staging region; own: own_writes). Every
+# duplicate writes what the single call writes (a discarded tensor, or the same bytes again), so the step's results
+# are unchanged.
+X2 = frozenset(p for p in os.environ.get("V41_POOL_SPLIT_X2", "").split(",") if p)
+assert X2 <= {"gather", "ag", "copy", "own"}, f"V41_POOL_SPLIT_X2={sorted(X2)}: gather, ag, copy, own"
+assert not X2 or "kv" in POOL_SPLIT, "V41_POOL_SPLIT_X2 times the kv staging: needs kv"
 _ps_checked: dict = {}
 POSITIONAL = "pos" in POOL_SPLIT  # stage_rows returns no positions
 assert not OWNQ or {"bq", "wred", "w0"} <= _ik.IXL, "V41_POOL_SPLIT=ownq needs V41_IXL=bq,wred,w0 (their writers)"
@@ -214,6 +222,12 @@ class SplitOwners:
         first row (``(i // tp) * stride``) on its owner's column, the sentinel on the others."""
         n = int(idx.shape[3])
         key = (n, stride)
+        if "own" in X2 and not getattr(self, "_x2_own", False):  # V41_POOL_SPLIT_X2=own: issued twice
+            self._x2_own = True
+            try:
+                ttnn.deallocate(self.own_writes(idx, stride))
+            finally:
+                self._x2_own = False
         if key not in self._write_tables:
             self._write_tables[key] = {
                 c: [(i, self.local(i) * stride) if self.owner(i) == c else (SENTINEL, 0) for i in range(n)]
@@ -365,12 +379,19 @@ def stage_rows(pool, src: int, sel, ccl, copy_pages):
     split, kv = pool.split, pool.kv[src]
     k = int(sel.shape[3])
     base_of = [pool.comp_row(src) + split.local(split.user(c, 0)) * pool.slots[src].cap for c in range(split.tp)]
+    if X2:
+        say_once("x2", f"X2 {sorted(X2)}: issued twice (timing only)")
+    if "gather" in X2:
+        ttnn.deallocate(kv_gather(kv, sel, base_of, k))
     mine = kv_gather(kv, sel, base_of, k)
+    if "ag" in X2:
+        ttnn.deallocate(ccl.tp_all_gather(mine, dim=2))
     gathered = ccl.tp_all_gather(mine, dim=2)  # [1, 1, 16 * tp * K, 32]: column c's user c's rows, c in order
     ttnn.deallocate(mine)
     staging = pool.staging_row(src)
     assert staging % 2 == 0, staging
-    copy_pages(gathered, kv, pool.zero_page(), dst_page=staging // 2, row0=0, pages_per_group=4, rows_per_group=0)
+    for _ in range(2 if "copy" in X2 else 1):
+        copy_pages(gathered, kv, pool.zero_page(), dst_page=staging // 2, row0=0, pages_per_group=4, rows_per_group=0)
     ttnn.deallocate(gathered)
     if POSITIONAL:  # V41_POOL_SPLIT=...,pos: the positions are fused_index_rows' (positional=True)
         return None
