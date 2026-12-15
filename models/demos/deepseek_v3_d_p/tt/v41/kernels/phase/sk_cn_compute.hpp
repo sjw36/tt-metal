@@ -52,6 +52,7 @@
 #include "phase/sk_qdq_sfpu.hpp"  // the QDQ SFPU helpers, shared with sk_out_compute.hpp
 
 #include "phase/skp_fmt.hpp"  // the skp:: shims of the format-reading compute API calls; the API itself unless SKP_SHIMS
+#include "phase/skz.hpp"  // SKZ(name) a device-profiler zone under -DSKZ_ZONES, else nothing
 
 template <uint32_t CTO>
 inline void phase_sk_cn_compute(const uint32_t RT0) {
@@ -94,8 +95,9 @@ inline void phase_sk_cn_compute(const uint32_t RT0) {
     skp::copy_init(cb_in);
 
     // A. the collapse (mhc_mix_compute.cpp, J = 1, K = N)
-    coef.wait_front(N);
-    in.wait_front(NU * N);
+    { SKZ("SKZ-CC-KWAIT"); coef.wait_front(N); }
+    { SKZ("SKZ-CC-XWAIT"); in.wait_front(NU * N); }
+    { SKZ("SKZ-CC-A");
     hb.reserve_back(NU);
     tile_regs_acquire();
     skp::copy_tile(cb_coef, 0, COEF);
@@ -125,8 +127,10 @@ inline void phase_sk_cn_compute(const uint32_t RT0) {
     hb.push_back(NU);
     in.pop_front(NU * N);
     coef.pop_front(N);
+    }
 
     // B. h * h (fp32), then its row sums
+    { SKZ("SKZ-CC-B");
     hb.wait_front(NU);
     skp::reconf_a(cb_h);
     skp::copy_init(cb_h);
@@ -166,11 +170,12 @@ inline void phase_sk_cn_compute(const uint32_t RT0) {
     np.push_back(1);
     sq.pop_front(NU);
     eb.pop_front(1);  // E popped, so a next phase can reserve it
+    }
 
     // C. the head: the chip's statistic, in bf16
     if (is_head) {
-        DataflowBuffer pp(cb_np2), ns(cb_nsb);
-        pp.wait_front(NCORES);
+        DataflowBuffer pp(cb_np2), ns(cb_nsb); SKZ("SKZ-CC-C");
+        { SKZ("SKZ-CC-PWAIT"); pp.wait_front(NCORES); }
         skp::reconf_a(cb_np2);
         skp::copy_init(cb_np2);
         skp::pack_reconf(cb_nsb);
@@ -193,7 +198,8 @@ inline void phase_sk_cn_compute(const uint32_t RT0) {
     }
 
     // D. the norm
-    nc.wait_front(1);
+    { SKZ("SKZ-CC-NCWAIT"); nc.wait_front(1); }
+    { SKZ("SKZ-CC-D");
     gb.wait_front(NU);
     skp::pack_reconf(cb_o);
     ob.reserve_back(NU);
@@ -233,8 +239,9 @@ inline void phase_sk_cn_compute(const uint32_t RT0) {
     nc.pop_front(1);
     gb.pop_front(NU);
     hb.pop_front(NU);
+    }
 
-    if constexpr (QDQ) {  // E. the FP8 QDQ of each normed tile (the writer pops cb_o only after cb_q)
+    if constexpr (QDQ) { SKZ("SKZ-CC-E");  // E. the FP8 QDQ of each normed tile (the writer pops cb_o only after cb_q)
         DataflowBuffer scal(cb_scaler), absb(cb_abs), scale(cb_scale), sbc(cb_sbc), qb(cb_q);
         auto pack_one = [&](uint32_t cb_out) {
             tile_regs_commit();

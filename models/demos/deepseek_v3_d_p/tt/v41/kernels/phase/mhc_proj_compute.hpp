@@ -35,6 +35,7 @@
 #include "api/dataflow/dataflow_buffer.h"
 
 #include "phase/skp_fmt.hpp"  // the skp:: shims of the format-reading compute API calls; the API itself unless SKP_SHIMS
+#include "phase/skz.hpp"  // SKZ(name) a device-profiler zone under -DSKZ_ZONES, else nothing
 
 template <uint32_t CTO>
 inline void phase_mhc_proj_compute(const uint32_t RT0) {
@@ -74,11 +75,11 @@ inline void phase_mhc_proj_compute(const uint32_t RT0) {
     skp::startup(cb_w, cb_x, cb_out);
     consts.wait_front(1);
 
-    for (uint32_t r = 0; r < row_count; ++r) {
+    for (uint32_t r = 0; r < row_count; ++r) { SKZ("SKZ-PC-ROW");
         tile_regs_acquire();
         for (uint32_t b = 0; b < nb_count; ++b) {
-            x.wait_front(BK);
-            w.wait_front(BK);
+            { SKZ("SKZ-PC-XWAIT"); x.wait_front(BK); }
+            { SKZ("SKZ-PC-WWAIT"); w.wait_front(BK); }
             matmul_init(cb_x, cb_w, 0);
             for (uint32_t i = 0; i < BK; ++i) {
                 matmul_tiles(cb_x, cb_w, i, i, MIX);  // DST[MIX] += x_k @ w_k

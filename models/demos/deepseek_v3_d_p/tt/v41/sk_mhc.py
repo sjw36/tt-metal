@@ -33,6 +33,13 @@ _KERNELS = "models/demos/deepseek_v3_d_p/tt/v41/kernels"
 F_TILE = 4096
 _PROJ_BK, _PROJ_X_BLOCKS = 8, 6  # mhc.py's
 _GSEMS = {}  # mesh id -> (gsem_ready, gsem_rx): made once, before any capture, shared by every SkSplit of the mesh
+# V41_SKZ=all (every SkSplit) or alt (the even-numbered layer pairs of construction: SkSplit k
+# zoned when (k // 2) % 2 == 0, so both sites of a layer agree) compiles the kernels with -DSKZ_ZONES, the device
+# profiler's zones around each wait and phase (kernels/phase/skz.hpp); unset, the descriptors are the baseline's
+SKZ = os.environ.get("V41_SKZ", "")
+assert SKZ in ("", "all", "alt"), f"V41_SKZ={SKZ!r}: all or alt"
+assert not SKZ or not sk_seg.SEG_B, "V41_SKZ: the standalone SkSplit only (V41_SK_SEG unset)"
+_SKZ_N = [0]
 
 
 def _f32(v: float) -> int:
@@ -97,6 +104,12 @@ class SkSplit:
         self.gsem_split = [ttnn.create_global_semaphore(self.mesh, self.cores, 0) for _ in range(3)]
         # the Sinkhorn on the SFPU (mhc_sinkhorn_sfpu.h; V41_SK_MHC=split,sfpu) or in its matmul form (bit-identical)
         self.sfpu = ("sfpu" in SK_MHC) if sfpu is None else bool(sfpu)
+        self.zones = SKZ == "all" or (SKZ == "alt" and (_SKZ_N[0] // 2) % 2 == 0)
+        if SKZ:
+            from loguru import logger
+
+            logger.info(f"V41_SKZ={SKZ}: SkSplit {_SKZ_N[0]} on mesh {id(self.mesh)} zones {int(self.zones)}")
+            _SKZ_N[0] += 1
         self.timer = None
         if timers:
             import torch
@@ -365,8 +378,9 @@ class SkSplit:
                         ra = ttnn.RuntimeArgs()
                         for (cx, cy), args in rt[role][risc].items():
                             ra[cx][cy] = list(args)
+                        zd = {"defines": [("SKZ_ZONES", "1")]} if self.zones else {}  # sksplit-zones
                         kernels.append(ttnn.KernelDescriptor(kernel_source=f"{_KERNELS}/{name}.cpp", core_ranges=pieces.roles[role]["cores"],
-                                                             compile_time_args=ct, runtime_args=ra, config=config))
+                                                             compile_time_args=ct, runtime_args=ra, config=config, **zd))
                 sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=self.cores, initial_value=0) for s in pieces.sems]
                 prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=pieces.cbs)
                 ref = prog.kernels[3].runtime_args[0][0]  # the hub reader: the index word, then the connections

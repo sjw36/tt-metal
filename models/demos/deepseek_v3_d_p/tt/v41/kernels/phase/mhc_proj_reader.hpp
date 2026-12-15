@@ -25,6 +25,7 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
 #include "seg_conn.hpp"  // the segment gate
+#include "phase/skz.hpp"  // SKZ(name) a device-profiler zone under -DSKZ_ZONES, else nothing
 
 template <uint32_t CTO>
 inline void phase_mhc_proj_reader(const uint32_t RT0, SegConns* sc = nullptr) {
@@ -73,7 +74,7 @@ inline void phase_mhc_proj_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     if (sc != nullptr) {
         sc->gate();  // the previous phase's outputs are written and every core has reset (x, the streams)
     }
-    for (uint32_t r = row_start; r < row_start + row_count; ++r) {
+    for (uint32_t r = row_start; r < row_start + row_count; ++r) { SKZ("SKZ-PR-X");
         const uint32_t b0 = nb_count == NB ? r % NB : 0;  // rows start at different blocks: spread DRAM reads
         for (uint32_t i = 0; i < nb_count; ++i) {
             const uint32_t k0 = (nb_start + (b0 + i) % nb_count) * BK;

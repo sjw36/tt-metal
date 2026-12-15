@@ -38,6 +38,7 @@
 #include "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/mhc_split_sinkhorn/device/kernels/compute/mhc_sinkhorn_sfpu.h"
 
 #include "phase/skp_fmt.hpp"  // the skp:: shims of the format-reading compute API calls; the API itself unless SKP_SHIMS
+#include "phase/skz.hpp"  // SKZ(name) a device-profiler zone under -DSKZ_ZONES, else nothing
 
 template <uint32_t CTO>
 struct SplitHubCompute {
@@ -206,12 +207,12 @@ uint32_t cb, uint32_t n, uint32_t out, uint32_t out2) {
     skp::startup(CB_P, CB_CONSTS, CB_S);  // must precede any other compute work
 
     // 1. the chip's sum of the K splits; 2. the TP sum
-    sum_tiles(CB_P, S, CB_S, CB_S);
-    sum_tiles(CB_T, TP, CB_R, CB_R2);
+    SKZ_ONLY({ SKZ("SKZ-HC-PWAIT"); CircularBuffer(CB_P).wait_front(S); }) { SKZ("SKZ-HC-PSUM"); sum_tiles(CB_P, S, CB_S, CB_S); }
+    SKZ_ONLY({ SKZ("SKZ-HC-TWAIT"); CircularBuffer(CB_T).wait_front(TP); }) { SKZ("SKZ-HC-TSUM"); sum_tiles(CB_T, TP, CB_R, CB_R2); }
 
     // 3. the mix: mixes = R * rsqrt(coefficient), the coefficient the reader's column broadcast of R[:, mix_col]
     {
-        CircularBuffer r2(CB_R2), coef(CB_COEF), mx(CB_MIXES);
+        CircularBuffer r2(CB_R2), coef(CB_COEF), mx(CB_MIXES); SKZ("SKZ-HC-MIX");
         r2.wait_front(1);
         coef.wait_front(1);
         skp::reconf_a(CB_COEF);
@@ -237,6 +238,7 @@ uint32_t cb, uint32_t n, uint32_t out, uint32_t out2) {
     CircularBuffer cb_consts(CB_CONSTS), cb_mixes(CB_MIXES);
     cb_consts.wait_front(8);
     cb_mixes.wait_front(1);
+    { SKZ("SKZ-HC-PP");
     if constexpr (SFPU_SINKHORN) {
         mm(CB_MIXES, SEL_COMB, CB_TMP);
         add_bias(CB_TMP, BASE_COMB, CB_LOG);
@@ -261,11 +263,12 @@ uint32_t cb, uint32_t n, uint32_t out, uint32_t out2) {
     add_bias(CB_TMP, BASE_POST, CB_MA);
     unary(CB_MA, OP_SIGMOID, 0, CB_MB);
     unary(CB_MB, OP_MUL2, TWO_BITS, CB_POST);
+    }
     cb_mixes.pop_front(1);
     if constexpr (SFPU_SINKHORN) {
         // mhc_split_sinkhorn_compute.cpp's SFPU branch, unchanged: the reader has permuted the logits into CB_SKIN
-        CircularBuffer cb_skin(CB_SKIN), cb_skout(CB_SKOUT);
-        cb_skin.wait_front(1);
+        CircularBuffer cb_skin(CB_SKIN), cb_skout(CB_SKOUT); SKZ("SKZ-HC-SINK");
+        { SKZ("SKZ-HC-SKWAIT"); cb_skin.wait_front(1); }
         skp::reconf_a(CB_SKIN);
         skp::copy_init(CB_SKIN);
         tile_regs_acquire();

@@ -21,6 +21,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "phase/skz.hpp"  // SKZ(name) a device-profiler zone under -DSKZ_ZONES, else nothing
 
 template <uint32_t CTO>
 inline void phase_sk_split_writer(const uint32_t RT0) {
@@ -47,7 +48,7 @@ inline void phase_sk_split_writer(const uint32_t RT0) {
     const uint32_t page = get_local_cb_interface(cb_out).fifo_page_size;
     // one tile row (r = 0): mhc_proj_writer.cpp's block order for row 0
     const uint32_t b0 = 0;
-    for (uint32_t i = 0; i < nb_count; ++i) {
+    for (uint32_t i = 0; i < nb_count; ++i) { SKZ("SKZ-PW-W");
         const uint32_t k0 = (nb_start + (b0 + i) % nb_count) * BK;
         w.reserve_back(BK);
         for (uint32_t b = 0; b < BK; ++b) {
@@ -57,12 +58,12 @@ inline void phase_sk_split_writer(const uint32_t RT0) {
         w.push_back(BK);
     }
     (void)NB;
-    dfb.wait_front(1);
+    { SKZ("SKZ-PW-OWAIT"); dfb.wait_front(1); }
     const uint32_t src = get_read_ptr(cb_out);
     const uint64_t dst = get_noc_addr(hub_x, hub_y, get_write_ptr(cb_p) + split * page);
-    noc_async_write(src, dst, page);
+    { SKZ("SKZ-PW-SEND"); noc_async_write(src, dst, page);
     noc_async_write_barrier();
     noc_semaphore_inc(get_noc_addr(hub_x, hub_y, sem_p_id), 1);  // a global semaphore's address
-    noc_async_atomic_barrier();
+    noc_async_atomic_barrier(); }
     dfb.pop_front(1);
 }

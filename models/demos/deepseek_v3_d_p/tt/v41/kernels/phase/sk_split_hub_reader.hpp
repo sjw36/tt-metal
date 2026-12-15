@@ -30,6 +30,7 @@
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 #include "seg_conn.hpp"  // the segment's once-opened connections
+#include "phase/skz.hpp"  // SKZ(name) a device-profiler zone under -DSKZ_ZONES, else nothing
 
 template <uint32_t CTO>
 inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr) {
@@ -116,7 +117,7 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
             conn.send_payload_flush_blocking_from_address((uint32_t)h, sizeof(PACKET_HEADER_TYPE));
         }
     };
-    if constexpr (TP > 1) {
+    if constexpr (TP > 1) { SKZ("SKZ-HR-OPEN");
         if (sc != nullptr && sc->open[0]) {
             fp = &sc->m[0];
             own_c = false;
@@ -144,7 +145,7 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
     }
 
     // 1. the Sinkhorn's constants
-    {
+    { SKZ("SKZ-HR-CONST");
         const auto s_consts = TensorAccessor(consts_args, consts_addr, F_TILE);
         DataflowBuffer cc(cb_consts);
         cc.reserve_back(NCONST);
@@ -157,7 +158,7 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
     }
 
     // 2. the K splits' partials
-    {
+    { SKZ("SKZ-HR-PWAIT");
         DataflowBuffer pb(cb_p);
         pb.reserve_back(S);
         volatile tt_l1_ptr uint32_t* sem_p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_p_id);  // a global semaphore's address
@@ -173,7 +174,7 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
     const uint32_t t_base = tb.get_write_ptr();
     {
         DataflowBuffer sb(cb_s);
-        sb.wait_front(1);
+        { SKZ("SKZ-HR-SWAIT"); sb.wait_front(1); }
         const uint32_t src = sb.get_read_ptr();
         const uint32_t mine = t_base + my_pos * F_TILE;
         noc_async_write(src, get_noc_addr(my_nx, my_ny, mine), F_TILE);
@@ -183,7 +184,7 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
             // the chip's norm statistic (bf16, column 0 of the head collapse core's tile) into the projection's
             // spare column SCOL, so the TP exchange and sum carry it; the projection's columns are untouched
             volatile tt_l1_ptr uint32_t* sem_n = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_n_id);
-            noc_semaphore_wait_min(sem_n, 1);
+            { SKZ("SKZ-HR-NWAIT"); noc_semaphore_wait_min(sem_n, 1); }
             *sem_n = 0;
             volatile tt_l1_ptr uint16_t* st = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_nsb));
             volatile tt_l1_ptr uint32_t* m = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mine);
@@ -194,12 +195,12 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
         }
         stamp(1);
         if constexpr (TP > 1) {
-            noc_semaphore_wait_min(gsem_ready, TP - 1);
+            { SKZ("SKZ-HR-RDY"); noc_semaphore_wait_min(gsem_ready, TP - 1); }
             noc_semaphore_inc(get_noc_addr(my_nx, my_ny, gsem_ready_addr), (uint32_t)(0u - (TP - 1)));
-            for (uint32_t p = 0; p < TP - 1; ++p) {
+            { SKZ("SKZ-HR-SEND"); for (uint32_t p = 0; p < TP - 1; ++p) {
                 send(p, mine, safe_get_noc_addr(my_nx, my_ny, mine, 0), F_TILE, false);  // with the rx increment
-            }
-            noc_semaphore_wait_min(gsem_rx, TP - 1);
+            } }
+            { SKZ("SKZ-HR-RX"); noc_semaphore_wait_min(gsem_rx, TP - 1); }
             noc_semaphore_inc(get_noc_addr(my_nx, my_ny, gsem_rx_addr), (uint32_t)(0u - (TP - 1)));
         }
     }
@@ -209,7 +210,7 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
     // 4. the coefficient: row r of every column = R[r, MIX_COL]
     {
         DataflowBuffer rb(cb_r), kb(cb_coef);
-        rb.wait_front(1);
+        { SKZ("SKZ-HR-RWAIT"); rb.wait_front(1); }
         kb.reserve_back(1);
         volatile tt_l1_ptr uint32_t* r = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rb.get_read_ptr());
         volatile tt_l1_ptr uint32_t* k = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kb.get_write_ptr());
@@ -225,7 +226,7 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
             }
         }
         kb.push_back(1);
-        if constexpr (NORM) {
+        if constexpr (NORM) { SKZ("SKZ-HR-BCAST");
             // the TP-summed tile (its column SCOL the full width's sum of squares) to every collapse core
             const uint32_t src = rb.get_read_ptr(), dst = get_write_ptr(cb_nr);
             for (uint32_t i = 0; i < NCN; ++i) {
@@ -255,7 +256,7 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
             for (uint32_t i = 0; i < F_TILE / 4; ++i) {
                 z[i] = 0;
             }
-            lb.wait_front(1);
+            { SKZ("SKZ-HR-LWAIT"); lb.wait_front(1); }
             volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lb.get_read_ptr());
             for (uint32_t e = 0; e < N_ELEM; ++e) {
                 for (uint32_t tb = 0; tb < T / 8; ++tb) {
@@ -276,7 +277,7 @@ inline void phase_sk_split_hub_reader(const uint32_t RT0, SegConns* sc = nullptr
             for (uint32_t i = 0; i < F_TILE / 4; ++i) {
                 d0[i] = 0;
             }
-            ob.wait_front(1);
+            { SKZ("SKZ-HR-KWAIT"); ob.wait_front(1); }
             volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ob.get_read_ptr());
             for (uint32_t e = 0; e < N_ELEM; ++e) {
                 for (uint32_t tb = 0; tb < T / 8; ++tb) {

@@ -11,6 +11,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "phase/skz.hpp"  // SKZ(name) a device-profiler zone under -DSKZ_ZONES, else nothing
 
 // Writes the three per-token-tile outputs (pre, post, comb) back to DRAM.
 template <uint32_t CTO>
@@ -41,8 +42,8 @@ inline void phase_sk_split_hub_writer(const uint32_t RT0) {
 
     // the three writes of a token-tile in flight together, one barrier (each output CB has two slots,
     // so the compute kernel is never held by a write)
-    for (uint32_t t = 0; t < num_token_tiles; ++t) {
-        cbp.wait_front(1);
+    for (uint32_t t = 0; t < num_token_tiles; ++t) { SKZ("SKZ-HW-T");
+        { SKZ("SKZ-HW-WAIT"); cbp.wait_front(1); }
         noc.async_write(cbp, s_pre, pre_page, {}, {.page_id = start_tile + t});
         cbq.wait_front(1);
         noc.async_write(cbq, s_post, post_page, {}, {.page_id = start_tile + t});

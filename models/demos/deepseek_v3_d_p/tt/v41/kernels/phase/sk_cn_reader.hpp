@@ -29,6 +29,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "seg_conn.hpp"  // the segment gate
+#include "phase/skz.hpp"  // SKZ(name) a device-profiler zone under -DSKZ_ZONES, else nothing
 
 template <uint32_t CTO>
 inline void phase_sk_cn_reader(const uint32_t RT0, SegConns* sc = nullptr) {
@@ -107,7 +108,7 @@ inline void phase_sk_cn_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     }
 
     // 1. E
-    {
+    { SKZ("SKZ-CR-E");
         DataflowBuffer eb(cb_e);
         eb.reserve_back(1);
         noc_async_read(s_e.get_noc_addr(0), eb.get_write_ptr(), F_TILE);
@@ -115,12 +116,12 @@ inline void phase_sk_cn_reader(const uint32_t RT0, SegConns* sc = nullptr) {
         eb.push_back(1);
     }
 
-    noc_async_read_barrier();
+    { SKZ("SKZ-CR-RDW"); noc_async_read_barrier(); }
     in.push_back(NU * N);
     gb.push_back(NU);
 
     // 3. the coefficients: this core's tile (if any) to every collapse core, then all N awaited
-    if (me < N) {
+    if (me < N) { SKZ("SKZ-CR-COEF");
         volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cf_base + N * F_TILE);
         volatile tt_l1_ptr uint32_t* k = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cf_base + me * F_TILE);
         for (uint32_t r = 0; r < 32; ++r) {
@@ -143,7 +144,7 @@ inline void phase_sk_cn_reader(const uint32_t RT0, SegConns* sc = nullptr) {
             noc_semaphore_inc(get_noc_addr(nx, ny, sem_k_id), 1);  // a global semaphore's address
         }
     }
-    {
+    { SKZ("SKZ-CR-KWAIT");
         volatile tt_l1_ptr uint32_t* sem_k = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_k_id);
         noc_semaphore_wait_min(sem_k, N);
         *sem_k = 0;  // the counter's waiter resets it
@@ -152,7 +153,7 @@ inline void phase_sk_cn_reader(const uint32_t RT0, SegConns* sc = nullptr) {
 
     // 4. the head: every collapse core's partial row sums
     if (is_head) {
-        DataflowBuffer pb(cb_np2);
+        DataflowBuffer pb(cb_np2); SKZ("SKZ-CR-PWAIT");
         pb.reserve_back(NCORES);
         volatile tt_l1_ptr uint32_t* sem_p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_p_id);
         noc_semaphore_wait_min(sem_p, NCORES);
@@ -162,9 +163,9 @@ inline void phase_sk_cn_reader(const uint32_t RT0, SegConns* sc = nullptr) {
 
     // 5. the full width's sum of squares, from the hub
     {
-        DataflowBuffer rb(cb_nr), cb(cb_nc);
+        DataflowBuffer rb(cb_nr), cb(cb_nc); SKZ("SKZ-CR-NC");
         volatile tt_l1_ptr uint32_t* sem_c = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_c_id);
-        noc_semaphore_wait_min(sem_c, 1);
+        { SKZ("SKZ-CR-CWAIT"); noc_semaphore_wait_min(sem_c, 1); }
         *sem_c = 0;
         cb.reserve_back(1);
         volatile tt_l1_ptr uint32_t* r = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rb.get_write_ptr());

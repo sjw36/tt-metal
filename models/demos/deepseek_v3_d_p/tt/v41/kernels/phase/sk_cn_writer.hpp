@@ -20,6 +20,7 @@
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "phase/skz.hpp"  // SKZ(name) a device-profiler zone under -DSKZ_ZONES, else nothing
 
 template <uint32_t CTO>
 inline void phase_sk_cn_writer(const uint32_t RT0) {
@@ -52,8 +53,8 @@ inline void phase_sk_cn_writer(const uint32_t RT0) {
 
     // 1. the partial, to the head (cb_np2's slots sit at the same L1 address on every core of the program)
     {
-        DataflowBuffer np(cb_np);
-        np.wait_front(1);
+        DataflowBuffer np(cb_np); SKZ("SKZ-CW-NP");
+        { SKZ("SKZ-CW-NPWAIT"); np.wait_front(1); }
         const uint32_t dst = get_write_ptr(cb_np2) + slot * F_TILE;
         noc_async_write(np.get_read_ptr(), get_noc_addr(head_x, head_y, dst), F_TILE);
         noc_async_write_barrier();
@@ -63,7 +64,7 @@ inline void phase_sk_cn_writer(const uint32_t RT0) {
 
     // 2. the head: the chip's statistic, to the hub
     if (is_head) {
-        DataflowBuffer ns(cb_nsb);
+        DataflowBuffer ns(cb_nsb); SKZ("SKZ-CW-NS");
         ns.wait_front(1);
         noc_async_write(ns.get_read_ptr(), get_noc_addr(hub_x, hub_y, get_write_ptr(cb_nsb)), B_TILE);
         noc_async_write_barrier();
@@ -73,15 +74,15 @@ inline void phase_sk_cn_writer(const uint32_t RT0) {
 
     // 3. the normed tiles
     {
-        const auto s_out = TensorAccessor(out_args, out_addr, B_TILE);
+        const auto s_out = TensorAccessor(out_args, out_addr, B_TILE); SKZ("SKZ-CW-OUT");
         DataflowBuffer ob(cb_o);
-        ob.wait_front(NU);
+        { SKZ("SKZ-CW-OWAIT"); ob.wait_front(NU); }
         const uint32_t src = ob.get_read_ptr();
         for (uint32_t b = 0; b < NU; ++b) {
             noc_async_write(src + b * B_TILE, s_out.get_noc_addr(col0 + b), B_TILE);
         }
         noc_async_write_barrier();
-        if constexpr (QDQ) {  // cb_o stays until the compute has read it for the QDQ
+        if constexpr (QDQ) { SKZ("SKZ-CW-Q");  // cb_o stays until the compute has read it for the QDQ
             const auto s_q = TensorAccessor(q_args, get_arg_val<uint32_t>(RT0 + 10), B_TILE);
             DataflowBuffer qb(cb_q);
             for (uint32_t b = 0; b < NU; ++b) {
