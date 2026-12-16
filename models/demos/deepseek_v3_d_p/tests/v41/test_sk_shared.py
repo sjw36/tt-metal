@@ -7,10 +7,19 @@
 the host's concatenation (word for word), the shared partial against the record's ops on the same x (three
 ``ttnn.matmul`` and ``clamped_silu_glu`` as ``SkSharedPartial.partial`` runs them, before its TP reduce) and against
 a host fp32 reference, the router's outputs against the gate fold alone (word for word), traced against eager, and
-the traced time of the program with and without the shared phase."""
+the traced time of the program with and without the shared phase.
+
+``V41_WRM_PROBE=1`` (the ceiling
+probe): the job sets the served router words (``V41_SK_MOE`` as the baseline serves it, ``V41_SK_CBS=arena``) and
+``V41_SK_MOE_TIMERS=1``; the shared form is called ``standalone=True`` so ``one`` does not defer it; the router's
+outputs compared word for word include the out core's row-major and gathered tiles (``rmout``, ``wgx``); and each
+traced replay (20 of 10 calls, two passes, each form) reads the last call's stamps: the out core's start, choice and
+counts, and the shared cores' reader and writer ends. No kernel, CB, semaphore or L1 change."""
 
 import json
 import os
+import statistics
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -22,7 +31,90 @@ from models.demos.deepseek_v3_d_p.tests.v41.galaxy_meshes import galaxy_meshes
 from models.demos.deepseek_v3_d_p.tests.v41.test_sk_chain import _trace_us
 from models.demos.deepseek_v3_d_p.tt.v41.expert_replica import ReplicaPlan
 from models.demos.deepseek_v3_d_p.tt.v41.sk_attn import _column_copy
+from models.demos.deepseek_v3_d_p.tt.v41 import sk_moe
 from models.demos.deepseek_v3_d_p.tt.v41.sk_moe import SkTopk
+
+WRM = os.environ.get("V41_WRM_PROBE", "0") == "1"
+WRM_MHZ = 1350.0  # the 32-bit wall clock
+
+
+def _rel(a: int, b: int) -> float:
+    """b - a in us, signed (32-bit wall clock)."""
+    d = (b - a) & 0xFFFFFFFF
+    if d >= 1 << 31:
+        d -= 1 << 32
+    return d / WRM_MHZ
+
+
+def _page(t) -> list:
+    """a timer page, every chip of its mesh (row-major): [[uint32 words] a chip]"""
+    return [[int(v) & 0xFFFFFFFF for v in ttnn.to_torch(d).flatten().tolist()] for d in ttnn.get_device_tensors(t)]
+
+
+def _stamps(sk, tp: int) -> list:
+    """the last call's stamps a chip: {start, choice, counts (us from start), s_end (us from the choice: the last
+    shared core's reader or writer end), s_rd_end / s_wr_end (the same, readers / writers only)}"""
+    tk = _page(sk.timer)
+    sh = _page(sk.stimer) if sk.stimer is not None else None
+    ns = 5 * sk.gx if sk.shared is not None else 0
+    out = []
+    for c, words in enumerate(tk):
+        r = c // tp  # SP rank = mesh row
+        t = words[16 * r : 16 * r + 12]
+        e = {"chip": c, "raw_start": t[0], "raw_choice": t[6], "raw_counts": t[9]}
+        if t[0] and t[6]:
+            e["choice"] = round(_rel(t[0], t[6]), 3)
+            e["counts"] = round(_rel(t[0], t[9]), 3) if t[9] else None
+        if sh is not None and t[6]:
+            w = sh[c]
+            rd = [w[16 * i] for i in range(ns) if w[16 * i]]
+            wr = [w[16 * (ns + i)] for i in range(ns) if w[16 * (ns + i)]]
+            e["s_cores"] = [len(rd), len(wr)]
+            e["s_rd_end"] = round(max(_rel(t[6], x) for x in rd), 3) if rd else None
+            e["s_wr_end"] = round(max(_rel(t[6], x) for x in wr), 3) if wr else None
+            ends = rd + wr
+            e["s_end"] = round(max(_rel(t[6], x) for x in ends), 3) if ends else None
+        out.append(e)
+    return out
+
+
+def _trace_stamped(mesh_device, fn, calls: int, replays: int, sk, tp: int) -> dict:
+    """test_sk_chain._trace_us's timing (median of ``replays`` replays of ``calls`` calls), and after each replay
+    (outside the timed span) the last call's stamps on every chip"""
+    for _ in range(2):
+        ttnn.deallocate(fn())
+    ttnn.synchronize_device(mesh_device)
+    tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    outs = [fn() for _ in range(calls)]
+    ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+    ttnn.synchronize_device(mesh_device)
+    times, stamps = [], []
+    for _ in range(replays):
+        t0 = time.perf_counter()
+        ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh_device)
+        times.append((time.perf_counter() - t0) / calls * 1e6)
+        stamps.append(_stamps(sk, tp))
+    ttnn.release_trace(mesh_device, tid)
+    for o in outs:
+        ttnn.deallocate(o)
+    flat = [e for s in stamps for e in s]
+    med = lambda k: round(statistics.median([e[k] for e in flat if e.get(k) is not None]), 3) if any(
+        e.get(k) is not None for e in flat) else None
+    res = {
+        "us": {"best": round(min(times), 1), "median": round(statistics.median(times), 1), "max": round(max(times), 1)},
+        "choice_from_start": med("choice"), "counts_from_start": med("counts"),
+        "choice_per_chip": [round(statistics.median([s[c]["choice"] for s in stamps if "choice" in s[c]]), 3)
+                            for c in range(len(stamps[0]))],
+        "n_stamped": sum(1 for e in flat if "choice" in e),
+        "stamps": stamps,
+    }
+    if sk.shared is not None:
+        res["s_end_from_choice"] = med("s_end")
+        res["s_end_from_choice_max"] = max(e["s_end"] for e in flat if e.get("s_end") is not None)
+        res["s_rd_end_from_choice"] = med("s_rd_end")
+        res["s_wr_end_from_choice"] = med("s_wr_end")
+    return res
 
 
 @pytest.mark.timeout(1800)
@@ -62,9 +154,24 @@ def test_sk_shared(mesh_device, device_params):
     table = dev(plan.table(), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT, rep)
     route = SimpleNamespace(fused=True, _mask=mask, _table=table, _plan=plan)
     os.environ["V41_SK_GATE_KS"] = "2"
+    if WRM:  # the served router words and the timers, set by the job before the import
+        need = {"route", "gate", "shared", "rmout", "wgx", "repair"}
+        assert need <= sk_moe.SK_MOE and sk_moe.MOE_TIMERS, (sorted(sk_moe.SK_MOE), sk_moe.MOE_TIMERS)
+        logger.info(f"V41_WRM words: V41_SK_MOE={os.environ.get('V41_SK_MOE')} "
+                    f"V41_SK_CBS={os.environ.get('V41_SK_CBS')} timers {sk_moe.MOE_TIMERS} one {sk_moe.ONE}")
     skf = SkTopk(gate, route=route, fold=True)
     sks = SkTopk(gate, route=route, fold=True, shared=cols)
     logger.info(f"V41_SK_SHARED cores: router {sks.n}, rows {sks.Y0} to {sks.Y0 + 4}, NI {sks.NI}, grid x {sks.gx}")
+    if WRM:
+        logger.info(f"V41_WRM forms: rankroute {sks.rankroute} / {skf.rankroute}, rmout {sks.rmout} / {skf.rmout}, "
+                    f"wgx {sks.wgx} / {skf.wgx}, KS {sks.KS} / {skf.KS}, timers {sks.timer is not None} / "
+                    f"{skf.timer is not None}, shared timer {sks.stimer is not None}")
+    alone = {"standalone": True}  # V41_SK_MOE=one would defer the shared form's call to an FFN that is not here
+
+    def rm(sk):  # the out core's row-major indices, gathered index tiles and gathered weight tiles (rmout, wgx)
+        got = [t for t in (sk.rm_out or ()) if t is not None]
+        sk.rm_out = None
+        return got
 
     def x_host(seed):
         gen = torch.Generator().manual_seed(seed)
@@ -99,9 +206,10 @@ def test_sk_shared(mesh_device, device_params):
         xh = x_host(trial)
         x = x_dev(xh)
         sks.pending_xq = x
-        w1, i1, v1, p1 = sks(ttnn.reshape(x, (rows, kc)), padding_config=pad)
+        w1, i1, v1, p1 = sks(ttnn.reshape(x, (rows, kc)), padding_config=pad, **alone)
         xg, spart = sks.out
         sks.out = None
+        r1 = rm(sks)
         if sks.dbg is not None:  # V41_SK_SHARED_DBG: each phase core's record, then stop
             for chip, t in enumerate(chips(sks.dbg)):
                 t = t.reshape(-1, 64).to(torch.int64) & 0xFFFFFFFF
@@ -110,6 +218,7 @@ def test_sk_shared(mesh_device, device_params):
                 logger.info(f"V41_SK_DBG chip {chip}: {len(bad_)} cores off the end state: {bad_[:20]}")
             return
         w0, i0, v0, p0 = skf(ttnn.reshape(x, (rows, kc)), padding_config=pad)
+        r0 = rm(skf)
         ref = reference(xg)
         entry = {"trial": trial}
         # the gathered x: chip (r, c) holds every quarter of its SP row, both tile rows
@@ -120,6 +229,8 @@ def test_sk_shared(mesh_device, device_params):
             xg_bad += int((t.reshape(rows, hidden)[:32] != want).sum()) + int((t.reshape(rows, hidden)[32:] != want).sum())
         entry["gathered_x_words_differ"] = xg_bad
         entry["router_words_differ"] = [words(a, b) for a, b in [(w1, w0), (i1, i0), (v1, v0)] + list(zip(p1, p0))]
+        assert len(r1) == len(r0), (len(r1), len(r0))
+        entry["router_rm_words_differ"] = [words(a, b) for a, b in zip(r1, r0)]  # rmout, wgx: [] when off
         sk_c, ref_c, host_c = [], [], []
         for idx, (a, b) in enumerate(zip(chips(spart), chips(ref))):
             r, c = divmod(idx, tp)
@@ -136,17 +247,17 @@ def test_sk_shared(mesh_device, device_params):
         entry["record_vs_host"] = stats(torch.stack(ref_c), torch.stack(host_c))
         result["trials"].append(entry)
         logger.info(f"V41_SK_SHARED {json.dumps(entry)}")
-        for t in [x, w1, i1, v1, w0, i0, v0, xg, spart, ref] + list(p1) + list(p0):
+        for t in [x, w1, i1, v1, w0, i0, v0, xg, spart, ref] + list(p1) + list(p0) + r1 + r0:
             ttnn.deallocate(t)
     calls = int(os.environ.get("V41_SK_CALLS", 10))
     xs = [x_dev(x_host(100 + c)) for c in range(calls)]
 
     def call(xi):
         sks.pending_xq = xi
-        out = sks(ttnn.reshape(xi, (rows, kc)), padding_config=pad)
+        out = sks(ttnn.reshape(xi, (rows, kc)), padding_config=pad, **alone)
         xg, spart = sks.out
         sks.out = None
-        return list(out[:3]) + [xg, spart]
+        return list(out[:3]) + [xg, spart] + rm(sks)
 
     eager = [[chips(t) for t in call(xi)] for xi in xs]
     ttnn.synchronize_device(sub)
@@ -166,22 +277,36 @@ def test_sk_shared(mesh_device, device_params):
 
     def run_shared():
         sks.pending_xq = x
-        w, i, v, pages = sks(ttnn.reshape(x, (rows, kc)), padding_config=pad)
+        w, i, v, pages = sks(ttnn.reshape(x, (rows, kc)), padding_config=pad, **alone)
         xg, spart = sks.out
         sks.out = None
-        for t in (i, v, xg, spart) + tuple(pages):
+        for t in (i, v, xg, spart) + tuple(pages) + tuple(rm(sks)):
             ttnn.deallocate(t)
         return w
 
     def run_fold():
         w, i, v, pages = skf(ttnn.reshape(x, (rows, kc)), padding_config=pad)
-        for t in (i, v) + tuple(pages):
+        for t in (i, v) + tuple(pages) + tuple(rm(skf)):
             ttnn.deallocate(t)
         return w
 
     for rep_ in range(2):
-        result[f"shared_us_{rep_}"] = _trace_us(sub, run_shared, calls, 20)
-        result[f"fold_us_{rep_}"] = _trace_us(sub, run_fold, calls, 20)
+        if WRM:  # the ceiling probe: C = (choice - R start) with the shared phase minus without, a pass
+            s = _trace_stamped(sub, run_shared, calls, 20, sks, tp)
+            f = _trace_stamped(sub, run_fold, calls, 20, skf, tp)
+            result[f"shared_us_{rep_}"], result[f"fold_us_{rep_}"] = s["us"], f["us"]
+            result[f"wrm_shared_{rep_}"], result[f"wrm_fold_{rep_}"] = s, f
+            c_us = round(s["choice_from_start"] - f["choice_from_start"], 3)
+            result[f"wrm_C_us_{rep_}"] = c_us
+            logger.info(f"V41_WRM pass {rep_}: C {c_us} us; choice - R start shared {s['choice_from_start']} "
+                        f"fold {f['choice_from_start']} (per chip {s['choice_per_chip']} / {f['choice_per_chip']}); "
+                        f"counts {s['counts_from_start']} / {f['counts_from_start']}; S end from the choice "
+                        f"{s['s_end_from_choice']} (max {s['s_end_from_choice_max']}; readers "
+                        f"{s['s_rd_end_from_choice']}, writers {s['s_wr_end_from_choice']}); stamped "
+                        f"{s['n_stamped']} / {f['n_stamped']}; traced {s['us']} / {f['us']}")
+        else:
+            result[f"shared_us_{rep_}"] = _trace_us(sub, run_shared, calls, 20)
+            result[f"fold_us_{rep_}"] = _trace_us(sub, run_fold, calls, 20)
     xg0 = ttnn.concat([x] * tp, dim=-1)
     for rep_ in range(2):
         result[f"record_shared_ops_us_{rep_}"] = _trace_us(sub, lambda: reference(xg0), calls, 20)
