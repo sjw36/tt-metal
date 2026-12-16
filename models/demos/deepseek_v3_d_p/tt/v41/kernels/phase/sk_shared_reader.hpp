@@ -70,7 +70,8 @@ inline void phase_sk_shared_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     // written to the debug page of this core (row-major uint32 [cores, 64], words 0..31 the reader's) at the end
     constexpr auto dbg_args = TensorAccessorArgs<wd_args.next_compile_time_args_offset() + 1>();
     constexpr uint32_t DBG = get_compile_time_arg_val(dbg_args.next_compile_time_args_offset());
-    // V41_SK_SHARED_SKIP (a probe's bisection, wrong results): 2 no x distribution, 4 no partial sends, 8 no act row
+    // V41_SK_SHARED_SKIP (a probe's bisection, wrong results): 2 no x distribution, 4 no partial sends, 8 no act row,
+    // 16 no weight reads (the slots reserved and pushed as they lie; a split probe)
     constexpr uint32_t SKIP = get_compile_time_arg_val(dbg_args.next_compile_time_args_offset() + 1);
     constexpr uint32_t X_TILE = 2048;
     static_assert(TP == 4, "four quarters");
@@ -131,7 +132,7 @@ inline void phase_sk_shared_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     auto issue_weights = [&]() {
         if (role == 0) {
             sw.reserve_back(n_gu * XQ);
-            for (uint32_t u = 0; u < n_gu; ++u) {
+            for (uint32_t u = 0; u < ((SKIP & 16) ? 0 : n_gu); ++u) {
                 const uint32_t c = get_arg_val<uint32_t>(RT0 + GU + u);
                 const uint32_t n = c % NI;
                 const uint64_t src = c < NI ? wg.get_noc_addr(s * XQ * NI + n) : wu.get_noc_addr(s * XQ * NI + n);
@@ -139,7 +140,7 @@ inline void phase_sk_shared_reader(const uint32_t RT0, SegConns* sc = nullptr) {
             }
         }
         sdw.reserve_back(n_down * NI);
-        for (uint32_t u = 0; u < n_down; ++u) {
+        for (uint32_t u = 0; u < ((SKIP & 16) ? 0 : n_down); ++u) {
             const uint32_t d = get_arg_val<uint32_t>(RT0 + DN + u);
             noc_async_read(wd.get_noc_addr(d), sdw.get_write_ptr() + u * NI * W_TILE, NI * W_TILE);
         }
