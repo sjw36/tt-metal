@@ -311,17 +311,18 @@ def test_sk_shared(mesh_device, device_params):
     # V41_WRM_FORMS=p2: the forms sh (SkTopk.sh = 1, the weights on the shared
     # writers) and sh.r (2, the role-0 readers' weights after their x quarter) beside the controls, each with its
     # router outputs, xg and sp compared word for word with the shared control's on three inputs
-    P2 = WRM and os.environ.get("V41_WRM_FORMS", "split") == "p2"
+    # =p2d: sh.r and sh.r.d (SkTopk.sh = 3, only the gate / up reads after the x quarter) instead
+    P2D = WRM and os.environ.get("V41_WRM_FORMS", "split") == "p2d"
+    P2 = WRM and os.environ.get("V41_WRM_FORMS", "split") == "p2" or P2D
     forms = {}
     if P2:
         from models.demos.deepseek_v3_d_p.tt.v41 import sk_attn
 
         assert not sk_attn.DNW and not sks.sh, f"V41_DNW={sorted(sk_attn.DNW)}: the probe builds its forms itself"
-        sksh = SkTopk(gate, route=route, fold=True, shared=cols)
-        sksh.sh = 1
-        skshr = SkTopk(gate, route=route, fold=True, shared=cols)
-        skshr.sh = 2
-        forms = {"sh": (sksh, 0), "sh.r": (skshr, 0)}
+        for name, v in ((("sh.r", 2), ("sh.r.d", 3)) if P2D else (("sh", 1), ("sh.r", 2))):
+            skf_ = SkTopk(gate, route=route, fold=True, shared=cols)
+            skf_.sh = v
+            forms[name] = (skf_, 0)
     if SPLIT:
         os.environ["V41_SK_SHARED_FAKEX"] = "1"
         try:
