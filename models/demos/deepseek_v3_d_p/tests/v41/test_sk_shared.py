@@ -14,7 +14,11 @@ probe): the job sets the served router words (``V41_SK_MOE`` as the baseline ser
 ``V41_SK_MOE_TIMERS=1``; the shared form is called ``standalone=True`` so ``one`` does not defer it; the router's
 outputs compared word for word include the out core's row-major and gathered tiles (``rmout``, ``wgx``); and each
 traced replay (20 of 10 calls, two passes, each form) reads the last call's stamps: the out core's start, choice and
-counts, and the shared cores' reader and writer ends. No kernel, CB, semaphore or L1 change."""
+counts, and the shared cores' reader and writer ends. No kernel, CB, semaphore or L1 change.
+
+``V41_WRM_FORMS`` (the split probe): ``split`` (the default) adds four shared forms (``V41_SK_SHARED_SKIP``
+16, ``V41_SK_SHARED_FAKEX``, ``SKIP`` 12, ``SKIP`` 16 with ``FAKEX``), each with its router outputs checked against
+the fold alone and timed as the controls in the same pass; ``control`` runs the two controls only."""
 
 import json
 import os
@@ -290,6 +294,54 @@ def test_sk_shared(mesh_device, device_params):
             ttnn.deallocate(t)
         return w
 
+    # V41_WRM_FORMS=split (the default under V41_WRM_PROBE; the split probe): four more
+    # shared forms beside the controls, each read against the control in the same pass: V41_SK_SHARED_SKIP=16 (no
+    # weight reads: the stream), a second router built under V41_SK_SHARED_FAKEX=1 (no fabric x exchange),
+    # SKIP=12 (no partial sends, no activated row), and SKIP=16 on the FAKEX router. =control: the controls only
+    SPLIT = WRM and os.environ.get("V41_WRM_FORMS", "split") == "split"
+    forms = {}
+    if SPLIT:
+        os.environ["V41_SK_SHARED_FAKEX"] = "1"
+        try:
+            sksx = SkTopk(gate, route=route, fold=True, shared=cols)
+        finally:
+            os.environ.pop("V41_SK_SHARED_FAKEX")
+        assert sksx.fakex and not sks.fakex and sksx.stimer is not None
+        forms = {"skip16": (sks, 16), "fakex": (sksx, 0), "skip12": (sks, 12), "skip16_fakex": (sksx, 16)}
+
+    def form_call(sk, bits, xi):
+        sk.pending_xq = xi
+        if bits:
+            os.environ["V41_SK_SHARED_SKIP"] = str(bits)  # read when the program is built (sk_moe._shared_pieces)
+        try:
+            w, i, v, pages = sk(ttnn.reshape(xi, (rows, kc)), padding_config=pad, **alone)
+        finally:
+            os.environ.pop("V41_SK_SHARED_SKIP", None)
+        xg, spart = sk.out
+        sk.out = None
+        return [w, i, v] + list(pages) + rm(sk), [xg, spart]
+
+    def run_form(sk, bits):
+        r_, sh_ = form_call(sk, bits, x)
+        for t in r_[1:] + sh_:
+            ttnn.deallocate(t)
+        return r_[0]
+
+    if forms:  # each split form's router outputs against the fold alone, word for word, on three inputs
+        result["split_router_words_differ"] = {}
+        for name, (sk, bits) in forms.items():
+            diffs = []
+            for xi in xs[:3]:
+                r_, sh_ = form_call(sk, bits, xi)
+                w0, i0, v0, p0 = skf(ttnn.reshape(xi, (rows, kc)), padding_config=pad)
+                r0_ = [w0, i0, v0] + list(p0) + rm(skf)
+                assert len(r_) == len(r0_), (len(r_), len(r0_))
+                diffs.append([words(a, b) for a, b in zip(r_, r0_, strict=True)])
+                for t in r_ + sh_ + r0_:
+                    ttnn.deallocate(t)
+            result["split_router_words_differ"][name] = diffs
+            logger.info(f"V41_WRM split {name}: router words differ from the fold alone {diffs}")
+
     for rep_ in range(2):
         if WRM:  # the ceiling probe: C = (choice - R start) with the shared phase minus without, a pass
             s = _trace_stamped(sub, run_shared, calls, 20, sks, tp)
@@ -304,6 +356,16 @@ def test_sk_shared(mesh_device, device_params):
                         f"{s['s_end_from_choice']} (max {s['s_end_from_choice_max']}; readers "
                         f"{s['s_rd_end_from_choice']}, writers {s['s_wr_end_from_choice']}); stamped "
                         f"{s['n_stamped']} / {f['n_stamped']}; traced {s['us']} / {f['us']}")
+            for name, (sk, bits) in forms.items():
+                g = _trace_stamped(sub, lambda sk=sk, bits=bits: run_form(sk, bits), calls, 20, sk, tp)
+                part = round(s["choice_from_start"] - g["choice_from_start"], 3)
+                result[f"wrm_{name}_{rep_}"] = g
+                result[f"wrm_part_{name}_us_{rep_}"] = part
+                logger.info(f"V41_WRM pass {rep_} {name}: choice - R start {g['choice_from_start']} (per chip "
+                            f"{g['choice_per_chip']}); shared minus this {part} us; counts {g['counts_from_start']}; "
+                            f"S end from the choice {g['s_end_from_choice']} (max {g['s_end_from_choice_max']}; "
+                            f"readers {g['s_rd_end_from_choice']}, writers {g['s_wr_end_from_choice']}); stamped "
+                            f"{g['n_stamped']}; traced {g['us']}")
         else:
             result[f"shared_us_{rep_}"] = _trace_us(sub, run_shared, calls, 20)
             result[f"fold_us_{rep_}"] = _trace_us(sub, run_fold, calls, 20)
