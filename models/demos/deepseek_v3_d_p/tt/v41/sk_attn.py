@@ -83,12 +83,14 @@ NONE = 0xFFFF
 #   sh     the router program's shared expert: its weights on the
 #          writers of every shared core but the x hub (sk_moe.SkTopk, kernels/phase/sk_shared_*.hpp)
 #   sh.r   the same weights on the readers, the role-0 cores' issued after their x quarter is in
+#   sh.r.d as sh.r for the role-0 cores' gate / up reads only, their down reads at the start
 DNW = frozenset(p for p in os.environ.get("V41_DNW", "").split(",") if p)
-_DNW_WORDS = {"qkv", "qkv.n", "out", "sh", "sh.r"}
+_DNW_WORDS = {"qkv", "qkv.n", "out", "sh", "sh.r", "sh.r.d"}
 assert not DNW - _DNW_WORDS, f"V41_DNW: unknown words {sorted(DNW - _DNW_WORDS)}"
 assert not {"qkv", "qkv.n"} <= DNW, "V41_DNW: qkv or qkv.n, not both"
-assert not {"sh", "sh.r"} <= DNW, "V41_DNW: sh or sh.r, not both"
-assert not ({"sh", "sh.r"} & DNW) or not sk_seg.SK_SEG, f"V41_DNW=sh, sh.r: not with V41_SK_SEG={sorted(sk_seg.SK_SEG)}"
+assert len({"sh", "sh.r", "sh.r.d"} & DNW) <= 1, "V41_DNW: one of sh, sh.r, sh.r.d"
+_SH = {"sh", "sh.r", "sh.r.d"} & DNW
+assert not _SH or not sk_seg.SK_SEG, f"V41_DNW={sorted(_SH)}: not with V41_SK_SEG={sorted(sk_seg.SK_SEG)}"
 
 
 def _dnw_safe():

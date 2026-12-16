@@ -174,7 +174,7 @@ assert not l1r.DEADW or "tail" in SK_MOE, "V41_L1R_DEADW: the tail's y (V41_SK_M
 # V41_DNW=sh / sh.r (the words are sk_attn.DNW's, checked there): the
 # shared phase's weights on the writers (1) or issued after the x quarter (2); SkTopk.sh, 0 the baseline program
 _DNW = frozenset(p for p in os.environ.get("V41_DNW", "").split(",") if p)
-DNW_SH = 1 if "sh" in _DNW else 2 if "sh.r" in _DNW else 0
+DNW_SH = 1 if "sh" in _DNW else 2 if "sh.r" in _DNW else 3 if "sh.r.d" in _DNW else 0  # 3: sh.r.d
 assert not DNW_SH or not sk_seg.SK_SEG, "V41_DNW=sh / sh.r: not with V41_SK_SEG (the flag word)"
 assert not l1r.C or {"one", "ep", "epx", "shared", "rmout", "wgx", "tail"} <= SK_MOE, "V41_L1R_C: the baseline's tf"
 
