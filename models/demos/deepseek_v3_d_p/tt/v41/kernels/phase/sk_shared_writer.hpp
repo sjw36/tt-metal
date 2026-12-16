@@ -60,6 +60,47 @@ inline void phase_sk_shared_writer(const uint32_t RT0) {
     const uint32_t dbg_addr = get_arg_val<uint32_t>(RT0 + OX + GXS + 6), dbg_idx = get_arg_val<uint32_t>(RT0 + OX + GXS + 7);
     uint32_t nerr = 0, stage = 0, seen = 0;
 
+#ifdef V41_DNW_SH
+    // V41_DNW=sh: on every core
+    // but the x hub (the collector), this writer issues the core's gate / up and down weight reads (NoC 1) into the
+    // slots the reader reserves (the same addresses: this RISC's view of cb_sw / cb_sdw, untouched before the
+    // reader's one push), barriers, then sets SEM_ONE (id 5 of the window, unused off the x hub) for the reader.
+    // Before any wait on the compute: the compute's first partial needs the slots pushed. Its words follow SKIP:
+    // compile time [XQ, W_TILE, cb_sw, cb_sdw, TensorAccessorArgs(wg, wu, wd)], runtime [wg, wu, wd] after dbg_idx
+    if constexpr (V41_DNW_SH == 1) {
+        constexpr uint32_t SHC = dbg_args.next_compile_time_args_offset() + 3;
+        constexpr uint32_t XQ = get_compile_time_arg_val(SHC + 0);
+        constexpr uint32_t W_TILE = get_compile_time_arg_val(SHC + 1);
+        constexpr uint32_t cb_sw = get_compile_time_arg_val(SHC + 2);
+        constexpr uint32_t cb_sdw = get_compile_time_arg_val(SHC + 3);
+        constexpr auto wg_args = TensorAccessorArgs<SHC + 4>();
+        constexpr auto wu_args = TensorAccessorArgs<wg_args.next_compile_time_args_offset()>();
+        constexpr auto wd_args = TensorAccessorArgs<wu_args.next_compile_time_args_offset()>();
+        if (!is_coll) {
+            constexpr uint32_t SHR = OX + GXS + 8;
+            const auto wg = TensorAccessor(wg_args, get_arg_val<uint32_t>(RT0 + SHR), W_TILE);
+            const auto wu = TensorAccessor(wu_args, get_arg_val<uint32_t>(RT0 + SHR + 1), W_TILE);
+            const auto wd = TensorAccessor(wd_args, get_arg_val<uint32_t>(RT0 + SHR + 2), W_TILE);
+            if (role == 0) {
+                const uint32_t swp = DataflowBuffer(cb_sw).get_write_ptr();
+                for (uint32_t u = 0; u < n_gu; ++u) {
+                    const uint32_t c = get_arg_val<uint32_t>(RT0 + GU + u);
+                    const uint32_t n = c % NI;
+                    const uint64_t src = c < NI ? wg.get_noc_addr(s * XQ * NI + n) : wu.get_noc_addr(s * XQ * NI + n);
+                    noc_async_read(src, swp + u * XQ * W_TILE, XQ * W_TILE);
+                }
+            }
+            const uint32_t sdwp = DataflowBuffer(cb_sdw).get_write_ptr();
+            for (uint32_t u = 0; u < n_down; ++u) {
+                const uint32_t d = get_arg_val<uint32_t>(RT0 + DN + u);
+                noc_async_read(wd.get_noc_addr(d), sdwp + u * NI * W_TILE, NI * W_TILE);
+            }
+            noc_async_read_barrier();
+            *sem(5) = 1;
+        }
+    }
+#endif
+
     if (role == 0) {  // the segment partials to their owners
         DataflowBuffer spb(cb_sp);
         const uint32_t recv = DataflowBuffer(cb_srecv).get_write_ptr();  // the same on every phase core

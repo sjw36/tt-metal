@@ -74,6 +74,17 @@ inline void phase_sk_shared_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     // 16 no weight reads (the slots reserved and pushed as they lie; a split probe)
     constexpr uint32_t SKIP = get_compile_time_arg_val(dbg_args.next_compile_time_args_offset() + 1);
     constexpr uint32_t X_TILE = 2048;
+    // V41_DNW=sh (1) / sh.r (2):
+    // 1: on every core but the x hub the writer (NoC 1) issues this core's gate / up and down reads into the same
+    // slots and sets SEM_ONE (unused off the x hub) once they are in; this reader reserves as before, issues none of
+    // them, and waits for the word (then resets it) where it pushes the slots. 2: the role-0 cores issue their reads
+    // after their x quarter is in (the SEM_SX wait), not at the start. Undefined: 0, the program of record
+#ifdef V41_DNW_SH
+    constexpr uint32_t SH = V41_DNW_SH;
+#else
+    constexpr uint32_t SH = 0;
+#endif
+    static_assert(SH <= 2, "V41_DNW_SH: 1 (sh) or 2 (sh.r)");
     static_assert(TP == 4, "four quarters");
     (void)NT_DOWN;
 
@@ -129,10 +140,11 @@ inline void phase_sk_shared_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     const uint32_t sx_l1 = sx.get_write_ptr();
     // the weights: every block one request (column-sharded copies), the DRAM busy while x is exchanged; on the row
     // holding this chip's quarter, after its x reads (a read barrier waits for every read issued before it)
+    const bool rd_issue = !(SH == 1 && !is_xhub);  // V41_DNW=sh: the writer issues them
     auto issue_weights = [&]() {
         if (role == 0) {
             sw.reserve_back(n_gu * XQ);
-            for (uint32_t u = 0; u < ((SKIP & 16) ? 0 : n_gu); ++u) {
+            for (uint32_t u = 0; u < (((SKIP & 16) || !rd_issue) ? 0 : n_gu); ++u) {
                 const uint32_t c = get_arg_val<uint32_t>(RT0 + GU + u);
                 const uint32_t n = c % NI;
                 const uint64_t src = c < NI ? wg.get_noc_addr(s * XQ * NI + n) : wu.get_noc_addr(s * XQ * NI + n);
@@ -140,12 +152,31 @@ inline void phase_sk_shared_reader(const uint32_t RT0, SegConns* sc = nullptr) {
             }
         }
         sdw.reserve_back(n_down * NI);
-        for (uint32_t u = 0; u < ((SKIP & 16) ? 0 : n_down); ++u) {
+        for (uint32_t u = 0; u < (((SKIP & 16) || !rd_issue) ? 0 : n_down); ++u) {
             const uint32_t d = get_arg_val<uint32_t>(RT0 + DN + u);
             noc_async_read(wd.get_noc_addr(d), sdw.get_write_ptr() + u * NI * W_TILE, NI * W_TILE);
         }
     };
-    if (!(role == 0 && s == my_pos)) {
+    const bool late = SH == 2 && role == 0;  // V41_DNW=sh.r: after the SEM_SX wait
+    // the reader's knowledge that this core's weights are in: after the read barrier before the first push of a
+    // weight slot, or under V41_DNW=sh the writer's word (V41_SK_MOE_TIMERS: the stamp "W landed", word 2 of the slot)
+    bool w_in = false;
+    uint32_t w_ts = 0;
+    auto weights_in = [&]() {
+        if (w_in) {
+            return;
+        }
+        if (!rd_issue) {
+            noc_semaphore_wait_min(sem(SEM_ONE), 1);
+            *sem(SEM_ONE) = 0;
+        }
+#ifdef SKM_STIMER
+        w_ts = get_timestamp_32b();
+#endif
+        w_in = true;
+    };
+    (void)w_ts;
+    if (!(role == 0 && s == my_pos) && !late) {
         issue_weights();  // the shared expert's weights before the gate (independent of the previous phase)
     }
     if (sc != nullptr) {
@@ -154,7 +185,7 @@ inline void phase_sk_shared_reader(const uint32_t RT0, SegConns* sc = nullptr) {
 
     if (role == 0) {
         sx.reserve_back(XQ);
-        if (s == my_pos && (SKIP & 2)) {
+        if (s == my_pos && (SKIP & 2) && !late) {
             issue_weights();
         }
         if (s == my_pos && !(SKIP & 2)) {  // this chip's quarter: a share of it from DRAM, to the row and to the x hub
@@ -177,7 +208,9 @@ inline void phase_sk_shared_reader(const uint32_t RT0, SegConns* sc = nullptr) {
                 noc_semaphore_inc(get_noc_addr(get_arg_val<uint32_t>(RT0 + RX + i), ry, get_semaphore(SEMO + SEM_SX)), 1);
             }
             noc_async_atomic_barrier();
-            issue_weights();
+            if (!late) {
+                issue_weights();
+            }
         }
     }
 
@@ -293,6 +326,9 @@ inline void phase_sk_shared_reader(const uint32_t RT0, SegConns* sc = nullptr) {
         if (!(SKIP & 2)) {
             swait(sem(SEM_SX), s == my_pos ? GXS : 1, 2);
         }
+        if (late) {
+            issue_weights();
+        }
         stage = 2;
         sx.push_back(XQ);
         for (uint32_t t = k; t < XQ; t += GXS) {
@@ -301,6 +337,7 @@ inline void phase_sk_shared_reader(const uint32_t RT0, SegConns* sc = nullptr) {
             noc_async_write(sx_l1 + t * X_TILE, xg.get_noc_addr(TP * XQ + col), X_TILE);
         }
         noc_async_read_barrier();
+        weights_in();
         sw.push_back(n_gu * XQ);
     }
     if (n_pairs > 0) {  // an owner: its pairs' 8 segment partials each
@@ -330,6 +367,7 @@ inline void phase_sk_shared_reader(const uint32_t RT0, SegConns* sc = nullptr) {
     stage = 4;
     sact.push_back(NI);
     noc_async_read_barrier();
+    weights_in();
     sdw.push_back(n_down * NI);
     noc_async_write_barrier();
     if constexpr (DBG) {
@@ -351,6 +389,7 @@ inline void phase_sk_shared_reader(const uint32_t RT0, SegConns* sc = nullptr) {
         volatile tt_l1_ptr uint32_t* l = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1);
         l[0] = get_timestamp_32b();
         l[1] = 0xA0000000u | dbg_idx;
+        l[2] = w_ts;  // "W landed"
         noc_async_write(l1, get_noc_addr_from_bank_id<true>(0, SKM_STIMER + 64 * dbg_idx), 64);
         noc_async_write_barrier();
     }

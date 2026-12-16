@@ -80,9 +80,15 @@ NONE = 0xFFFF
 #   qkv    SkQKV's wq_b on every core's writer, issued at its start
 #   qkv.n  SkQKV's wq_b on the writers of the cores with no projection column; the owners as V41_SK_WQB says
 #   out    SkOut's wo_b on every core's writer, issued at its start; wo_a stays on the reader
+#   sh     the router program's shared expert: its weights on the
+#          writers of every shared core but the x hub (sk_moe.SkTopk, kernels/phase/sk_shared_*.hpp)
+#   sh.r   the same weights on the readers, the role-0 cores' issued after their x quarter is in
 DNW = frozenset(p for p in os.environ.get("V41_DNW", "").split(",") if p)
-assert not DNW - {"qkv", "qkv.n", "out"}, f"V41_DNW: unknown words {sorted(DNW - {'qkv', 'qkv.n', 'out'})}"
+_DNW_WORDS = {"qkv", "qkv.n", "out", "sh", "sh.r"}
+assert not DNW - _DNW_WORDS, f"V41_DNW: unknown words {sorted(DNW - _DNW_WORDS)}"
 assert not {"qkv", "qkv.n"} <= DNW, "V41_DNW: qkv or qkv.n, not both"
+assert not {"sh", "sh.r"} <= DNW, "V41_DNW: sh or sh.r, not both"
+assert not ({"sh", "sh.r"} & DNW) or not sk_seg.SK_SEG, f"V41_DNW=sh, sh.r: not with V41_SK_SEG={sorted(sk_seg.SK_SEG)}"
 
 
 def _dnw_safe():

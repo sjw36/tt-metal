@@ -171,6 +171,11 @@ from models.demos.deepseek_v3_d_p.tt.v41 import sk_post  # noqa: E402
 from models.demos.deepseek_v3_d_p.tt.v41 import sk_seg  # noqa: E402  (V41_SK_SEG=b)
 
 assert not l1r.DEADW or "tail" in SK_MOE, "V41_L1R_DEADW: the tail's y (V41_SK_MOE=...,tail)"
+# V41_DNW=sh / sh.r (the words are sk_attn.DNW's, checked there): the
+# shared phase's weights on the writers (1) or issued after the x quarter (2); SkTopk.sh, 0 the baseline program
+_DNW = frozenset(p for p in os.environ.get("V41_DNW", "").split(",") if p)
+DNW_SH = 1 if "sh" in _DNW else 2 if "sh.r" in _DNW else 0
+assert not DNW_SH or not sk_seg.SK_SEG, "V41_DNW=sh / sh.r: not with V41_SK_SEG (the flag word)"
 assert not l1r.C or {"one", "ep", "epx", "shared", "rmout", "wgx", "tail"} <= SK_MOE, "V41_L1R_C: the baseline's tf"
 
 _KERNELS = "models/demos/deepseek_v3_d_p/tt/v41/kernels"
@@ -850,6 +855,7 @@ class SkTopk:
             self.gsem_xready, self.gsem_xrx = _GSEMS[key]
             self.pending_xq = None
             self.out = None
+            self.sh = DNW_SH  # V41_DNW=sh / sh.r; a probe may set it on an instance
             self.fakex = os.environ.get("V41_SK_SHARED_FAKEX", "0") == "1"  # a probe without the x exchange
             self.dbg = None
             if os.environ.get("V41_SK_SHARED_DBG", "0") == "1":  # bounded waits, a record a phase core
@@ -1042,6 +1048,8 @@ class SkTopk:
                         [role, seg if role == 0 else 0, len(gu)] + pad(gu, 4) + [len(dn)] + pad(dn, 4) + [len(pr)]
                         + pad(pr, 2) + [is_hub, sp.buffer_address(), oy] + ox + [hub.x, hub.y, a0.x, a0.y, a1.x, a1.y]
                         + [dbg.buffer_address(), seg * gx + x]
+                        + ([this.wg.buffer_address(), this.wu.buffer_address(), this.wd.buffer_address()]
+                           if this.sh == 1 else [])  # V41_DNW=sh: after dbg_idx
                     )
                     cm[(x, y)] = [role, len(gu), len(dn), len(pr)]
             return {"reader": rd, "writer": wr, "compute": cm}
@@ -1056,6 +1064,10 @@ class SkTopk:
         ct_wr = [cb_sp, cb_sacto, cb_sact, cb_sout, cb_srecv, NI, gx, nc]
         ct_wr += list(ttnn.TensorAccessorArgs(sp).get_compile_time_args())
         ct_wr += list(ttnn.TensorAccessorArgs(dbg).get_compile_time_args()) + [int(self.dbg is not None), cb_shdr, skip]
+        if self.sh == 1:  # V41_DNW=sh: after SKIP, [XQ, W_TILE, cb_sw, cb_sdw, wg, wu, wd's accessor args]
+            ct_wr += [XQ, W_TILE, cb_sw, cb_sdw]
+            for t in (self.wg, self.wu, self.wd):
+                ct_wr += list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         ct_cm = [cb_sx, cb_sw, cb_sp, cb_srecv, cb_sgu, cb_sacto, cb_sact, cb_sdw, cb_sout, NI, XQ]
         cfg = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, math_approx_mode=False
@@ -1362,6 +1374,10 @@ class SkTopk:
             sd = [("SKM_STIMER", str(self.stimer.buffer_address()))]
             pieces.defines[("shared", "reader")] = sd
             pieces.defines[("shared", "writer")] = list(sd)
+        if self.shared is not None and self.sh:  # V41_DNW=sh / sh.r: the shared reader's and writer's define
+            for risc in ("reader", "writer"):
+                sd = pieces.defines.get(("shared", risc), [])
+                pieces.defines[("shared", risc)] = sd + [("V41_DNW_SH", str(self.sh))]
         if EARLY and getattr(self, "early", None) is not None:  # the out core's flag, the grid's rectangle
             pieces.defines[("router", "reader")] = list(self.early)
         pieces.fidelity_in_kernel = {"shared"}  # sk_shared_compute.hpp's matmuls are HiFi2 whatever the kernel's fidelity
@@ -1412,6 +1428,8 @@ class SkTopk:
                         dl = {}  # the shared phase's end stamps, timers only
                         if role == "shared" and risc in ("reader", "writer") and self.stimer is not None:
                             dl = {"defines": [("SKM_STIMER", str(self.stimer.buffer_address()))]}
+                        if role == "shared" and risc in ("reader", "writer") and self.sh:  # V41_DNW=sh / sh.r
+                            dl = {"defines": dl.get("defines", []) + [("V41_DNW_SH", str(self.sh))]}
                         kernels.append(ttnn.KernelDescriptor(kernel_source=f"{_KERNELS}/{name}.cpp", core_ranges=pieces.roles[role]["cores"],
                                                              compile_time_args=ct, runtime_args=ra, config=config, **dl))
                 sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=cores, initial_value=0) for s, cores in pieces.sems]
