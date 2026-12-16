@@ -992,6 +992,10 @@ class SkTopk:
         pieces (the phase framework): the role entry, its per-chip runtime lists, its CBs (indices through
         ``m``) and its six semaphores at the window ``S0``; the x hub's fabric connections are :meth:`_pieces`'."""
         gx, NI, XQ, TP = self.gx, self.NI, self.XQ, self.TP
+        if self.sh:  # the log line shows the word reached the program
+            from loguru import logger
+
+            logger.info(f"V41_DNW: SkTopk shared phase sh={self.sh} ({ {1: 'sh', 2: 'sh.r', 3: 'sh.r.d'}[self.sh] })")
         nc = 5 * gx
         dbg = self.dbg if self.dbg is not None else sp
         cb_sx, cb_sw, cb_sdw, cb_srecv, cb_sact, cb_xrecv, cb_shdr, cb_sp, cb_sacto, cb_sout, cb_sgu = (m(i) for i in range(16, 27))
