@@ -18,7 +18,9 @@ counts, and the shared cores' reader and writer ends. No kernel, CB, semaphore o
 
 ``V41_WRM_FORMS`` (the split probe): ``split`` (the default) adds four shared forms (``V41_SK_SHARED_SKIP``
 16, ``V41_SK_SHARED_FAKEX``, ``SKIP`` 12, ``SKIP`` 16 with ``FAKEX``), each with its router outputs checked against
-the fold alone and timed as the controls in the same pass; ``control`` runs the two controls only."""
+the fold alone and timed as the controls in the same pass; ``control`` runs the two controls only; ``p2``
+the forms ``sh`` and ``sh.r`` beside the controls, each checked word for word against the shared control
+(router outputs, ``xg``, ``sp``) and timed in the same pass, with the shared cores' "W landed" stamps."""
 
 import json
 import os
@@ -78,6 +80,10 @@ def _stamps(sk, tp: int) -> list:
             e["s_wr_end"] = round(max(_rel(t[6], x) for x in wr), 3) if wr else None
             ends = rd + wr
             e["s_end"] = round(max(_rel(t[6], x) for x in ends), 3) if ends else None
+            # the "W landed" stamp, word 2 of a reader's slot (0 on kernels without the stamp)
+            wl = [w[16 * i + 2] for i in range(ns) if w[16 * i] and w[16 * i + 2]]
+            e["s_wl_cores"] = len(wl)
+            e["s_wl"] = round(max(_rel(t[6], x) for x in wl), 3) if wl else None
         out.append(e)
     return out
 
@@ -118,6 +124,9 @@ def _trace_stamped(mesh_device, fn, calls: int, replays: int, sk, tp: int) -> di
         res["s_end_from_choice_max"] = max(e["s_end"] for e in flat if e.get("s_end") is not None)
         res["s_rd_end_from_choice"] = med("s_rd_end")
         res["s_wr_end_from_choice"] = med("s_wr_end")
+        res["s_wl_from_choice"] = med("s_wl")
+        wls = [e["s_wl"] for e in flat if e.get("s_wl") is not None]
+        res["s_wl_from_choice_max"] = max(wls) if wls else None
     return res
 
 
@@ -299,7 +308,20 @@ def test_sk_shared(mesh_device, device_params):
     # weight reads: the stream), a second router built under V41_SK_SHARED_FAKEX=1 (no fabric x exchange),
     # SKIP=12 (no partial sends, no activated row), and SKIP=16 on the FAKEX router. =control: the controls only
     SPLIT = WRM and os.environ.get("V41_WRM_FORMS", "split") == "split"
+    # V41_WRM_FORMS=p2: the forms sh (SkTopk.sh = 1, the weights on the shared
+    # writers) and sh.r (2, the role-0 readers' weights after their x quarter) beside the controls, each with its
+    # router outputs, xg and sp compared word for word with the shared control's on three inputs
+    P2 = WRM and os.environ.get("V41_WRM_FORMS", "split") == "p2"
     forms = {}
+    if P2:
+        from models.demos.deepseek_v3_d_p.tt.v41 import sk_attn
+
+        assert not sk_attn.DNW and not sks.sh, f"V41_DNW={sorted(sk_attn.DNW)}: the probe builds its forms itself"
+        sksh = SkTopk(gate, route=route, fold=True, shared=cols)
+        sksh.sh = 1
+        skshr = SkTopk(gate, route=route, fold=True, shared=cols)
+        skshr.sh = 2
+        forms = {"sh": (sksh, 0), "sh.r": (skshr, 0)}
     if SPLIT:
         os.environ["V41_SK_SHARED_FAKEX"] = "1"
         try:
@@ -327,7 +349,19 @@ def test_sk_shared(mesh_device, device_params):
             ttnn.deallocate(t)
         return r_[0]
 
-    if forms:  # each split form's router outputs against the fold alone, word for word, on three inputs
+    if P2:  # each form's router outputs, xg and sp against the shared control's, every chip, three inputs
+        result["p2_words_differ"] = {}
+        for name, (sk, bits) in forms.items():
+            diffs = []
+            for xi in xs[:3]:
+                r_, sh_ = form_call(sk, bits, xi)
+                c_, cs_ = form_call(sks, 0, xi)
+                diffs.append([words(a, b) for a, b in zip(r_ + sh_, c_ + cs_, strict=True)])
+                for t in r_ + sh_ + c_ + cs_:
+                    ttnn.deallocate(t)
+            result["p2_words_differ"][name] = diffs
+            logger.info(f"V41_WRM p2 {name}: router, xg and sp words differ from the shared control {diffs}")
+    if SPLIT and forms:  # each split form's router outputs against the fold alone, word for word, on three inputs
         result["split_router_words_differ"] = {}
         for name, (sk, bits) in forms.items():
             diffs = []
@@ -354,7 +388,8 @@ def test_sk_shared(mesh_device, device_params):
                         f"fold {f['choice_from_start']} (per chip {s['choice_per_chip']} / {f['choice_per_chip']}); "
                         f"counts {s['counts_from_start']} / {f['counts_from_start']}; S end from the choice "
                         f"{s['s_end_from_choice']} (max {s['s_end_from_choice_max']}; readers "
-                        f"{s['s_rd_end_from_choice']}, writers {s['s_wr_end_from_choice']}); stamped "
+                        f"{s['s_rd_end_from_choice']}, writers {s['s_wr_end_from_choice']}); W landed "
+                        f"{s['s_wl_from_choice']} (max {s['s_wl_from_choice_max']}); stamped "
                         f"{s['n_stamped']} / {f['n_stamped']}; traced {s['us']} / {f['us']}")
             for name, (sk, bits) in forms.items():
                 g = _trace_stamped(sub, lambda sk=sk, bits=bits: run_form(sk, bits), calls, 20, sk, tp)
@@ -364,7 +399,8 @@ def test_sk_shared(mesh_device, device_params):
                 logger.info(f"V41_WRM pass {rep_} {name}: choice - R start {g['choice_from_start']} (per chip "
                             f"{g['choice_per_chip']}); shared minus this {part} us; counts {g['counts_from_start']}; "
                             f"S end from the choice {g['s_end_from_choice']} (max {g['s_end_from_choice_max']}; "
-                            f"readers {g['s_rd_end_from_choice']}, writers {g['s_wr_end_from_choice']}); stamped "
+                            f"readers {g['s_rd_end_from_choice']}, writers {g['s_wr_end_from_choice']}); W landed "
+                            f"{g['s_wl_from_choice']} (max {g['s_wl_from_choice_max']}); stamped "
                             f"{g['n_stamped']}; traced {g['us']}")
         else:
             result[f"shared_us_{rep_}"] = _trace_us(sub, run_shared, calls, 20)
