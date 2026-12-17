@@ -383,7 +383,16 @@ class PrefillWave:
             for s, specs in enumerate(self.out_specs):
                 for (slot, key), spec in specs.items():
                     if (s, slot, key) not in self.out_fixed:
-                        self.out_fixed[(s, slot, key)] = ttnn.allocate_tensor_on_device(spec, self.stages[s].mesh_device)
+                        mesh = self.stages[s].mesh_device
+                        buf = ttnn.allocate_tensor_on_device(spec, mesh)
+                        # the capture's copy into it, run once now: a capture may load no program not yet cached
+                        # ("Cannot load new binaries during trace capture")
+                        tmp = ttnn.allocate_tensor_on_device(spec, mesh)
+                        ttnn.copy(tmp, buf)
+                        ttnn.deallocate(tmp)
+                        self.out_fixed[(s, slot, key)] = buf
+            for st in self.stages:
+                ttnn.synchronize_device(st.mesh_device)
             logger.info(
                 f"PP4 prefill wave: shared output buffers {len(self.out_fixed)} "
                 f"({sorted({(s, slot, k[0]) for (s, slot, k) in self.out_fixed})})"
