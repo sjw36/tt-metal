@@ -164,6 +164,7 @@ class PrefillWave:
         self.prepared: set[int] = set()  # prompt lengths ``prepare`` ran
         self.out_specs: list[dict] = [{} for _ in range(n)]  # V41_PP4_WAVE_SHARED_OUT: (slot, spec key) -> spec
         self.out_fixed: dict[tuple, Any] = {}  # (stage, slot, spec key) -> the shared output buffer
+        self.hand_checks = 0  # hand-overs reported (V41_PP4_WAVE_SHARED_OUT)
         self.captures = 0
         self.last: dict = {}
         self.runs = 0  # V41_PP4_PROFILE_WAVES: this process's calls of ``run``
@@ -222,6 +223,13 @@ class PrefillWave:
             )
         ttnn.copy(t, buf)
         return buf
+
+    def _shared_ok(self, where: str) -> None:
+        """V41_PP4_WAVE_SHARED_OUT: every shared output buffer still allocated, or an error naming ``where``
+        (host checks only)."""
+        lost = [k[:2] for k, b in self.out_fixed.items() if not b.is_allocated()]
+        if lost:
+            raise RuntimeError(f"PP4 wave shared out: buffers {lost} unallocated {where}")
 
     # ------------------------------------------------------------------ geometry
     def geometries(self, n: int) -> list[tuple[int, int]]:
@@ -307,6 +315,8 @@ class PrefillWave:
         replay when captured, else capture: the capture pass)."""
         st, state = self.stages[s], self.states[s]
         g = (host.start, host.length)
+        if SHARED_OUT:
+            self._shared_ok(f"before stage {s}'s {mode} of {g}")
         ids, engram = st._stage(host, self.buffers[s])
         if mode == "wave":
             mode = "replay" if (s, g) in self.controllers else "capture"
@@ -328,7 +338,23 @@ class PrefillWave:
         (TracedPipeline._hand_over, with a top-k and a candidate list buffer per geometry)."""
         nxt_state = self.states[b + 1]
         g = (host.start, host.length)
-        x_next, pre_next = self.pipe._carry(b, x, pre, self.states[b], nxt_state)
+        if SHARED_OUT:
+            # the carry pads the pre-mix and frees the pad (pp4_pipeline._carry); it is handed a copy, so the stage's
+            # shared pre-mix is never what is padded (the shared pre-mix was found freed after a hand-over)
+            pre_c = ttnn.clone(pre)
+            x_next, pre_next = self.pipe._carry(b, x, pre_c, self.states[b], nxt_state)
+            freed = not pre_c.is_allocated()
+            if self.hand_checks < 8 and any(pre is v for v in self.out_fixed.values()):
+                self.hand_checks += 1
+                logger.info(
+                    f"PP4 wave shared out: hand-over {b} of {g}: the carry left its pre-mix copy "
+                    f"{'freed' if freed else 'allocated'}; shared stream allocated {x.is_allocated()}, shared pre-mix "
+                    f"allocated {pre.is_allocated()}"
+                )
+            if not freed:
+                ttnn.deallocate(pre_c)
+        else:
+            x_next, pre_next = self.pipe._carry(b, x, pre, self.states[b], nxt_state)
         mesh = self.stages[b + 1].mesh_device
         if self.x_in[b + 1] is None:
             self.x_in[b + 1] = ttnn.allocate_tensor_on_device(x_next.spec, mesh)
@@ -337,6 +363,8 @@ class PrefillWave:
         ttnn.copy(pre_next, self.pre_in[b + 1])
         ttnn.deallocate(x_next)
         ttnn.deallocate(pre_next)
+        if SHARED_OUT:
+            self._shared_ok(f"after hand-over {b} of {g}")
         key = (b + 1, g)
         topk = nxt_state.selection.get("topk")
         if topk is not None and topk is not self.topk_in.get(key):
