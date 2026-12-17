@@ -115,6 +115,11 @@ WAVE_LENGTHS = sorted(
     {int(v) for v in os.environ.get("TT_V41_PP4_PREFILL_LENGTHS", "").replace(" ", "").split(",") if v}
 )
 # the served four-microbatch overlap (the module docstring): on, and the groups (the plugin's TT_SCHED_DECODE_GROUPS)
+# V41_PP4_WAVE_CHECK=1
+# (unset by default: nothing changes) runs every waved prompt of a call again through the serial eager prefill on
+# prefill set 1, not joined, after the wave, and logs whether its last position's logits are bit-equal (the decode
+# groups' path only). A probe's exactness check, not a serving mode: it adds a serial prefill to every waved call.
+WAVE_CHECK = os.environ.get("V41_PP4_WAVE_CHECK", "0") == "1"
 GROUPS = os.environ.get("TT_V41_PP4_DECODE_GROUPS", "0") == "1"
 N_GROUPS = 4
 if GROUPS:
@@ -721,6 +726,20 @@ class DeepseekV41PP4ForCausalLM:
             for r, q in enumerate(waved):
                 out[q[0], 0] = logits[r][-1]
             wave_rec = dict(self.wave.last)
+            if WAVE_CHECK:  # each waved prompt again through the serial eager prefill on set 1, not joined; compared
+                for r, q in enumerate(waved):
+                    t1 = time.time()
+                    self._padding_configs(self._chunk_lengths(q[2]))
+                    try:
+                        ref, _ = self.pipe.prefill(q[3], 1, states=self.prefill_sets[1])
+                    finally:
+                        self._free_padding_configs()
+                    a, b = logits[r][-1], ref[-1]
+                    logger.info(
+                        f"PP4 wave check: prompt of {q[2]}: waved last logits bit-equal to serial {torch.equal(a, b)}; "
+                        f"max abs diff {float((a.float() - b.float()).abs().max()):.6g}; argmax {int(a.argmax())} / "
+                        f"{int(b.argmax())}; serial {time.time() - t1:.3f} s; wave {wave_rec}"
+                    )
         for b, key, n, prompt, m, slot in rest:  # the serial eager prefill, joined at once
             states = self.prefill_sets[1 if self.wave is not None else 0]
             self._padding_configs(self._chunk_lengths(n))

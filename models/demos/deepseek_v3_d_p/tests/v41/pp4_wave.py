@@ -122,6 +122,24 @@ assert os.environ.get("V41_PP4_WAVE_CARRY", "drained") in ("drained", "queued"),
 PREP_AHEAD = os.environ.get("V41_PP4_WAVE_PREP", "inline") == "ahead"
 assert os.environ.get("V41_PP4_WAVE_PREP", "inline") in ("inline", "ahead"), "V41_PP4_WAVE_PREP: inline or ahead"
 
+# The 1M wave's memory.
+# V41_PP4_WAVE_SHARED_OUT=1 (unset by default: nothing here changes) keeps ONE pair of output buffers a stage (a pair
+# a distinct output spec) for every geometry, in place of each capture's own (x, pre): the stage's fp32 stream, 52 MB a
+# chip a geometry, held for the life of the process, which at 1M's 222 geometries is more DRAM than a chip has. The
+# buffers are allocated in ``prepare`` (before every capture, from the specs its eager passes saw); a capture copies
+# its stream and pre-mix into them as its last ops and frees its own, which become the capture's intermediates. A
+# replay then writes the shared pair, which the wave reads (the carry, the head) before that stage's next replay, in
+# its command-queue order: the discipline ``x_in`` and ``pre_in`` already keep. The copies are exact.
+SHARED_OUT = os.environ.get("V41_PP4_WAVE_SHARED_OUT", "0") == "1"
+# V41_PP4_WAVE_MEM=<n> (unset by default) logs every stage's DRAM free and largest free block a bank, and the trace
+# region in use, at prepare's and capture's edges, after each length's capture pass and every <n> new captures, and on
+# a failed capture before the error propagates.
+MEM_EVERY = int(os.environ.get("V41_PP4_WAVE_MEM", "0"))
+
+
+def _spec_key(t: Any) -> tuple:
+    return (tuple(int(d) for d in t.shape), str(t.dtype), str(t.layout), str(t.memory_config()))
+
 
 class PrefillWave:
     """The captures and the schedule of the served prefill wave over ``pipe`` (the module docstring)."""
@@ -144,6 +162,9 @@ class PrefillWave:
         self.selection: dict[tuple, dict] = {}
         self.carry: dict[tuple, dict] = {}
         self.prepared: set[int] = set()  # prompt lengths ``prepare`` ran
+        self.out_specs: list[dict] = [{} for _ in range(n)]  # V41_PP4_WAVE_SHARED_OUT: (slot, spec key) -> spec
+        self.out_fixed: dict[tuple, Any] = {}  # (stage, slot, spec key) -> the shared output buffer
+        self.captures = 0
         self.last: dict = {}
         self.runs = 0  # V41_PP4_PROFILE_WAVES: this process's calls of ``run``
         self.profile_window = None
@@ -167,6 +188,34 @@ class PrefillWave:
         logger.info(
             f"PP4 profile wave window: read {what} in {time.perf_counter() - t0:.2f} s; device log bytes {size}"
         )
+
+    def mem(self, tag: str) -> None:
+        """V41_PP4_WAVE_MEM: each stage's DRAM free and largest free block a bank, and its trace region in use."""
+        if not MEM_EVERY:
+            return
+        out = []
+        for st in self.stages:
+            try:
+                d = ttnn.get_memory_view(st.mesh_device, ttnn.BufferType.DRAM)
+                t = ttnn.get_memory_view(st.mesh_device, ttnn.BufferType.TRACE)
+                out.append(
+                    f"[free {d.total_bytes_free_per_bank * d.num_banks / 1e9:.3f} GB, largest "
+                    f"{d.largest_contiguous_bytes_free_per_bank / 1e6:.1f} MB a bank, trace "
+                    f"{t.total_bytes_allocated_per_bank * t.num_banks / 1e6:.1f} of {t.total_bytes_per_bank * t.num_banks / 1e6:.1f} MB]"
+                )
+            except Exception as e:  # never fail a load on a report
+                out.append(f"[unavailable: {e}]")
+        logger.info(f"PP4 wave mem {tag}: {len(self.controllers)} captures; by stage {' '.join(out)}")
+
+    def _fixed(self, s: int, slot: int, t: Any) -> Any:
+        """V41_PP4_WAVE_SHARED_OUT: ``t`` copied into stage ``s``'s shared buffer of its spec, ``t`` freed."""
+        st = self.stages[s]
+        if any(t is p for p in (self.x_in[s], self.pre_in[s], getattr(st, "pre_mix", None))):
+            return t  # an input buffer passed through: already one a stage
+        buf = self.out_fixed[(s, slot, _spec_key(t))]
+        ttnn.copy(t, buf)
+        ttnn.deallocate(t)
+        return buf
 
     # ------------------------------------------------------------------ geometry
     def geometries(self, n: int) -> list[tuple[int, int]]:
@@ -227,12 +276,20 @@ class PrefillWave:
         controller.begin_capture()
         try:
             out = self._forward(s, host, ids, engram)
+            if SHARED_OUT:  # the capture's last ops: its stream and pre-mix into the stage's shared pair
+                out = tuple(self._fixed(s, slot, t) for slot, t in enumerate(out))
+        except Exception:
+            self.mem(f"at a failed capture of stage {s} geometry {g}")
+            raise
         finally:
             controller.end_capture()
             for moe in moes:
                 moe.set_trace_controller(None)
         self.controllers[(s, g)] = controller
         self.outputs[(s, g)] = out
+        self.captures += 1
+        if MEM_EVERY and self.captures % MEM_EVERY == 0:
+            self.mem(f"after capture of stage {s} geometry {g}")
         # the capture's outputs the host keeps handles to (TracedPipeline._capture): the published selection and the
         # compressor carry; a replay rewrites them in place and runs no host bookkeeping
         self.selection[(s, g)] = dict(self.states[s].selection)
@@ -254,7 +311,11 @@ class PrefillWave:
             return self.outputs[(s, g)]
         if mode == "capture":
             return self._capture(s, host, ids, engram)
-        return self._forward(s, host, ids, engram)
+        out = self._forward(s, host, ids, engram)
+        if SHARED_OUT:  # the specs the shared buffers are made for
+            for slot, t in enumerate(out):
+                self.out_specs[s].setdefault((slot, _spec_key(t)), t.spec)
+        return out
 
     def _hand_over(self, b: int, host: Any, x: Any, pre: Any) -> None:
         """Boundary b -> b+1 through the pipeline's own carry, landed in the next stage's fixed in-buffers
@@ -312,11 +373,22 @@ class PrefillWave:
                 if last.dspark is not None and g not in self.rope:
                     self.rope[g] = last.dspark.seed_rope(*g)
         gen = torch.Generator().manual_seed(seed)
+        self.mem("before prepare")
         for n in lengths:
             tokens = torch.randint(1, C.VOCAB_SIZE, (n,), generator=gen)
             for _ in range(2):
                 self._serial(tokens, "eager")
             self.prepared.add(int(n))
+        if SHARED_OUT:
+            for s, specs in enumerate(self.out_specs):
+                for (slot, key), spec in specs.items():
+                    if (s, slot, key) not in self.out_fixed:
+                        self.out_fixed[(s, slot, key)] = ttnn.allocate_tensor_on_device(spec, self.stages[s].mesh_device)
+            logger.info(
+                f"PP4 prefill wave: shared output buffers {len(self.out_fixed)} "
+                f"({sorted({(s, slot, k[0]) for (s, slot, k) in self.out_fixed})})"
+            )
+        self.mem("after prepare")
         logger.info(f"PP4 prefill wave: prepared {sorted(self.prepared)} in {time.time() - t0:.0f} s")
 
     def capture(self, lengths: Sequence[int], seed: int = 1) -> None:
@@ -325,11 +397,17 @@ class PrefillWave:
         outputs it reads in service)."""
         t0 = time.time()
         gen = torch.Generator().manual_seed(seed)
+        self.mem("before capture")
         for n in lengths:
             assert int(n) in self.prepared, f"length {n} was not prepared before the decode capture"
             tokens = torch.randint(1, C.VOCAB_SIZE, (n,), generator=gen)
             self._serial(tokens, "eager")
+            if n > 300000:
+                self.mem(f"after the eager pass of {n}")
             self._serial(tokens, "wave")
+            if n > 300000:
+                self.mem(f"after the capture pass of {n}")
+        self.mem("after capture")
         geos = sorted({g for (_, g) in self.controllers})
         logger.info(
             f"PP4 prefill wave: {len(geos)} geometries a stage captured ({geos}) in {time.time() - t0:.0f} s; "
