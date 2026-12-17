@@ -208,13 +208,19 @@ class PrefillWave:
         logger.info(f"PP4 wave mem {tag}: {len(self.controllers)} captures; by stage {' '.join(out)}")
 
     def _fixed(self, s: int, slot: int, t: Any) -> Any:
-        """V41_PP4_WAVE_SHARED_OUT: ``t`` copied into stage ``s``'s shared buffer of its spec, ``t`` freed."""
+        """V41_PP4_WAVE_SHARED_OUT: ``t`` copied into stage ``s``'s shared buffer of its spec. ``t`` is released with
+        its last handle, not deallocated: with ``ttnn.deallocate(t)`` the next capture of the stage met an output that
+        was not allocated, so ``t``'s storage is held by a handle the model keeps, freed only with it."""
         st = self.stages[s]
         if any(t is p for p in (self.x_in[s], self.pre_in[s], getattr(st, "pre_mix", None))):
             return t  # an input buffer passed through: already one a stage
         buf = self.out_fixed[(s, slot, _spec_key(t))]
+        if not (t.is_allocated() and buf.is_allocated()):
+            raise RuntimeError(
+                f"PP4 wave shared out: stage {s} slot {slot}: output allocated {t.is_allocated()}, "
+                f"shared buffer allocated {buf.is_allocated()}"
+            )
         ttnn.copy(t, buf)
-        ttnn.deallocate(t)
         return buf
 
     # ------------------------------------------------------------------ geometry
